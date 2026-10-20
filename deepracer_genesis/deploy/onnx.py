@@ -23,10 +23,42 @@ import tarfile
 from ..experiment.spec import (
     ExperimentSpec,
     action_caps,
+    camera_tilt_deg_of,
     control_period_s,
     frame_interval_s_of,
     frame_stride,
 )
+
+
+def camera_geometry_card(spec: ExperimentSpec) -> dict:
+    """The camera geometry a camera policy trained with, for its model card.
+
+    Additive card fields (absent from pre-2026-10-13 cards; readers treat
+    them as optional): the nominal tilt and the per-env DR ranges.
+
+    Args:
+        spec: The experiment the exported model was trained from.
+
+    Returns:
+        ``camera_tilt_deg`` (nominal, deg below horizontal), and ``camera_dr``
+        with ``fov_deg_range`` / ``tilt_deg_range`` (degenerate without DR).
+    """
+    tilt = camera_tilt_deg_of(spec.env)
+    jitter = spec.obs_dr.camera_jitter
+    pitch = float(jitter.get("pitch_deg", 0.0) or 0.0)
+    fov = jitter.get("fov_deg")
+    fov_range = ([float(fov[0]), float(fov[1])] if fov
+                 else [float(spec.env.fov), float(spec.env.fov)])
+    return {
+        "camera_tilt_deg": tilt,
+        "camera_dr": {
+            "fov_deg_range": fov_range,
+            "tilt_deg_range": [tilt - pitch, tilt + pitch],
+            "note": ("vertical FOV and downward tilt each env trained with, "
+                     "drawn once per run; the FOV is a centre crop-zoom of the "
+                     "fov_deg render"),
+        },
+    }
 
 
 def action_physical(spec: ExperimentSpec) -> dict:
@@ -375,6 +407,7 @@ def export_policy(target, *, root: str = "runs", ckpt: str | None = None,
                     "decision leaves a gap rather than a duplicate"),
                 "fov_deg": spec.env.fov,
                 "camera": "front RGB, native 160x120 in sim (no train-time resize)",
+                **camera_geometry_card(spec),
             },
         }
 

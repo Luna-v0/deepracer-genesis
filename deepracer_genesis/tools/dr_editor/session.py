@@ -300,6 +300,24 @@ class EditorSession:
         env.scene.step()
         self.refresh()
 
+    def reroll_fov(self, lo: float, hi: float, *, seed: int = 0) -> None:
+        """Re-draw the per-env vertical FOV in ``[lo, hi]`` and re-render.
+
+        Writes the range into the live cfg and re-invokes the renderer's
+        ``randomize_fov`` with a generator seeded from ``seed``.
+
+        Args:
+            lo: Narrowest vertical FOV (deg).
+            hi: Widest vertical FOV (deg); at most the rendered ``camera_fov``.
+            seed: Seed for the FOV draw.
+        """
+        env = self.env
+        env.cfg["vision"]["camera_fov_range"] = (float(lo), float(hi))
+        ids = torch.arange(self.num_envs, device=env.device)
+        env.renderer.randomize_fov(env, ids,
+                                   generator=torch.Generator().manual_seed(seed))
+        self.refresh()
+
     def poke_action_dr(self, steer_noise: float = 0.0,
                        speed_noise: float = 0.0) -> None:
         """Enable/disable env-side action noise on the live env.

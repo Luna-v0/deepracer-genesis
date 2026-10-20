@@ -72,11 +72,17 @@ def test_routed_spec_serializes_and_id_is_stable():
     assert _routed_pipeline().build(seed=0).id() == spec.id()
 
 
-def test_routing_rejected_on_camera_env():
+def test_routing_on_camera_env_refuses_a_vector_policy():
+    """Narrowed 2026-10-13: camera envs may route, but only for a camera policy."""
     env = EnvSpec(modality="camera", render="madrona", obs_routing=ROUTING)
     policy = PolicySpec(actor_keys=("obs_actor",), critic_keys=("obs_critic",))
-    with pytest.raises(SpecError, match="feature env"):
+    with pytest.raises(SpecError, match="camera policy"):
         _spec(env, policy).validate()
+    cnn_without_frames = PolicySpec(actor_keys=("obs_actor",),
+                                    critic_keys=("obs_critic", "camera"),
+                                    cnn={"channels": (16,)})
+    with pytest.raises(SpecError, match="camera policy"):
+        _spec(env, cnn_without_frames).validate()
 
 
 def test_routing_rejects_unknown_base_block():

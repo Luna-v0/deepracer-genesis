@@ -43,6 +43,7 @@ term moved when behavior changes.
 | `centered` | 0.5 | `exp(−(lateral / half_width)²) · dt` | + | staying near the centerline |
 | `heading` | 0.5 | `−\|heading_err\| · dt` | − | aligning with the track tangent |
 | `steering` | 0.3 | `−\|steer_action\| · dt` | − | not steering needlessly |
+| `steering_sq` | off (no default scale) | `−steer_action² · dt` | − | proportional rather than full-lock (bang-bang) steering |
 | `action_rate` | 0.05 | `−‖aₜ − aₜ₋₁‖² · dt` | − | smooth control |
 | `off_track` | 2.0 | `−(any wheel outside half_width − wheel_margin) · dt` | − | keeping all wheels on the road |
 

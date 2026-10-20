@@ -110,7 +110,7 @@ def _wrap(k: Knob) -> EditorKnob:
         if k.name == "pixel_noise":
             return EditorKnob(schedule="per_step", liveness="offline",
                               kind="pixel_noise", **common)
-        if k.name.startswith("camera_"):
+        if k.name.startswith("camera_"):    # mount jitter and the FOV range
             return EditorKnob(schedule="per_run", liveness="reroll",
                               kind="mount", **common)
         if k.name.startswith("env_map"):
@@ -154,7 +154,8 @@ SCENE_KNOBS: list[EditorKnob] = [
     _static("camera_fov", "vision.camera_fov", FloatRange(60.0, 120.0),
             note="onboard camera field of view (deg)"),
     _static("camera_pitch_deg", "vision.camera_pitch_deg", FloatRange(0.0, 25.0),
-            note="base mount pitch; mount JITTER is the camera_pitch_jitter knob"),
+            note="base mount pitch, positive tilts the view UP from the 15 deg-"
+            "down link; mount JITTER is the camera_pitch_jitter knob"),
     _static("background_color", "vision.background_color",
             note="scene background RGB (rasterizer/spectator ground colour)"),
     _static("field_color", "vision.field_color",

@@ -49,7 +49,8 @@ features never read it, because the car cannot know when its servo acted.
 
 Right after, optional Gaussian sensor noise is added to the actor's copy
 (`base_env.py:361-362`); this is the *weakest* form of actor/critic asymmetry —
-the stronger form (critic reads a richer signal set) is Part K.3.
+the stronger form (critic reads a richer signal set) is Part K.3, which also
+gives a camera actor routed proprioception (section 6.5).
 
 ---
 
@@ -299,6 +300,34 @@ cfg["obs"]["feature_params"] = {}               # e.g. {"horizons": (1.0, 3.0)} 
 
 The env instantiates whatever class you pass (`base_env.py:224`); `num_state_obs`
 follows from `feature_set.dim`, so the network input width tracks automatically.
+
+### 6.5 Routed proprioception for a camera actor (Part K.3)
+
+`obs_routing` splits the feature blocks into an actor vector and a critic
+vector (`obs_actor` / `obs_critic`, replacing `state`). On a camera env they
+ride beside `camera`, which gives a camera actor a little proprioception while
+the critic keeps the full privileged state:
+
+```python
+CLASSIC = ("v_forward", "v_lateral", "yaw_rate", "lateral", "heading",
+           "last_action", "lookahead_xy")          # = ClassicFeatures, in order
+(CameraEnvironment(frame_stack=1, obs_routing={
+     "base": CLASSIC, "actor": ("v_forward", "last_action"), "critic": ("*",)})
+ >> AsymmetricCameraPolicy(actor_keys=("camera", "obs_actor"),
+                           critic_keys=("camera", "obs_critic")))
+```
+
+The actor then reads its frames plus `[v_forward / max_speed, steer, throttle]`
+(the last *issued* command), and the critic's vector equals `ClassicFeatures`.
+A camera env refuses routing for a vector policy (a camera policy's actor must
+read `camera`).
+
+**Training only, for now.** The ONNX exporter and the car node take a
+camera-only actor (one `FRONT_FACING_CAMERA` input), so a routed camera actor
+cannot be exported yet: its second input (3 floats) comes later, together with
+the car's speed source. The DeepRacer stock stack drives the throttle open
+loop and publishes no measured speed, so the car needs an estimate (an IMU or
+a lag model of the commanded speed) before such a policy can deploy.
 
 ---
 

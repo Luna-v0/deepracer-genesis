@@ -5,7 +5,7 @@ The only layer that imports the heavy sim dependency.
 
 from __future__ import annotations
 
-from ..configs.cfgs import DEFAULT_CONTROL_DT_S, get_env_cfg
+from ..configs.cfgs import CAMERA_LINK_TILT_DEG, DEFAULT_CONTROL_DT_S, get_env_cfg
 from ..envs import DeepRacerEnv
 from .spec import (
     NEUTRAL_PHYSICS,
@@ -49,6 +49,15 @@ class Builder:
                           randomize=randomize, backend=env.backend, view=env.view)
         cfg["vision"]["camera_res"] = tuple(env.resolution)
         cfg["vision"]["camera_fov"] = env.fov
+        if env.camera_tilt_deg is not None:
+            # the cfg pitch rotates the view UP from the 15 deg-down link
+            cfg["vision"]["camera_pitch_deg"] = (CAMERA_LINK_TILT_DEG
+                                                 - float(env.camera_tilt_deg))
+        fov_range = obs_dr.camera_jitter.get("fov_deg")
+        if fov_range:
+            # per-env FOV DR: each env's view is a crop of the fov render
+            cfg["vision"]["camera_fov_range"] = (float(fov_range[0]),
+                                                 float(fov_range[1]))
         cfg["vision"]["frame_stack"] = env.frame_stack
         # the exporter writes these same caps into model_card/model_metadata
         cfg["action"].update(action_caps(env))

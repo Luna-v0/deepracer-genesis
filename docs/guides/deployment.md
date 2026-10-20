@@ -62,7 +62,10 @@ One input, named for the actor kind:
 Output: `action` `(1, 2) = [steer, speed]` — the raw Gaussian mean,
 **unbounded**: clip to `[-1, 1]` before use (the training env clips before
 mapping). Recurrent actors, routed (`obs_actor`) actors, and discrete action
-tables are not exportable (the guards name each case).
+tables are not exportable (the guards name each case). That includes a camera
+actor with routed proprioception (`actor_keys=("camera", "obs_actor")`,
+[features §6.5](../concepts/features.md)): it trains, but its second ONNX input
+and the car's speed source are later work.
 
 A deployed feature policy needs the state vector assembled onboard — stock
 AWS nodes only feed camera models; see the perception pipeline
@@ -118,3 +121,28 @@ The camera entry of `observations` states the timing the policy trained at
   every camera frame; a skipped decision leaves a gap, never a duplicate.
 
 The `STATE` entry of a feature policy carries `control_dt_s` too.
+
+## Camera geometry in the model card
+
+Since 2026-10-13 the camera entry also states the geometry the policy trained
+with. The fields are additive and optional: older cards lack them, and the
+car-side check (dr-onnx `check_model_card`) reads only the stack fields, so it
+accepts both.
+
+```json
+"FRONT_FACING_CAMERA": {
+  "fov_deg": 90.0,
+  "camera_tilt_deg": 15.0,
+  "camera_dr": {
+    "fov_deg_range": [50.0, 90.0],
+    "tilt_deg_range": [5.0, 25.0],
+    "note": "vertical FOV and downward tilt each env trained with, drawn once per run; ..."
+  }
+}
+```
+
+- `fov_deg` — the vertical FOV the frame was rendered at.
+- `camera_tilt_deg` — nominal downward tilt below horizontal (`EnvSpec.camera_tilt_deg`,
+  or 5° for runs that did not set it).
+- `camera_dr` — the per-env ranges the policy saw (degenerate `[x, x]` without
+  camera DR). Compare them with the measured car camera before deploying.

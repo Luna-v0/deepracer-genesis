@@ -61,8 +61,16 @@ summed — or to a bare `(N,)` tensor that *is* the step reward (see
 | `centered` | `exp(−(lateral/half_width)²)·dt` | stay near centerline |
 | `heading` | `−|heading_err|·dt` | align with track tangent |
 | `steering` | `−|steer_action|·dt` | discourage needless steering |
+| `steering_sq` | `−steer_action²·dt` | discourage full-lock steering (off unless scaled) |
 | `action_rate` | `−‖aₜ − aₜ₋₁‖²·dt` | smooth control |
 | `off_track` | `−(lateral outside half_width − wheel_margin)·dt` | penalize edge-riding |
+
+`steering_sq` has no default scale, so it is computed but never summed unless a
+spec scales it (`RewardShaping(scales={..., "steering_sq": w})`). It exists
+because `steering` is linear: it charges a short full-lock burst and a gentle
+sustained turn the same for the same integrated steering, so it cannot select
+against bang-bang steering, while the quadratic term charges full lock four
+times a half-lock command.
 
 All terms scale by control `dt`, so weights are timestep-independent. Per-term sums
 are tracked for logging. The full term/scale table with defaults lives in the

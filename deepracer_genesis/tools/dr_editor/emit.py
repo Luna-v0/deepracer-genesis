@@ -20,7 +20,8 @@ _PHYSICS_PARAMS = {
     "com_shift_m": "com", "steer_kp_scale": "gains",
     "armature_range": "armature", "track_width_scale": "track_width",
 }
-_MOUNT_PARAMS = {"camera_pitch_jitter": "pitch_deg", "camera_pos_jitter": "pos_m"}
+_MOUNT_PARAMS = {"camera_pitch_jitter": "pitch_deg", "camera_pos_jitter": "pos_m",
+                 "camera_fov_range": "fov_deg"}
 
 PRESET_DIR = os.path.join("configs", "dr_presets")
 

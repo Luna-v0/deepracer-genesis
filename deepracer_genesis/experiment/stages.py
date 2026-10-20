@@ -161,7 +161,7 @@ class FeatureEnvironment(Stage):
 
     feature_set: type[FeatureSet] | None = None   # None -> ClassicFeatures
     feature_params: dict | None = None
-    obs_routing: dict | None = None              # Part K.3 (feature mode only)
+    obs_routing: dict | None = None              # Part K.3 per-signal routing
     lookahead_k: int = 10
     tracks: tuple[str, ...] = ("reinvent_base",)   # >1 => heterogeneous per-env
     num_envs: int = 512
@@ -204,7 +204,10 @@ class CameraEnvironment(Stage):
     Attributes:
         render: Rendering backend used to produce the camera image.
         resolution: Camera image width and height in pixels.
-        fov: Horizontal field of view in degrees.
+        fov: Vertical field of view in degrees (Genesis cameras take the
+            vertical FOV; 90 renders ~106 deg horizontally at 4:3).
+        camera_tilt_deg: Downward tilt of the camera below horizontal in
+            degrees, or None for the cfg default (5 deg down).
         lookahead_k: Number of upcoming waypoints exposed to the agent.
         feature_set: FeatureSet subclass for the auxiliary state, or None for default.
         feature_params: Extra parameters for the chosen feature set.
@@ -222,12 +225,18 @@ class CameraEnvironment(Stage):
             the 0.01 s physics step), or None for the 0.02 s / 50 Hz default.
         frame_interval_s: Spacing of the stacked frames in seconds (a whole
             multiple of the control period), or None for one control period.
+        obs_routing: Per-signal routing (Part K.3) of feature blocks into
+            ``obs_actor``/``obs_critic`` vectors beside ``camera``, or None for
+            the single ``state`` vector. Training only: the ONNX exporter and
+            the car node take camera-only actors, so a routed actor cannot be
+            exported yet.
         KIND: Stage category tag (environment).
     """
 
     render: str = "madrona"
     resolution: tuple[int, int] = (160, 120)
     fov: float = 90.0
+    camera_tilt_deg: float | None = None    # deg below horizontal (None -> 5)
     frame_stack: int = 4               # frames stacked along channels (contract default)
     lookahead_k: int = 10
     feature_set: type[FeatureSet] | None = None
@@ -245,6 +254,7 @@ class CameraEnvironment(Stage):
     max_laps: int | None = None        # truncate after N laps (None = endless)
     control_dt_s: float | None = None  # decision period (None -> 0.02 s)
     frame_interval_s: float | None = None   # stack spacing (None -> control period)
+    obs_routing: dict | None = None    # Part K.3 vectors beside the frames
 
     KIND = "environment"
 
@@ -252,6 +262,7 @@ class CameraEnvironment(Stage):
         return replace(spec, env=EnvSpec(
             modality="camera", render=self.render,
             resolution=tuple(self.resolution), fov=self.fov,
+            camera_tilt_deg=self.camera_tilt_deg,
             frame_stack=self.frame_stack,
             lookahead_k=self.lookahead_k,
             feature_set=self.feature_set,
@@ -264,6 +275,7 @@ class CameraEnvironment(Stage):
             max_laps=self.max_laps,
             control_dt_s=self.control_dt_s,
             frame_interval_s=self.frame_interval_s,
+            obs_routing=dict(self.obs_routing) if self.obs_routing is not None else None,
             backend=self.backend, view=self.view,
             realtime_factor=self.realtime_factor,
         ))
@@ -418,7 +430,10 @@ class DomainRandomizationCamera(Stage):
         frame_drop: Per-step probability of repeating the previous frame (a
             dropped/stale sensor read; stateful).
         pixel_noise: Gaussian per-pixel noise scale added in the render path.
-        camera_jitter: Enable/override per-episode camera pose jitter.
+        camera_jitter: Per-env camera geometry DR, drawn once per run: True for
+            the defaults, or a dict with ``pitch_deg`` (+/- mount pitch),
+            ``pos_m`` (+/- mount position) and ``fov_deg`` (a ``(lo, hi)``
+            vertical-FOV range, a crop of the frame rendered at ``fov``).
         KIND: Stage category tag (obs_dr_camera).
     """
 

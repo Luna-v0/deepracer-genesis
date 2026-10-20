@@ -16,10 +16,17 @@ import torch
 # application site that imports and calls them (Part L).
 from ..randomization.visual import (
     add_pixel_noise,
+    apply_fov_zoom,
+    fov_zoom,
     sample_env_map,
+    sample_fov_deg,
     sample_mount_transforms,
     sample_world_color,
 )
+
+#: offset on ``cfg["sim"]["seed"]`` for the FOV-DR generator, so its stream is
+#: independent of the actuation-timing generator seeded with the seed itself
+_FOV_SEED_OFFSET = 0x0F0F
 
 if TYPE_CHECKING:
     from .base_env import DeepRacerEnv
@@ -28,11 +35,15 @@ if TYPE_CHECKING:
 def camera_offset_T(pitch_deg: float) -> np.ndarray:
     """Build the mount transform from the ``camera_link`` frame to the camera.
 
-    Maps into the Genesis camera frame (-z), pitching down by ``pitch_deg``.
+    Maps into the Genesis camera frame (looking along -z, +y up) and rotates
+    it about the camera x axis by ``pitch_deg``.
 
     Args:
-        pitch_deg: Downward pitch of the view in degrees; positive values tilt
-            the camera toward the ground.
+        pitch_deg: Pitch of the view relative to the ``camera_link`` frame, in
+            degrees; positive values tilt the view UP (the -z view axis gains a
+            +y component). The URDF already tilts the link 15 deg down, so the
+            camera looks ``15 - pitch_deg`` degrees below horizontal (verified
+            on rendered frames; ``EnvSpec.camera_tilt_deg`` takes that total).
 
     Returns:
         A (4, 4) homogeneous transform from the ``camera_link`` frame to the
@@ -43,7 +54,7 @@ def camera_offset_T(pitch_deg: float) -> np.ndarray:
         [-1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
     ])
-    p = math.radians(pitch_deg)  # positive pitches the view down
+    p = math.radians(pitch_deg)  # positive tilts the view up (see docstring)
     rx = np.array([
         [1.0, 0.0, 0.0],
         [0.0, math.cos(p), -math.sin(p)],
@@ -236,6 +247,16 @@ class Renderer:
             env_ids: Indices of the envs whose camera mounts are re-randomized.
         """
 
+    def randomize_fov(self, env: DeepRacerEnv, env_ids: torch.Tensor,
+                      generator: torch.Generator | None = None) -> None:
+        """Redraw the per-env vertical FOV (no-op without a camera).
+
+        Args:
+            env: The env owning the camera.
+            env_ids: Indices of the envs whose FOV is redrawn.
+            generator: Optional CPU generator for the draw.
+        """
+
     # ------------------------------------------------------------- debug views
     def topdown(self, env: DeepRacerEnv) -> torch.Tensor:
         """Render the per-env top-down (bird's-eye) view.
@@ -294,6 +315,7 @@ class _CameraRenderer(Renderer):
         policy_res: Resolution of the observation handed to the policy.
         color_mat: Per-env color-remap linear transform.
         color_bias: Per-env color-remap additive bias.
+        fov_deg: Per-env vertical FOV in degrees under FOV DR, else None.
     """
 
     has_camera = True
@@ -322,6 +344,52 @@ class _CameraRenderer(Renderer):
             n = env.num_envs
             self.color_mat = torch.eye(3, device=env.device).repeat(n, 1, 1)
             self.color_bias = torch.zeros(n, 1, 3, device=env.device)
+        # per-env FOV DR (catalog camera_fov_range): the batch renderer takes
+        # ONE fov for every env, so each env's narrower view is emulated by a
+        # centre crop-zoom of the frame rendered at camera_fov. Drawn once per
+        # run, like the mount jitter; None (off) leaves render() untouched.
+        self._render_fov = float(vision_cfg["camera_fov"])
+        self.fov_deg = None
+        self._zoom = None
+        self._fov_gen = None
+        if vision_cfg.get("camera_fov_range"):
+            self.randomize_fov(env, torch.arange(env.num_envs, device=env.device))
+
+    def randomize_fov(self, env: DeepRacerEnv, env_ids: torch.Tensor,
+                      generator: torch.Generator | None = None) -> None:
+        """Redraw the per-env vertical FOV of ``env_ids`` from ``camera_fov_range``.
+
+        Args:
+            env: The env owning the camera; ``cfg['vision']['camera_fov_range']``
+                is the ``(lo, hi)`` range in degrees (falsy = no-op).
+            env_ids: Indices of the envs whose FOV is redrawn.
+            generator: CPU generator for the draw; defaults to the renderer's
+                own, seeded from ``cfg['sim']['seed']`` (never the global RNG).
+
+        Raises:
+            ValueError: If the range is not ``0 < lo <= hi <= camera_fov`` (a
+                crop cannot widen the rendered view).
+        """
+        fov_range = env.cfg["vision"].get("camera_fov_range")
+        if not fov_range:
+            return
+        lo, hi = float(fov_range[0]), float(fov_range[1])
+        if not 0.0 < lo <= hi <= self._render_fov:
+            raise ValueError(
+                f"camera_fov_range {(lo, hi)} must satisfy 0 < lo <= hi <= "
+                f"camera_fov={self._render_fov}: the view is a crop of the render")
+        if generator is None:
+            if self._fov_gen is None:
+                seed = int(env.cfg["sim"].get("seed", 0)) + _FOV_SEED_OFFSET
+                self._fov_gen = torch.Generator().manual_seed(seed)
+            generator = self._fov_gen
+        if self._zoom is None:
+            n = env.num_envs
+            self.fov_deg = torch.full((n,), self._render_fov, device=env.device)
+            self._zoom = torch.ones(n, device=env.device)
+        fov = sample_fov_deg(len(env_ids), lo, hi, generator=generator).to(env.device)
+        self.fov_deg[env_ids] = fov
+        self._zoom[env_ids] = fov_zoom(fov, self._render_fov).to(env.device)
 
     def _acquire_rgb(self, env: DeepRacerEnv) -> torch.Tensor:
         """Grab the raw camera frame from the backend for this step.
@@ -343,7 +411,8 @@ class _CameraRenderer(Renderer):
     def render(self, env: DeepRacerEnv):
         """Acquire and post-process the per-step camera images.
 
-        Applies the color remap, optional pixel noise, and policy downscaling.
+        Applies the color remap, the per-env FOV crop-zoom (FOV DR), optional
+        pixel noise, and policy downscaling.
 
         Args:
             env: The env whose current frame is rendered.
@@ -362,6 +431,9 @@ class _CameraRenderer(Renderer):
             imgf = ((imgf.view(n, h * w, c) @ self.color_mat.transpose(1, 2)
                      + self.color_bias).clamp_(0.0, 1.0).view(n, h, w, c))
         img = imgf.permute(0, 3, 1, 2)
+        if self._zoom is not None:
+            # per-env FOV DR: the narrower pinhole view is the centre crop
+            img = apply_fov_zoom(img, self._zoom)
         img = add_pixel_noise(img, self._pixel_noise)
         if tuple(self.policy_res) != tuple(self._camera_res):
             # rendering above the policy's resolution (demo videos); the policy
@@ -720,7 +792,8 @@ class NyxRenderer(_CameraRenderer):
         # line up 1:1 with the Genesis env index.
         env_maps = self._build_env_maps(env, vision_cfg, nps)
         # same link->camera mount transform as the Madrona path (looks along -z
-        # of offset_T incl. the downward pitch); sensors ignore pos/euler offset
+        # of offset_T; camera_pitch_deg tilts the view UP from the 15 deg-down
+        # link, see camera_offset_T); sensors ignore pos/euler offset
         self.nyx_cam = env.scene.add_sensor(NyxCameraOptions(
             res=res, fov=vision_cfg["camera_fov"],
             entity_idx=env.car.idx,

@@ -248,3 +248,9 @@ def test_frame_bank_round_trip(tmp_path):
     assert raw.min().item() >= 0.0 and raw.max().item() <= 1.0
     expected = torch.from_numpy(image[1]).permute(0, 3, 1, 2).float() / 255.0
     assert torch.equal(raw, expected)
+
+
+def test_emit_fov_range_knob():
+    """The FOV range emits the camera_jitter fov_deg key the spec validates."""
+    code = emit_knob_code(get("camera_fov_range"), (50.0, 90.0))
+    assert code == "DomainRandomizationCamera(camera_jitter={'fov_deg': (50.0, 90.0)})"

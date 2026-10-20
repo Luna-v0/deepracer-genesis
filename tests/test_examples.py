@@ -41,3 +41,26 @@ def test_examples_blend_the_axes():
     # rsl-rl Lagrangian lands
     assert {"PPO"} <= algos
     assert "gui" in views
+
+
+#: content hashes of the reference examples, captured 2026-10-13 against the
+#: index (pre camera-geometry / steering_sq / camera-routing change) and
+#: confirmed identical on the working tree by the review. A new spec field must
+#: stay hash-exempt while unset, or every existing run dir loses its id.
+#: final_d1's RECORDED id (75f935de3139) is not pinned: it is not reproducible
+#: even at the index, because PPO schedule/desired_kl and the top-level resume
+#: field were added after it trained and are not hash-exempt (pre-existing).
+EXAMPLE_IDS = {
+    "FeatureCpu": "625b26e02fc1",
+    "FeatureGpuDr": "9ac1d72ac483",
+    "CameraCpu": "3e4213f4a9b0",
+    "CameraMadronaDr": "d73ce8c481eb",
+    "CameraNyx": "adeca900f598",
+    "WatchLiveFeature": "fcf9fff681d0",
+    "WatchLiveCamera": "6dfb59ff5653",
+}
+
+
+def test_example_spec_ids_are_pinned():
+    ids = {cls.__name__: run(cls, build_only=True).id() for cls in examples.EXAMPLES}
+    assert ids == EXAMPLE_IDS

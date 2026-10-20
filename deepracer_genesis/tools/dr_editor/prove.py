@@ -7,7 +7,7 @@ Every check runs at a shared teleported pose so any difference IS the knob
   own stage AND at the policy ``stack`` endpoint; axis conformance (per-step
   resample / per-episode constancy / per-env difference); range sanity
   (NaN + clip fraction at the endpoints); sampler coverage.
-- mount: live re-roll -> frames move, per env.
+- mount (incl. the FOV range): live re-roll -> frames move, per env.
 - env-map: cross-env sky difference at one pose (session must be built with
   the knob: rebuild-class).
 - physics: cross-env divergence of the knob's DECLARED signals under
@@ -243,9 +243,12 @@ def _prove_mount(session: EditorSession, knob: EditorKnob,
                  seed: int) -> list[Verdict]:
     """Mount-jitter checks: live re-roll moves frames, per env."""
     base = session.raw()
-    hi = knob.space.m
-    pitch, pos = (hi, 0.0) if knob.name == "camera_pitch_jitter" else (0.0, hi)
-    session.reroll_mount(pitch, pos, seed=seed)
+    if knob.name == "camera_fov_range":
+        session.reroll_fov(knob.space.lo, knob.space.hi, seed=seed)
+    else:
+        hi = knob.space.m
+        pitch, pos = (hi, 0.0) if knob.name == "camera_pitch_jitter" else (0.0, hi)
+        session.reroll_mount(pitch, pos, seed=seed)
     after = session.raw()
     moved = (after - base).abs().mean().item()
     spread = _pair_max(after)

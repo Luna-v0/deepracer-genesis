@@ -12,6 +12,12 @@ SIM_DT = 0.01
 DEFAULT_DECIMATION = 2
 #: the default policy decision period (s); ``EnvSpec.control_dt_s`` overrides it
 DEFAULT_CONTROL_DT_S = SIM_DT * DEFAULT_DECIMATION
+#: downward tilt (deg) of the URDF's camera link (``zed_camera_joint`` pitch
+#: 0.2618 rad). ``vision.camera_pitch_deg`` rotates the view UP from it, so the
+#: camera looks ``CAMERA_LINK_TILT_DEG - camera_pitch_deg`` below horizontal
+CAMERA_LINK_TILT_DEG = 15.0
+#: default ``vision.camera_pitch_deg``: the camera looks 5 deg below horizontal
+DEFAULT_CAMERA_PITCH_DEG = 10.0
 
 
 def get_env_cfg(vision=False, track="reinvent_base", randomize=False,
@@ -81,7 +87,14 @@ def get_env_cfg(vision=False, track="reinvent_base", randomize=False,
             "vision": vision,
             "camera_res": (160, 120),   # DeepRacer-native observation resolution
             "camera_fov": 90,
-            "camera_pitch_deg": 10.0,
+            # rotates the view UP from the camera link, which the URDF tilts
+            # 15 deg down: the default 10 leaves the camera 5 deg below
+            # horizontal (EnvSpec.camera_tilt_deg sets the total tilt instead)
+            "camera_pitch_deg": DEFAULT_CAMERA_PITCH_DEG,
+            # per-env vertical FOV range (lo, hi) in deg, drawn once per run and
+            # emulated by a centre crop-zoom of the frame rendered at camera_fov
+            # (randomization.visual.apply_fov_zoom); None = every env at camera_fov
+            "camera_fov_range": None,
             "policy_res": None,         # downscale target for the policy (None = camera_res)
             "frame_stack": 4,           # frames stacked along channels (1 = single frame);
                                         # 4 is the contract default: ego-velocity is

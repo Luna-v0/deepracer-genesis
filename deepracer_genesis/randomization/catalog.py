@@ -104,6 +104,13 @@ CATALOG: list[Knob] = [
     Knob("camera_pos_jitter", SymRange(0.01), "visual", "rand.camera_pos_jitter_m",
          ("camera",), "+/- m mount position (per env, once per run)",
          modalities=_CAMERA, renderers=_MOUNT_RENDERERS, group="observation"),
+    # every renderer takes one fov per camera, so the per-env FOV is a centre
+    # crop-zoom of the frame rendered at EnvSpec.fov (renderers._CameraRenderer)
+    Knob("camera_fov_range", FloatRange(50.0, 90.0), "visual",
+         "vision.camera_fov_range", ("camera",),
+         "per-env vertical FOV range in deg (once per run), a centre crop-zoom "
+         "of the frame rendered at EnvSpec.fov, so hi must not exceed fov",
+         modalities=_CAMERA, group="observation"),
     Knob("pixel_noise", FloatRange(0.0, 0.05), "visual", "vision.pixel_noise",
          ("camera",), "gaussian pixel noise scale",
          modalities=_CAMERA, group="observation"),

@@ -80,6 +80,7 @@ class VisionConfig(TypedDict):
     camera_res: tuple
     camera_fov: float
     camera_pitch_deg: float
+    camera_fov_range: tuple | None   # per-env vertical FOV DR (lo, hi) deg, or None
     policy_res: tuple | None
     frame_stack: int
     frame_stride: int      # control steps between stacked frames (1 = consecutive)

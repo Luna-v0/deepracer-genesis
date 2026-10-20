@@ -29,7 +29,7 @@ Which pipeline stage turns each layer on:
 | Catalog layer | Pipeline stage |
 |---------------|----------------|
 | Physics | `DomainRandomizationPhysics(...)` |
-| Image + camera-mount jitter | `DomainRandomizationCamera(...)` |
+| Image + camera-mount jitter + FOV range | `DomainRandomizationCamera(...)` (`camera_jitter={"pitch_deg", "pos_m", "fov_deg"}`) |
 | Actuation (noise, legacy `delay_steps`, and the ms timing knobs) | `DomainRandomizationActions(...)` |
 | Visual `world_color` | `DomainRandomizationTrackAppearance(strength=...)` |
 | World/scene (tracks, widths, looks, walls) | the [track zoo](../guides/track-zoo.md) track list + `random_direction` |
@@ -63,6 +63,7 @@ around that period.
 | `world_color` | 0.0 – 0.6 | observation | camera | all | per-episode YIQ remap strength |
 | `camera_pitch_jitter` | ±2.0 | observation | camera | madrona + rasterizer | +/- deg mount pitch (per env, once per run) |
 | `camera_pos_jitter` | ±0.01 | observation | camera | madrona + rasterizer | +/- m mount position (per env, once per run) |
+| `camera_fov_range` | 50.0 – 90.0 | observation | camera | all | per-env vertical FOV range in deg (once per run), a centre crop-zoom of the frame rendered at EnvSpec.fov, so hi must not exceed fov |
 | `pixel_noise` | 0.0 – 0.05 | observation | camera | all | gaussian pixel noise scale |
 | `env_map_tint` | 0.35 – 0.75 | observation | camera | nyx | per-env HDRI sky tint (Nyx; baked at build -> per-env-fixed) |
 | `env_map_multiplier` | 0.5 – 2.0 | observation | camera | nyx | per-env sky exposure multiplier (Nyx; per-run) |

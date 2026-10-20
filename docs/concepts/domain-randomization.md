@@ -30,7 +30,7 @@ Knob("friction", FloatRange(0.6, 1.4), "physics", "rand.friction_range",
 |-------|---------------|----------|---------------|
 | `physics` | env `__init__`, before any stepping (`randomization/physics.py`) | once per run, per env | friction, mass_shift, com_shift, steer_kp_scale, wheel_kv_scale, armature |
 | `geometry` | the rulebook width at reset (`base_env.reset_idx`); feature mode only | per episode | track_width_scale |
-| `visual` | in the renderer (`randomization/visual.py`) | world_color per episode; mount jitter once per run; env_map baked at build | world_color (YIQ remap), camera_pitch_jitter, camera_pos_jitter, pixel_noise, env_map_tint, env_map_multiplier |
+| `visual` | in the renderer (`randomization/visual.py`) | world_color per episode; mount jitter and FOV range once per run; env_map baked at build | world_color (YIQ remap), camera_pitch_jitter, camera_pos_jitter, camera_fov_range, pixel_noise, env_map_tint, env_map_multiplier |
 | `actuation` | env-side in the sim step (`base_env._apply_action_dr`) | per step | steer_noise, speed_noise, delay_steps |
 | `actuation` (timing) | a per-env command queue drained inside the substep loop (`randomization/actuation_timing.py`, ADR 0005) | latency_ms per episode; jitter and drops per decision | latency_ms, latency_jitter_ms, decision_drop |
 | `image` | env-side on the camera obs (`vision_env._observe_camera` → `apply_image_aug` in `randomization/image_aug.py`) | per step, per sub-env | brightness, contrast, saturation, hue, blur, cutout, noise, gamma, white_balance, vignette, distortion, crop, shot_noise |
@@ -75,8 +75,16 @@ declaration *sites* stay separate.
 - **Visual** (in the [renderer](renderers.md)): a per-episode **world-color YIQ
   remap** (hue/saturation/value shift in chroma space), camera-mount
   pitch/position jitter (Madrona + rasterizer, **once per run** alongside the
-  physics DR), additive pixel noise, and the per-env Nyx sky env-map
-  tint/multiplier (baked at build → per-env-fixed for the run).
+  physics DR), the per-env **vertical FOV range** (`camera_jitter={"fov_deg":
+  (lo, hi)}`, once per run, all renderers), additive pixel noise, and the
+  per-env Nyx sky env-map tint/multiplier (baked at build → per-env-fixed for
+  the run). Every renderer takes one FOV per camera, so the FOV range is a
+  centre crop-zoom of the frame rendered at `EnvSpec.fov`: for a pinhole
+  camera that is exactly the narrower view, at the cropped window's lower
+  resolution, and `fov_deg` may not exceed `fov`. The mount pitch jitter is
+  `±` around `EnvSpec.camera_tilt_deg`, the camera's total downward tilt below
+  horizontal (None keeps the cfg default, 5° down: the cfg's
+  `vision.camera_pitch_deg` tilts the view *up* from the URDF's 15°-down link).
 - **Actuation** (`base_env._apply_action_dr`, env-side in the sim step): k-step
   command latency then per-channel Gaussian noise on `[steer, speed]`.
 - **Actuation timing** (ADR 0005; `randomization/actuation_timing.py`): the
@@ -118,7 +126,7 @@ enforces the matrix (`_validate_knob_compat`): an activated knob either acts or
 | friction, mass_shift, com_shift, steer_kp_scale, wheel_kv_scale, armature | feature + camera | all |
 | steer_noise, speed_noise, delay_steps, latency_ms, latency_jitter_ms, decision_drop | feature + camera | all |
 | track_width_scale | feature only | — (feature envs render nothing) |
-| world_color, pixel_noise, all 15 image knobs | camera only | all |
+| world_color, pixel_noise, camera_fov_range, all 15 image knobs | camera only | all |
 | camera_pitch_jitter, camera_pos_jitter | camera only | madrona, rasterizer |
 | env_map_tint, env_map_multiplier | camera only | nyx |
 

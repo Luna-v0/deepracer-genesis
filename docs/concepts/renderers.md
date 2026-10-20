@@ -64,8 +64,14 @@ the strategy owns every vision decision:
   `merge_fixed_links = False` (the Nyx exporter rejects merged links).
 - **Rasterizer** — per-env Genesis cameras on the CPU backend.
 
-The camera is DeepRacer-native `(160, 120)` RGB, pitched down for a
-forward-looking view. To eyeball what any experiment's cars see — before
+The camera is DeepRacer-native `(160, 120)` RGB with a 90° **vertical** FOV
+(`EnvSpec.fov`; Genesis cameras take the vertical angle), looking 5° below
+horizontal by default: the URDF tilts `camera_link` 15° down and the cfg's
+`vision.camera_pitch_deg` (default 10) rotates the view back *up* from it.
+`EnvSpec.camera_tilt_deg` sets the total downward tilt directly, and
+`DomainRandomizationCamera(camera_jitter={"pitch_deg": ..., "fov_deg": (lo,
+hi)})` randomizes tilt and vertical FOV per env (the FOV as a centre crop-zoom
+of the frame rendered at `fov`). To eyeball what any experiment's cars see — before
 training — use [`experiment.view_zoo`](../api/experiment/visualize.md):
 
 ```python

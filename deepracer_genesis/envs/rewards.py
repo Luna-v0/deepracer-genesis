@@ -85,8 +85,10 @@ def deepracer(env: DeepRacerEnv) -> dict[str, torch.Tensor]:
 
     Returns:
         A mapping from term name to its (N,) per-car reward tensor: progress,
-        speed, centered, heading, steering, action_rate, and off_track. The
-        weighted sum under the spec's ``reward_scales`` is the step reward.
+        speed, centered, heading, steering, steering_sq, action_rate, and
+        off_track. The weighted sum under the spec's ``reward_scales`` is the
+        step reward; ``steering_sq`` is absent from the default scales, so it
+        is off unless a spec scales it.
 
     Note:
         Declares ``reads`` = {d_progress, v_forward, lateral, half_width,
@@ -109,6 +111,12 @@ def deepracer(env: DeepRacerEnv) -> dict[str, torch.Tensor]:
         "centered": torch.exp(-((env.lateral / env.half_width.clamp(min=0.1)) ** 2)) * env.dt,
         "heading": -env.heading_err.abs() * env.dt,
         "steering": -env.actions[:, 0].abs() * env.dt,
+        # quadratic (L2) steering effort, OFF by default (no default scale).
+        # The linear term above charges a full-lock burst and a gentle
+        # sustained turn the same for the same integrated steering; this one
+        # charges full lock 4x a half-lock command, so it discourages
+        # bang-bang steering (2026-10-12 car-timing eval: |steer| ~0.85).
+        "steering_sq": -env.actions[:, 0] ** 2 * env.dt,
         "action_rate": action_rate,
         # negative like heading/steering: signs live in the TERM, scales stay
         # positive. (This was +1*dt until 2026-08: a positive scale *rewarded*

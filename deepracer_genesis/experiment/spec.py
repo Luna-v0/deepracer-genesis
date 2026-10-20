@@ -5,11 +5,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import warnings
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from ..configs.cfgs import DEFAULT_CONTROL_DT_S, SIM_DT
+from ..configs.cfgs import (
+    CAMERA_LINK_TILT_DEG,
+    DEFAULT_CAMERA_PITCH_DEG,
+    DEFAULT_CONTROL_DT_S,
+    SIM_DT,
+)
 from ..physics.limits import MAX_SPEED, MAX_STEERING_DEG, MIN_SPEED
 
 if TYPE_CHECKING:
@@ -97,7 +103,8 @@ def _active_knobs(spec: ExperimentSpec) -> list[tuple]:
     resolve(spec.obs_dr.physics, physics, "obs_dr.physics")
     resolve(spec.obs_dr.camera_jitter,
             {"pitch_deg": BY_NAME["camera_pitch_jitter"],
-             "pos_m": BY_NAME["camera_pos_jitter"]}, "obs_dr.camera_jitter")
+             "pos_m": BY_NAME["camera_pos_jitter"],
+             "fov_deg": BY_NAME["camera_fov_range"]}, "obs_dr.camera_jitter")
     resolve(spec.obs_dr.appearance,
             {"world_color": BY_NAME["world_color"]}, "obs_dr.appearance")
     resolve(spec.obs_dr.env_map,
@@ -201,6 +208,21 @@ def frame_interval_s_of(env: EnvSpec) -> float:
             else float(env.frame_interval_s))
 
 
+def camera_tilt_deg_of(env: EnvSpec) -> float:
+    """Return the downward tilt below horizontal an env spec's camera trains at.
+
+    Args:
+        env: The env spec (``camera_tilt_deg`` None means the cfg default).
+
+    Returns:
+        ``env.camera_tilt_deg``, or the tilt the default link-relative cfg
+        pitch gives (``CAMERA_LINK_TILT_DEG - DEFAULT_CAMERA_PITCH_DEG``, 5).
+    """
+    if env.camera_tilt_deg is not None:
+        return float(env.camera_tilt_deg)
+    return CAMERA_LINK_TILT_DEG - DEFAULT_CAMERA_PITCH_DEG
+
+
 def action_caps(env: EnvSpec) -> dict[str, float]:
     """Return the physical action caps an env spec trains with.
 
@@ -237,7 +259,8 @@ _OUTPUT_ONLY_EVAL = ("telemetry_envs", "keep_checkpoints", "best_metric")
 #: ``EnvSpec`` fields added after launch: absent from ``id()`` while None, so
 #: pre-existing hashes and run dirs stay valid (absent == the old default)
 HASH_EXEMPT_ENV_WHEN_NONE = ("crash_penalty", "episode_length_s", "max_laps",
-                             "control_dt_s", "frame_interval_s")
+                             "control_dt_s", "frame_interval_s",
+                             "camera_tilt_deg")
 #: ``ActionDRSpec`` timing fields: absent from ``id()`` while unset (falsy)
 HASH_EXEMPT_ACTION_DR_WHEN_UNSET = ("latency_ms", "latency_jitter_ms",
                                     "decision_drop")
@@ -251,7 +274,9 @@ class EnvSpec:
         modality: whether the env yields camera images or feature vectors.
         render: which renderer backs a camera env (or none for feature envs).
         resolution: rendered image width/height.
-        fov: camera field of view in degrees.
+        fov: camera field of view in degrees (vertical, as Genesis defines it).
+        camera_tilt_deg: downward tilt of the onboard camera below horizontal,
+            in degrees (None = the cfg default: 5 deg down).
         lookahead_k: number of upcoming waypoints exposed to the policy.
         feature_set: FeatureSet subclass to assemble the state, or None for the default.
         feature_params: tuning knobs (horizons, history lengths) for the feature set.
@@ -285,6 +310,10 @@ class EnvSpec:
     realtime_factor: float = 1.0   # viewer pacing (view="gui"); <=0 = uncapped
     resolution: tuple[int, int] = (160, 120)
     fov: float = 90.0
+    # total downward camera tilt; the builder turns it into the cfg's
+    # link-relative vision.camera_pitch_deg (= 15 - tilt). The per-env pitch DR
+    # is the camera_jitter "pitch_deg" +/- around it. Excluded from id() when None.
+    camera_tilt_deg: float | None = None
     max_speed: float | None = None
     # camera frames stacked along channels (1 = single frame). Gives the
     # actor temporal context (ego-velocity is unobservable from one frame);
@@ -298,12 +327,14 @@ class EnvSpec:
     # the sim2real CNN targets + error channels. feature_params tunes it.
     feature_set: type[FeatureSet] | None = None
     feature_params: dict = field(default_factory=dict)
-    # per-signal actor/critic obs routing (Part K.3), feature mode only. None =
-    # the single "state" vector (default). When set:
+    # per-signal actor/critic obs routing (Part K.3). None = the single "state"
+    # vector (default). When set:
     #   {"base": (block names...), "actor": sel, "critic": sel}
     # where each sel is a subset of base or ("*",) (= all base blocks). The env
     # then emits distinct "obs_actor"/"obs_critic" vectors instead of "state" —
-    # the vector-mode privileged-critic analogue (critic sees a superset).
+    # the vector-mode privileged-critic analogue (critic sees a superset). On a
+    # camera env they ride beside "camera" (a camera policy's proprioception;
+    # training only — the exporter takes camera-only actors).
     obs_routing: dict | None = None
     tracks: tuple[str, ...] = ("reinvent_base",)
     num_envs: int = 512
@@ -376,7 +407,8 @@ class ObsDRSpec:
 
     Attributes:
         image_aug: image augmentation settings for the rendered observation.
-        camera_jitter: per-render camera pose/intrinsics jitter.
+        camera_jitter: per-env camera pose/intrinsics DR: ``pitch_deg`` and
+            ``pos_m`` mount jitter, ``fov_deg`` a vertical-FOV ``(lo, hi)``.
         physics: physics parameter overrides applied env-side at reset.
         appearance: per-env, per-episode color remap of the rendered scene.
         pixel_noise: gaussian per-pixel noise scale added in the render path
@@ -628,13 +660,14 @@ class ExperimentSpec:
     # ------------------------------------------------------------------
     def available_keys(self) -> tuple[str, ...]:
         """Observation keys the env (+ encoder) makes visible to policies."""
-        # Part K.3: routed feature envs emit two vectors instead of "state".
+        # Part K.3: routed envs emit two vectors instead of "state" (camera
+        # envs keep their "camera" key beside them).
         if self.env is not None and self.env.obs_routing is not None:
             keys = ["obs_actor", "obs_critic"]
         else:
             keys = ["state"]
-            if self.env is not None and self.env.modality == "camera":
-                keys.append("camera")
+        if self.env is not None and self.env.modality == "camera":
+            keys.append("camera")
         if self.encoder.kind != "none":
             keys.append(self.encoder.out_key)
         return tuple(keys)
@@ -710,6 +743,15 @@ class ExperimentSpec:
                 % (MIN_SPEED, env.max_speed))
         if env.control_dt_s is not None:
             control_decimation(env.control_dt_s)
+        if env.camera_tilt_deg is not None:
+            tilt = env.camera_tilt_deg
+            if env.modality != "camera":
+                raise SpecError("camera_tilt_deg tilts the onboard camera; it "
+                                "needs a camera env")
+            if (isinstance(tilt, bool) or not isinstance(tilt, (int, float))
+                    or not math.isfinite(tilt) or not -90.0 < tilt < 90.0):
+                raise SpecError("camera_tilt_deg must be a finite number of "
+                                f"degrees in (-90, 90); got {tilt!r}")
         if env.frame_interval_s is not None:
             # a knob either acts or refuses to build: the interval only shapes
             # a camera stack of >= 2 frames
@@ -742,18 +784,27 @@ class ExperimentSpec:
     def _validate_obs_routing(self) -> None:
         """Check per-signal actor/critic obs routing (Part K.3), if declared.
 
+        On a camera env, routing gives a camera actor a few proprioceptive
+        vectors (e.g. last action + speed) beside its frames while the critic
+        keeps the full state; it needs a camera policy whose actor reads the
+        frames. Training only: the ONNX exporter and the car node take a
+        camera-only actor, so such an actor cannot be exported yet.
+
         Raises:
-            SpecError: If routing is set on a camera env, or its base/actor/
-                critic block selections are empty or name unknown blocks.
+            SpecError: If routing is set on a camera env whose policy is not a
+                camera policy, or its base/actor/critic block selections are
+                empty or name unknown blocks.
         """
         routing = self.env.obs_routing
         if routing is None:
             return
         from ..envs.features import FEATURE_BLOCKS
-        if self.env.modality != "feature":
+        if self.env.modality == "camera" and (
+                self.policy.cnn is None or "camera" not in self.policy.actor_keys):
             raise SpecError(
-                "obs_routing is per-signal feature routing; it needs a feature "
-                "env (camera obs stays routed per key)")
+                "obs_routing on a camera env adds vectors beside the frames of "
+                "a camera policy (CNN, actor reads 'camera'); a vector policy "
+                "routes per-signal features from a feature env")
         base = tuple(routing.get("base", ()))
         if not base:
             raise SpecError("obs_routing needs a non-empty 'base' block list")
@@ -895,6 +946,22 @@ class ExperimentSpec:
         if (obs_dr.image_aug or obs_dr.camera_jitter or obs_dr.pixel_noise) \
                 and env.modality != "camera":
             raise SpecError("DomainRandomizationCamera requires a camera env")
+        fov_range = obs_dr.camera_jitter.get("fov_deg")
+        if fov_range is not None:
+            try:
+                if isinstance(fov_range, (str, bytes)) or len(fov_range) != 2:
+                    raise TypeError
+                lo, hi = float(fov_range[0]), float(fov_range[1])
+            except (TypeError, ValueError):
+                raise SpecError(
+                    "camera_jitter['fov_deg'] must be a (lo, hi) vertical-FOV "
+                    f"range in degrees; got {fov_range!r}") from None
+            # the per-env view is a centre crop of the frame rendered at fov
+            if not 0.0 < lo <= hi <= env.fov:
+                raise SpecError(
+                    "camera_jitter['fov_deg'] must satisfy 0 < lo <= hi <= fov "
+                    f"(each env's view is a crop of the {env.fov} deg render; it "
+                    f"cannot widen it); got {fov_range!r}")
 
     def _validate_action_dr(self) -> None:
         """Check action-DR magnitudes, the timing ranges, and their exclusions.
@@ -1048,14 +1115,18 @@ class ExperimentSpec:
         """
         if "*" in keys or "state" in keys:
             return {"*"}
-        # Part K.3 routed vectors: the actor/critic each carry their own blocks.
+        # Part K.3 routed vectors: the actor/critic each carry their own blocks
+        # (plus, on a camera env, what the frames recover).
         if "obs_actor" in keys or "obs_critic" in keys:
             out: set[str] = set()
             if "obs_actor" in keys:
                 out |= self._routed_signals("actor")
             if "obs_critic" in keys:
                 out |= self._routed_signals("critic")
-            return {"*"} if "*" in out else out
+            if "*" in out:
+                return {"*"}
+            rest = keys - {"obs_actor", "obs_critic"}
+            return out | self._signals_for_keys(rest) if rest else out
         # pixel-only consumer: raw camera or a CNN encoding over it. It can only
         # recover the pixel_observable signals.
         from ..envs.signals import SIGNALS

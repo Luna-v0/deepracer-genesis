@@ -179,7 +179,9 @@ def cmd_grid(args) -> int:
     names = [args.knob] if args.knob else []
     session = _build_session(args, names)
     session.teleport(waypoint=args.waypoint)
-    if knob and knob.kind == "mount":
+    if knob and knob.name == "camera_fov_range":
+        session.reroll_fov(knob.space.lo, knob.space.hi, seed=args.seed)
+    elif knob and knob.kind == "mount":
         session.reroll_mount(
             knob.space.m if knob.name == "camera_pitch_jitter" else 0.0,
             knob.space.m if knob.name == "camera_pos_jitter" else 0.0,

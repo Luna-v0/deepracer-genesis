@@ -46,3 +46,35 @@ def test_penalty_terms_are_nonpositive_and_bonuses_nonnegative():
         assert (terms[name] <= 0).all(), f"{name} must be a penalty term"
     for name in ("progress", "speed", "centered"):
         assert (terms[name] >= 0).all(), f"{name} must be a bonus term"
+
+
+def test_steering_sq_is_a_quadratic_penalty_on_the_issued_steer():
+    """steering_sq = -steer^2 * dt: full lock costs 4x a half-lock command."""
+    env = _StubEnv()
+    env.actions = torch.tensor([[1.0, 0.5], [0.5, 0.5]])
+    terms = deepracer(env)
+    assert torch.allclose(terms["steering_sq"], torch.tensor([-0.02, -0.005]))
+    assert (deepracer(_StubEnv())["steering_sq"] <= 0).all()
+
+
+def test_steering_sq_is_off_by_default_and_summed_when_scaled():
+    """The term is never summed unless a spec scales it (default scales lack it)."""
+    from deepracer_genesis.configs.cfgs import get_env_cfg
+    from deepracer_genesis.envs.mdp import compute_reward
+
+    defaults = get_env_cfg()["reward"]["reward_scales"]
+    assert "steering_sq" not in defaults
+
+    def reward(scales):
+        env = _StubEnv()
+        env.reward_terms = deepracer
+        env.reward_scales = dict(scales)
+        env.rew_buf = torch.zeros(2)
+        env.episode_sums = {k: torch.zeros(2) for k in scales}
+        compute_reward(env)
+        return env.rew_buf.clone()
+
+    base = reward(defaults)
+    with_sq = reward({**defaults, "steering_sq": 1.0})
+    steer = _StubEnv().actions[:, 0]
+    assert torch.allclose(with_sq - base, -(steer ** 2) * 0.02)

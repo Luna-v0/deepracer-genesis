@@ -1,10 +1,10 @@
 """Visual domain-randomization *definitions* (Part L).
 
 The single home for the appearance/observation DR math — world-color YIQ remap,
-per-episode camera-mount jitter, and pixel noise — while the renderer remains
-the *application* site (it imports and calls these). Keeping the sampling here
-means "what visual knobs exist" lives in one place, not scattered across the
-renderer subclasses.
+per-env camera-mount jitter, the per-env FOV crop-zoom, and pixel noise — while
+the renderer remains the *application* site (it imports and calls these).
+Keeping the sampling here means "what visual knobs exist" lives in one place,
+not scattered across the renderer subclasses.
 """
 
 from __future__ import annotations
@@ -103,6 +103,63 @@ def add_pixel_noise(img: torch.Tensor, scale: float) -> torch.Tensor:
     if scale <= 0:
         return img
     return (img + torch.randn_like(img) * scale).clamp(0, 1)
+
+
+def sample_fov_deg(n: int, lo: float, hi: float, *,
+                   generator: torch.Generator) -> torch.Tensor:
+    """Draw ``n`` per-env vertical FOVs uniformly on ``[lo, hi]`` degrees.
+
+    Args:
+        n: Number of environments to sample for.
+        lo: Narrowest vertical FOV in degrees.
+        hi: Widest vertical FOV in degrees.
+        generator: A CPU ``torch.Generator`` (the draw never touches the global
+            RNG, so turning the knob on leaves spawn and image-aug streams alone).
+
+    Returns:
+        An ``(n,)`` CPU float tensor of FOVs in degrees.
+    """
+    return lo + (hi - lo) * torch.rand(n, generator=generator, device=generator.device)
+
+
+def fov_zoom(fov_deg: torch.Tensor, render_fov_deg: float) -> torch.Tensor:
+    """Return the centre-crop scale that turns a ``render_fov_deg`` frame into ``fov_deg``.
+
+    A pinhole image's half-extent is ``tan(fov / 2)``, so the narrower view is
+    the central ``tan(fov / 2) / tan(render_fov / 2)`` of the wider one on both
+    axes (Genesis FOVs are vertical; the aspect ratio is kept).
+
+    Args:
+        fov_deg: Target vertical FOV(s) in degrees, at most ``render_fov_deg``.
+        render_fov_deg: Vertical FOV the frame was rendered at.
+
+    Returns:
+        The per-env zoom in ``(0, 1]`` (1 = the rendered view itself).
+    """
+    half = torch.deg2rad(torch.as_tensor(fov_deg, dtype=torch.float32) / 2)
+    return torch.tan(half) / math.tan(math.radians(render_fov_deg) / 2)
+
+
+def apply_fov_zoom(img: torch.Tensor, zoom: torch.Tensor) -> torch.Tensor:
+    """Centre-crop each frame by its zoom and resample it back to full size.
+
+    For a pinhole camera this is exactly the narrower-FOV view, at the lower
+    effective resolution of the cropped window (bilinear resampling).
+
+    Args:
+        img: ``(N, C, H, W)`` float frames rendered at the wide FOV.
+        zoom: ``(N,)`` per-frame crop scales in ``(0, 1]`` (see :func:`fov_zoom`).
+
+    Returns:
+        The zoomed frames, same shape as ``img``.
+    """
+    n = img.shape[0]
+    theta = torch.zeros(n, 2, 3, device=img.device, dtype=img.dtype)
+    theta[:, 0, 0] = zoom
+    theta[:, 1, 1] = zoom
+    grid = torch.nn.functional.affine_grid(theta, list(img.shape), align_corners=False)
+    return torch.nn.functional.grid_sample(
+        img, grid, mode="bilinear", padding_mode="border", align_corners=False)
 
 
 def sample_mount_transforms(base_T: torch.Tensor, jitter_deg: float,
