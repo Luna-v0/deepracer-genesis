@@ -14,7 +14,8 @@ Each knob also carries its thesis **group** — the sim2real gap it closes:
 `by_group()`); nothing dispatches on it.
 
 Suggested ranges are starting points (the catalog's `Space` defaults), not
-live config values. To browse programmatically:
+live config values. The values set from measurements of the real car, and where
+each comes from, are on [Car calibration](calibration.md). To browse programmatically:
 
 ```python
 from deepracer_genesis.randomization.catalog import CATALOG, BY_NAME, by_group, by_layer
@@ -29,8 +30,8 @@ Which pipeline stage turns each layer on:
 | Catalog layer | Pipeline stage |
 |---------------|----------------|
 | Physics | `DomainRandomizationPhysics(...)` |
-| Image + camera-mount jitter + FOV range | `DomainRandomizationCamera(...)` (`camera_jitter={"pitch_deg", "pos_m", "fov_deg"}`) |
-| Actuation (noise, legacy `delay_steps`, and the ms timing knobs) | `DomainRandomizationActions(...)` |
+| Image + camera-mount jitter/height + FOV range + camera stalls | `DomainRandomizationCamera(...)` (`camera_jitter={"pitch_deg", "pos_m", "fov_deg", "height_m"}`, or `camera_mount_height_m=...`; `camera_stall_p`/`camera_stall_dur`) |
+| Actuation (noise, legacy `delay_steps`, the ms timing knobs, steering asymmetry, the throttle curve) | `DomainRandomizationActions(...)` |
 | Visual `world_color` | `DomainRandomizationTrackAppearance(strength=...)` |
 | World/scene (tracks, widths, looks, walls) | the [track zoo](../guides/track-zoo.md) track list + `random_direction` |
 
@@ -64,6 +65,7 @@ around that period.
 | `camera_pitch_jitter` | ±2.0 | observation | camera | madrona + rasterizer | +/- deg mount pitch (per env, once per run) |
 | `camera_pos_jitter` | ±0.01 | observation | camera | madrona + rasterizer | +/- m mount position (per env, once per run) |
 | `camera_fov_range` | 50.0 – 90.0 | observation | camera | all | per-env vertical FOV range in deg (once per run), a centre crop-zoom of the frame rendered at EnvSpec.fov, so hi must not exceed fov |
+| `camera_mount_height` | ±0.05 | observation | camera | madrona + rasterizer | additive z offset on the camera mount (per env, once per run), applied along the camera_link's own axis (tilted ~15 deg from vertical by the URDF mount angle); (0, 0) = off, the sim's unchanged default (~16 cm); measured car value 13.5 cm (car-session-2026-10-16, hand-measured) |
 | `pixel_noise` | 0.0 – 0.05 | observation | camera | all | gaussian pixel noise scale |
 | `env_map_tint` | 0.35 – 0.75 | observation | camera | nyx | per-env HDRI sky tint (Nyx; baked at build -> per-env-fixed) |
 | `env_map_multiplier` | 0.5 – 2.0 | observation | camera | nyx | per-env sky exposure multiplier (Nyx; per-run) |
@@ -78,6 +80,11 @@ around that period.
 | `latency_ms` | 30.0 – 90.0 | dynamics | camera + feature | all | per-episode command latency range in ms, resolved to whole physics substeps (10 ms); placeholder until the Evo is measured |
 | `latency_jitter_ms` | ±10.0 | dynamics | camera + feature | all | +/- ms uniform per-decision jitter on the episode's latency |
 | `decision_drop` | 0.0 – 0.1 | dynamics | camera + feature | all | per-decision probability the command is dropped (the previous one holds one more period) |
+| `steer_asym_ratio` | 0.588 – 1.7 (log) | dynamics | camera + feature | all | per-episode left/right steering-gain ratio r=g_L/g_R, log-uniform (a measured ~1.5x car pull needs lo<=1/1.5 and hi>=1.5); None = off (today's symmetric steering, unchanged) |
+| `steer_asym_trim` | ±0.12 | dynamics | camera + feature | all | per-episode steering trim b ~ U(-trim, trim), added after the gain; 0 = off |
+| `steer_asym_symmetric_frac` | 0.0 – 1.0 | dynamics | camera + feature | all | probability an episode draws symmetric gains (r=1, b=0) instead of the asymmetric draw; 0 = every episode (with the knob on) is asymmetric |
+| `throttle_scale` | 0.3 – 1.0 | dynamics | camera + feature | all | stock navigation-node throttle law throttle = scale * f(x), f(x) = -1.2x^2 + 2.2x, x = (speed_action+1)/2, replacing the direct linear action->speed map; None = off (today's behaviour) |
+| `throttle_deadband` | 0.0 – 0.5 | dynamics | camera + feature | all | static-friction threshold on the throttle fraction below which the car does not move (speed forced to 0); needs throttle_scale set; 0 = off |
 
 ## Image (post-render pixel pipeline)
 
@@ -98,6 +105,8 @@ around that period.
 | `shot_noise` | 0.0 – 0.05 | observation | camera | all | brightness-dependent (sqrt-intensity) sensor noise |
 | `latency_steps` | 0 – 2 | observation | camera | all | camera pipeline delay in control steps (likely the largest untreated sim2real gap for a 4 m/s car) |
 | `frame_drop` | 0.0 – 0.1 | observation | camera | all | per-step probability of repeating the previous frame |
+| `camera_stall_p` | 0.0 – 0.3 | observation | camera | all | probability per second that the camera stream stalls (as measured on the car under CPU load); 0 = off. Models the inference-NODE path: the observation freezes (repeats the last frame stack) but decisions keep being made on the stale frames — unlike the car's e2e_drive fallback, which holds then zeroes the command after 0.5 s (not modelled here) |
+| `camera_stall_dur` | 1.0 – 1.5 | observation | camera | all | (lo, hi) stall duration range in seconds, drawn per stall event; needs camera_stall_p > 0 |
 
 ---
 

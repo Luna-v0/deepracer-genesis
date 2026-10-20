@@ -13,6 +13,8 @@ renders with zero delay, so we inject it here.
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -118,4 +120,129 @@ class FrameLatency:
         """Ring-buffer step: emit the oldest frame, push the newest."""
         out = self._hist[:, -1].clone()
         self._hist = torch.cat([frame.unsqueeze(1), self._hist[:, :-1]], dim=1)
+        return out
+
+
+class CameraStall:
+    """Per-env multi-second camera-stall events, advanced once per control step.
+
+    Models the stream stalls measured on the car (CPU-saturated inference
+    node; 2026-10-16: >= 1 s pauses in 8 of 10 runs, 3-13 s into driving.
+    The drive watchdog cut every stall at 1.0 s, so lengths beyond 1 s are
+    unknown and the default 1.0-1.5 s range is a choice; see
+    docs/reference/calibration.md#camera-stalls): with probability
+    ``p_per_s`` per second, an idle env starts a
+    stall of duration ``d ~ U(dur_lo, dur_hi)`` seconds, during which the
+    observation FREEZES — the exact frame at stall onset is repeated every
+    step (so a frame stack fully fills with it once the stall outlasts the
+    stack depth) — while the caller keeps stepping and deciding on the stale
+    frame, exactly the inference-NODE behaviour. This differs from the car's
+    ``e2e_drive`` fallback script, which holds the last command then zeroes
+    it after 0.5 s (a watchdog on the DRIVE side, not an observation effect;
+    not modelled here).
+
+    Independent of :class:`FrameLatency`: a stall may start while a small
+    per-step latency/drop is also active; apply this AFTER ``FrameLatency``
+    so the frozen frame is the one the policy would otherwise have seen.
+
+    Attributes:
+        num_envs: Number of parallel envs.
+        p_per_s: Probability per second that an idle env starts a stall.
+        dur_lo: Lower bound of the stall-duration draw, in seconds.
+        dur_hi: Upper bound of the stall-duration draw, in seconds.
+        dt: Control step in seconds (the probability/duration resolution).
+    """
+
+    def __init__(self, num_envs: int, p_per_s: float, dur_lo: float,
+                dur_hi: float, dt: float, device) -> None:
+        """Configure the buffer.
+
+        Args:
+            num_envs: Number of parallel envs (rows of the frame batch).
+            p_per_s: Stall probability per second (``0`` disables it).
+            dur_lo: Lower bound of the stall duration, in seconds.
+            dur_hi: Upper bound of the stall duration, in seconds.
+            dt: Control step in seconds.
+            device: Torch device the frames and state live on.
+
+        Raises:
+            ValueError: If ``p_per_s`` is negative or ``dur_hi < dur_lo``.
+        """
+        if p_per_s < 0:
+            raise ValueError(f"camera_stall_p must be >= 0; got {p_per_s}")
+        if dur_hi < dur_lo:
+            raise ValueError(
+                f"camera_stall_dur must satisfy lo <= hi; got {(dur_lo, dur_hi)}")
+        self.num_envs = int(num_envs)
+        self.p_per_s = float(p_per_s)
+        self.dur_lo = float(dur_lo)
+        self.dur_hi = float(dur_hi)
+        self.dt = float(dt)
+        self._device = device
+        # per-step probability of STARTING a stall, from the per-second rate
+        self._p_step = 1.0 - math.exp(-self.p_per_s * self.dt)
+        self._remaining = torch.zeros(self.num_envs, device=device)
+        self._active = torch.zeros(self.num_envs, dtype=torch.bool, device=device)
+        self._frozen: torch.Tensor | None = None   # (N, C, H, W) frame held during a stall
+
+    def reset(self, env_ids: torch.Tensor) -> None:
+        """End any in-progress stall for the given (respawned) envs.
+
+        Args:
+            env_ids: Indices of envs that were just respawned.
+        """
+        if len(env_ids) == 0:
+            return
+        self._remaining[env_ids] = 0.0
+        self._active[env_ids] = False
+
+    def reseed(self, env_ids: torch.Tensor, frame: torch.Tensor) -> None:
+        """Clear any stall state for respawned envs so they see ``frame`` fresh.
+
+        Args:
+            env_ids: Indices of envs that were just respawned.
+            frame: Current rendered frames ``(N, C, H, W)`` (unused beyond
+                sizing the frozen-frame buffer on the very first call).
+        """
+        if len(env_ids) == 0:
+            return
+        if self._frozen is None:
+            self._frozen = frame.clone()
+        self.reset(env_ids)
+
+    def advance(self, frame: torch.Tensor) -> torch.Tensor:
+        """Possibly start a stall, then return the frame the policy observes.
+
+        Args:
+            frame: Current (post-latency) frames ``(N, C, H, W)``.
+
+        Returns:
+            ``frame`` for envs not stalled; the frozen onset frame, repeated,
+            for envs mid-stall.
+        """
+        n = self.num_envs
+        if self._frozen is None:
+            self._frozen = frame.clone()
+        pre_active = self._active.clone()   # stalled BEFORE this step's draw
+        idle = ~pre_active
+        if self._p_step > 0 and idle.any():
+            coin = torch.rand(n, device=frame.device)
+            start = idle & (coin < self._p_step)
+            if start.any():
+                dur = self.dur_lo + (self.dur_hi - self.dur_lo) * torch.rand(
+                    n, device=frame.device)
+                self._remaining = torch.where(start, dur, self._remaining)
+                self._frozen = torch.where(start[:, None, None, None], frame, self._frozen)
+                self._active = self._active | start
+        out = torch.where(self._active[:, None, None, None], self._frozen, frame)
+        # count this step toward the duration only for envs ALREADY mid-stall
+        # (a just-started env claims its full duration starting NOW, so the
+        # onset step itself doesn't consume any of it)
+        self._remaining = torch.where(pre_active, self._remaining - self.dt,
+                                      self._remaining)
+        ended = pre_active & (self._remaining <= 0.0)
+        if ended.any():
+            self._active = self._active & ~ended
+            self._remaining = torch.where(ended, torch.zeros_like(self._remaining),
+                                          self._remaining)
         return out

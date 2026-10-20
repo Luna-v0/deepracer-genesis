@@ -162,6 +162,24 @@ def apply_fov_zoom(img: torch.Tensor, zoom: torch.Tensor) -> torch.Tensor:
         img, grid, mode="bilinear", padding_mode="border", align_corners=False)
 
 
+def sample_mount_height(lo: float, hi: float, n: int, device) -> torch.Tensor:
+    """Draw a per-env additive camera-mount height offset, once per run.
+
+    Args:
+        lo: Lower bound of the ``(lo, hi)`` offset range, in metres.
+        hi: Upper bound of the offset range, in metres.
+        n: Number of environments to sample for.
+        device: Torch device for the returned tensor.
+
+    Returns:
+        An ``(n,)`` tensor of offsets uniform on ``[lo, hi]``, or all-``lo``
+        when ``lo == hi`` (a fixed, non-randomized offset).
+    """
+    if lo == hi:
+        return torch.full((n,), float(lo), device=device)
+    return uniform(lo, hi, (n,), device)
+
+
 def sample_mount_transforms(base_T: torch.Tensor, jitter_deg: float,
                             jitter_pos: float, n: int, device) -> torch.Tensor:
     """Jitter the camera-mount transform per env.

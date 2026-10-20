@@ -23,6 +23,28 @@ Throttle is **unidirectional** (no reverse): `-1 → min_speed`, `+1 → max_spe
 discrete `action_table` of `(steer, speed)` pairs is supported — a scalar action
 indexes it before mapping.
 
+### Optional: the car's stock throttle curve
+
+The direct linear map above is what the sim assumes by default. The real
+car's stock navigation node instead maps speed through a throttle law,
+`throttle = scale * f(x)`, `f(x) = -1.2x² + 2.2x`, `x = (a + 1) / 2`
+(`f(0) = 0`, `f(1) = 1.0`), plus a static-friction deadband the mat imposes
+below ~0.35 throttle. `DomainRandomizationActions(throttle_scale=...,
+throttle_deadband=...)` (sim2real calibration, 2026-10-17) swaps in this law:
+
+```python
+x = (actions[:, 1] + 1) * 0.5
+throttle = clip(scale * (-1.2*x**2 + 2.2*x), 0, 1)
+speed = 0 if throttle < deadband else min_speed + throttle * (max_speed - min_speed)
+```
+
+`throttle_scale=None` (the default) keeps the direct linear map unchanged;
+`throttle_deadband` needs `throttle_scale` set, and forces a **full stop**
+(not the `min_speed` floor) below threshold — modelling the car simply not
+moving, not idling at its lowest trained speed. See
+[Car calibration](../reference/calibration.md#throttle-curve) for the measured
+values (`scale=0.45`, `deadband=0.35`) and where they come from.
+
 ### Ackermann front steering
 
 The commanded center angle `δ` is split into per-wheel angles so the inner wheel
@@ -64,6 +86,13 @@ summed — or to a bare `(N,)` tensor that *is* the step reward (see
 | `steering_sq` | `−steer_action²·dt` | discourage full-lock steering (off unless scaled) |
 | `action_rate` | `−‖aₜ − aₜ₋₁‖²·dt` | smooth control |
 | `off_track` | `−(lateral outside half_width − wheel_margin)·dt` | penalize edge-riding |
+
+`steer_action` and `aₜ` are the command the policy **chose** (`env.actions`,
+clipped to `[-1, 1]`). Action DR (Gaussian noise, the steering asymmetry) acts
+only on the command sent to the actuator (`env.applied_actions`), so the policy
+is never observed or charged on the perturbation, as on the car, whose node only
+knows what it chose. The legacy `delay_steps` is the one exception: it still
+feeds the features and penalties the delayed command (ADR 0005).
 
 `steering_sq` has no default scale, so it is computed but never summed unless a
 spec scales it (`RewardShaping(scales={..., "steering_sq": w})`). It exists

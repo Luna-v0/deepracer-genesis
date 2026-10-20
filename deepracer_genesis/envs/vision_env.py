@@ -63,6 +63,16 @@ class VisionDeepRacerEnv(DeepRacerEnv):
             self._frame_latency = FrameLatency(self.num_envs, lat, drop, self.device)
         else:
             self._frame_latency = None
+        # camera stall events (multi-second stream freeze, node-path behaviour);
+        # None when disabled. Applied AFTER frame latency, before the stack push.
+        stall_p = float(self.image_aug.get("camera_stall_p", 0.0) or 0.0)
+        if stall_p > 0:
+            from ..randomization.latency import CameraStall
+            dur_lo, dur_hi = self.image_aug.get("camera_stall_dur") or (1.0, 1.5)
+            self._camera_stall = CameraStall(self.num_envs, stall_p, dur_lo, dur_hi,
+                                             self.dt, self.device)
+        else:
+            self._camera_stall = None
 
     @property
     def camera_stack(self) -> torch.Tensor | None:
@@ -95,6 +105,8 @@ class VisionDeepRacerEnv(DeepRacerEnv):
             # (possibly delayed) frames the policy observes — as on the car.
             if self._frame_latency is not None:
                 frame = self._frame_latency.advance(frame)
+            if self._camera_stall is not None:
+                frame = self._camera_stall.advance(frame)
             if self._stack_buf is not None:
                 self._push_stack(frame)
             self.obs_image_buf = frame
@@ -103,6 +115,8 @@ class VisionDeepRacerEnv(DeepRacerEnv):
             # this step, so only the respawned rows take the new frame.
             if self._frame_latency is not None:
                 self._frame_latency.reseed(env_ids, frame)
+            if self._camera_stall is not None:
+                self._camera_stall.reseed(env_ids, frame)
             obs = self.obs_image_buf.clone()
             obs[env_ids] = frame[env_ids]
             self.obs_image_buf = obs
@@ -135,6 +149,8 @@ class VisionDeepRacerEnv(DeepRacerEnv):
         """Drop camera-latency and frame-stack history for respawned envs."""
         if self._frame_latency is not None:
             self._frame_latency.reset(env_ids)
+        if self._camera_stall is not None:
+            self._camera_stall.reset(env_ids)
         if self._stack_buf is not None:
             self._stack_prime[env_ids] = True
 

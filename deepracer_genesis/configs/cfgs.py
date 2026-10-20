@@ -151,6 +151,11 @@ def get_env_cfg(vision=False, track="reinvent_base", randomize=False,
             "armature_range": (0.0, 0.01),
             "camera_pitch_jitter_deg": 2.0,
             "camera_pos_jitter_m": 0.005,
+            # additive z offset on the camera mount (rand.camera_mount_height
+            # catalog knob), once per run; (0, 0) = off, sim's unchanged
+            # default height (~16 cm; the measured car value is 13.5 cm, by
+            # hand on 2026-10-16: docs/reference/calibration.md)
+            "camera_mount_height_m": (0.0, 0.0),
             # feature-mode geometry DR: per-episode scale on the rulebook track
             # half-width (sim2real: printed tracks measured wider). Off = (1,1).
             "track_width_scale": (1.0, 1.0),

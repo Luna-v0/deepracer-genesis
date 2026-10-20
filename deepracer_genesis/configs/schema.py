@@ -124,6 +124,7 @@ class RandConfig(TypedDict):
     armature_range: tuple
     camera_pitch_jitter_deg: float
     camera_pos_jitter_m: float
+    camera_mount_height_m: tuple   # (lo, hi) additive z offset, once per run; (0, 0) = off
 
 
 class EnvConfig(TypedDict):

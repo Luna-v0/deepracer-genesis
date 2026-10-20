@@ -2,7 +2,7 @@
 
 import torch
 
-from deepracer_genesis.randomization.image_aug import apply_image_aug
+from deepracer_genesis.randomization.image_aug import _barrel_distort, apply_image_aug
 
 
 def test_brightness_is_multiplicative():
@@ -57,6 +57,18 @@ def test_distortion_preserves_shape_and_range():
     out = apply_image_aug(img, {"distortion": 0.2})
     assert out.shape == img.shape and torch.isfinite(out).all()
     assert out.min() >= 0.0 and out.max() <= 1.0
+
+
+def test_positive_distortion_is_barrel():
+    """k > 0 bows a straight line outward (barrel): the ends of a line below
+    the centre move toward the centre. The car's lens is k ~ +0.29 here."""
+    img = torch.zeros(1, 1, 120, 160)
+    img[0, 0, 100, :] = 1.0                     # a straight line below the centre
+    for k, ends_move_in in ((0.2, True), (-0.2, False)):
+        out = _barrel_distort(img, torch.tensor([k]))[0, 0]
+        centre_row = int(out[:, 80].argmax())
+        edge_row = int(out[:, 2].argmax())
+        assert (edge_row < centre_row) is ends_move_in, (k, centre_row, edge_row)
 
 
 def test_shot_noise_perturbs_and_clamps():

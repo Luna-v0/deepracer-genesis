@@ -104,8 +104,25 @@ CATALOG: list[Knob] = [
     Knob("camera_pos_jitter", SymRange(0.01), "visual", "rand.camera_pos_jitter_m",
          ("camera",), "+/- m mount position (per env, once per run)",
          modalities=_CAMERA, renderers=_MOUNT_RENDERERS, group="observation"),
+    # Provenance: car lens 13.5 cm above the floor (hand-measured 2026-10-16,
+    # an input to the camera FOV fit); sim camera_link ~0.16 m at spawn (read
+    # off the built scene 2026-10-17) -> the calibrated example's -0.025.
+    # docs/reference/calibration.md#camera-mount-height
+    Knob("camera_mount_height", FloatRange(-0.05, 0.05), "visual",
+         "rand.camera_mount_height_m", ("camera",),
+         "additive z offset on the camera mount, drawn once per run (same "
+         "mechanism as camera_pos_jitter, applied along the camera_link's own "
+         "axis — tilted ~15 deg from vertical by the URDF mount angle, so a "
+         "pure-vertical delta needs a small compensation); (0, 0) = off, the "
+         "sim's unchanged default (~16 cm); the measured car value is 13.5 cm "
+         "(car-session-2026-10-16: lens height, hand-measured)",
+         modalities=_CAMERA, renderers=_MOUNT_RENDERERS, group="observation"),
     # every renderer takes one fov per camera, so the per-env FOV is a centre
     # crop-zoom of the frame rendered at EnvSpec.fov (renderers._CameraRenderer)
+    # Provenance: the car's vertical FOV is 43.6 +/-1 deg centre-equivalent,
+    # 47.2 +/-2 edge to edge (2026-10-16, one taped-grid frame, pinhole and
+    # fisheye fits). The suggested 50-90 below does NOT contain it; the
+    # calibrated example uses 38-52. docs/reference/calibration.md#vertical-fov
     Knob("camera_fov_range", FloatRange(50.0, 90.0), "visual",
          "vision.camera_fov_range", ("camera",),
          "per-env vertical FOV range in deg (once per run), a centre crop-zoom "
@@ -121,6 +138,9 @@ CATALOG: list[Knob] = [
          ("camera",), "per-env sky exposure multiplier (Nyx; per-run)",
          modalities=_CAMERA, renderers=_NYX_ONLY, group="observation"),
     # ---- actuation (env-side action DR in the sim step) ----
+    # The noise and the steering asymmetry act on the actuated command only
+    # (env.applied_actions); env.actions keeps the policy's chosen command,
+    # which the features and the penalties read (QUESTIONS 8d, 2026-10-20).
     Knob("steer_noise", FloatRange(0.0, 0.05), "actuation", "action_dr.steer_noise",
          ("actions",), "gaussian steering-command noise scale", group="dynamics"),
     Knob("speed_noise", FloatRange(0.0, 0.05), "actuation", "action_dr.speed_noise",
@@ -129,6 +149,10 @@ CATALOG: list[Knob] = [
          ("actions",), "command latency in steps (legacy: features read the "
          "delayed command; prefer latency_ms)", group="dynamics"),
     # ---- actuation: timing in ms (per-env queue inside the substep loop) ----
+    # Provenance: still placeholders. On the car (2026-10-16) the node callback
+    # took 65 ms median (inference 7-11 ms) and frames reached the node every
+    # 92-124 ms (median) while driving; the camera-to-publish delay is logged
+    # but not analysed. docs/reference/calibration.md#timing
     Knob("latency_ms", FloatRange(30.0, 90.0), "actuation", "action_dr.latency_ms",
          ("actions",), "per-episode command latency range in ms, resolved to "
          "whole physics substeps (10 ms); placeholder until the Evo is measured",
@@ -141,6 +165,47 @@ CATALOG: list[Knob] = [
          "action_dr.decision_drop", ("actions",),
          "per-decision probability the command is dropped (the previous one "
          "holds one more period)", group="dynamics"),
+    # ---- actuation: steering asymmetry (sim2real car-pull calibration) ----
+    # Provenance: the user reported the car pulls ~1.5x to one side
+    # (2026-10-17; method not recorded, side not stated). The trim is NOT
+    # measured (car-straight runs pending); 0.12 is the scratch wrapper's
+    # value. docs/reference/calibration.md#steering-asymmetry
+    # per episode: r = g_L/g_R log-uniform; g_L=sqrt(r), g_R=1/sqrt(r); applied
+    # to the commanded steering AFTER steer_noise/speed_noise/latency:
+    #   s' = clip(s * (g_L if s > 0 else g_R) + b, -1, 1)
+    Knob("steer_asym_ratio", FloatRange(1.0 / 1.7, 1.7, log=True), "actuation",
+         "action_dr.steer_asym_ratio_range", ("heading_err",),
+         "per-episode left/right steering-gain ratio r=g_L/g_R, log-uniform "
+         "(a measured ~1.5x car pull needs lo<=1/1.5 and hi>=1.5); None = off "
+         "(today's symmetric steering, unchanged)", group="dynamics"),
+    Knob("steer_asym_trim", SymRange(0.12), "actuation",
+         "action_dr.steer_asym_trim", ("heading_err",),
+         "per-episode steering trim b ~ U(-trim, trim), added after the gain; "
+         "0 = off", group="dynamics"),
+    Knob("steer_asym_symmetric_frac", FloatRange(0.0, 1.0), "actuation",
+         "action_dr.steer_asym_symmetric_frac", ("heading_err",),
+         "probability an episode draws symmetric gains (r=1, b=0) instead of "
+         "the asymmetric draw; 0 = every episode (with the knob on) is "
+         "asymmetric", group="dynamics"),
+    # ---- actuation: stock throttle curve + static-friction deadband ----
+    # Provenance: the law matched the car node's logged throttle exactly (run
+    # R05, 2026-10-16); on the track mat 0.35 sent stalls the car, 0.45 drives
+    # it (measured before that session). The m/s per throttle is not measured.
+    # docs/reference/calibration.md#throttle-curve
+    # replaces the direct linear speed map with the car's nav-node law:
+    #   x = (speed_action + 1) / 2; throttle = scale * (-1.2x^2 + 2.2x)
+    #   speed = 0 if throttle < deadband else min_speed + throttle*(max_speed-min_speed)
+    Knob("throttle_scale", FloatRange(0.3, 1.0), "actuation",
+         "action_dr.throttle_scale", ("v_forward",),
+         "stock navigation-node throttle law throttle = scale * f(x), "
+         "f(x) = -1.2x^2 + 2.2x, x = (speed_action+1)/2, replacing the "
+         "direct linear action->speed map; None = off (today's behaviour)",
+         group="dynamics"),
+    Knob("throttle_deadband", FloatRange(0.0, 0.5), "actuation",
+         "action_dr.throttle_deadband", ("v_forward",),
+         "static-friction threshold on the throttle fraction below which the "
+         "car does not move (speed forced to 0); needs throttle_scale set; "
+         "0 = off", group="dynamics"),
     # ---- image (env-side image DR on the camera obs) ----
     Knob("brightness", FloatRange(0.7, 1.3), "image", "obs_dr.image_aug.brightness",
          ("camera",), modalities=_CAMERA, group="observation"),
@@ -169,6 +234,10 @@ CATALOG: list[Knob] = [
          modalities=_CAMERA, group="observation"),
     Knob("vignette", FloatRange(0.0, 0.4), "image", "obs_dr.image_aug.vignette",
          ("camera",), "max radial corner darkening", modalities=_CAMERA, group="observation"),
+    # Provenance: the car's lens is strongly barrel (fisheye fit k1 -0.157,
+    # k2 -0.058, 2026-10-16), k ~ 0.29 in _barrel_distort's model (k > 0 =
+    # barrel). This knob is zero-mean, so it cannot express that bias.
+    # docs/reference/calibration.md#lens-distortion
     Knob("distortion", SymRange(0.15), "image", "obs_dr.image_aug.distortion",
          ("camera",), "wide-angle barrel/pincushion coefficient",
          modalities=_CAMERA, group="observation"),
@@ -186,6 +255,23 @@ CATALOG: list[Knob] = [
     Knob("frame_drop", FloatRange(0.0, 0.1), "image", "obs_dr.image_aug.frame_drop",
          ("camera",), "per-step probability of repeating the previous frame",
          modalities=_CAMERA, group="observation"),
+    # ---- image: camera stall events (multi-second stream freeze) ----
+    # Provenance: >= 1 s pauses in 8 of 10 car runs on 2026-10-16 (stock node,
+    # ~0.06/s by a rough count), 1 of 26 fast-node runs on 10-17. The drive
+    # watchdog cut every stall at 1.0 s, so the length beyond 1 s is unknown.
+    # docs/reference/calibration.md#camera-stalls
+    Knob("camera_stall_p", FloatRange(0.0, 0.3), "image",
+         "obs_dr.image_aug.camera_stall_p", ("camera",),
+         "probability per second that the camera stream stalls (as measured "
+         "on the car under CPU load); 0 = off. Models the inference-NODE path: "
+         "the observation freezes (repeats the last frame stack) but decisions "
+         "keep being made on the stale frames — unlike the car's e2e_drive "
+         "fallback, which holds then zeroes the command after 0.5 s (not "
+         "modelled here)", modalities=_CAMERA, group="observation"),
+    Knob("camera_stall_dur", FloatRange(1.0, 1.5), "image",
+         "obs_dr.image_aug.camera_stall_dur", ("camera",),
+         "(lo, hi) stall duration range in seconds, drawn per stall event; "
+         "needs camera_stall_p > 0", modalities=_CAMERA, group="observation"),
 ]
 
 # convenience index by name

@@ -20,6 +20,7 @@ from ..randomization.visual import (
     fov_zoom,
     sample_env_map,
     sample_fov_deg,
+    sample_mount_height,
     sample_mount_transforms,
     sample_world_color,
 )
@@ -564,7 +565,8 @@ class MadronaRenderer(_CameraRenderer):
         cfg = env.cfg["rand"]
         jitter_deg = cfg.get("camera_pitch_jitter_deg", 0.0)
         jitter_pos = cfg.get("camera_pos_jitter_m", 0.0)
-        if jitter_deg <= 0 and jitter_pos <= 0:
+        height_lo, height_hi = cfg.get("camera_mount_height_m", (0.0, 0.0))
+        if jitter_deg <= 0 and jitter_pos <= 0 and height_lo == 0.0 and height_hi == 0.0:
             return
         cam = self.cam
         base = torch.as_tensor(self.cam_offset_T, dtype=torch.float32, device=env.device)
@@ -572,6 +574,8 @@ class MadronaRenderer(_CameraRenderer):
             cam._attached_offset_T = base.expand(env.num_envs, 4, 4).clone()
         T = sample_mount_transforms(self.cam_offset_T, jitter_deg, jitter_pos,
                                     len(env_ids), env.device)
+        if height_lo != 0.0 or height_hi != 0.0:
+            T[:, 2, 3] += sample_mount_height(height_lo, height_hi, len(env_ids), env.device)
         cam._attached_offset_T[env_ids] = T
 
     def topdown(self, env: DeepRacerEnv) -> torch.Tensor:
@@ -683,20 +687,25 @@ class RasterizerObsRenderer(_CameraRenderer):
 
         Args:
             env: The env owning the attached camera; ``cfg['rand']`` supplies
-                ``camera_pitch_jitter_deg`` and ``camera_pos_jitter_m``.
+                ``camera_pitch_jitter_deg``, ``camera_pos_jitter_m`` and
+                ``camera_mount_height_m``.
             env_ids: Indices of the envs whose camera mounts are re-randomized.
         """
         cfg = env.cfg["rand"]
         jitter_deg = cfg.get("camera_pitch_jitter_deg", 0.0)
         jitter_pos = cfg.get("camera_pos_jitter_m", 0.0)
-        if jitter_deg <= 0 and jitter_pos <= 0:
+        height_lo, height_hi = cfg.get("camera_mount_height_m", (0.0, 0.0))
+        if jitter_deg <= 0 and jitter_pos <= 0 and height_lo == 0.0 and height_hi == 0.0:
             return
         cam = self.cam
         base = torch.as_tensor(self.cam_offset_T, dtype=torch.float32, device=env.device)
         if cam._attached_offset_T.dim() == 2:
             cam._attached_offset_T = base.expand(env.num_envs, 4, 4).clone()
-        cam._attached_offset_T[env_ids] = sample_mount_transforms(
+        T = sample_mount_transforms(
             self.cam_offset_T, jitter_deg, jitter_pos, len(env_ids), env.device)
+        if height_lo != 0.0 or height_hi != 0.0:
+            T[:, 2, 3] += sample_mount_height(height_lo, height_hi, len(env_ids), env.device)
+        cam._attached_offset_T[env_ids] = T
 
     def _acquire_rgb(self, env: DeepRacerEnv) -> torch.Tensor:
         """Move the batched camera into place and render every env's frame.

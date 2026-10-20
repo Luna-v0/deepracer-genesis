@@ -94,7 +94,9 @@ def test_image_leaves_match_camera_stage_fields():
     excluded from the field side.
     """
     fields = {f.name for f in dataclasses.fields(DomainRandomizationCamera)}
-    fields -= {"pixel_noise", "camera_jitter"}
+    # pixel_noise/camera_jitter/camera_mount_height_m ride the same stage but
+    # land in other cfg locations (vision.pixel_noise, rand.camera_*)
+    fields -= {"pixel_noise", "camera_jitter", "camera_mount_height_m"}
     assert _leaves("obs_dr.image_aug.") == fields
 
 
@@ -128,6 +130,6 @@ def test_action_dr_leaves_match_action_dr_spec_fields():
 
 # ------------------------------------------------- 6. visual rand.* lock
 def test_visual_rand_leaves_are_exactly_the_mount_jitter_keys():
-    """The only visual knobs landing in cfg['rand'] are the two mount knobs."""
+    """The only visual knobs landing in cfg['rand'] are the mount knobs."""
     assert _leaves("rand.", layers=("visual",)) == {
-        "camera_pitch_jitter_deg", "camera_pos_jitter_m"}
+        "camera_pitch_jitter_deg", "camera_pos_jitter_m", "camera_mount_height_m"}

@@ -309,7 +309,11 @@ def _prove_physics(session: EditorSession, knob: EditorKnob,
 
 def _prove_action(session: EditorSession, knob: EditorKnob,
                   seed: int) -> list[Verdict]:
-    """Action-noise checks: post-DR actions differ across envs."""
+    """Action-noise checks: the actuated command differs across envs.
+
+    The noise acts on ``env.applied_actions`` (what the car is driven with);
+    ``env.actions`` stays the shared chosen command (QUESTIONS 8d).
+    """
     if knob.name == "delay_steps":
         return [Verdict("skipped", knob.name, False,
                         "delay ring buffer is sized at env construction — "
@@ -327,12 +331,12 @@ def _prove_action(session: EditorSession, knob: EditorKnob,
     act = torch.zeros(session.num_envs, 2, device=session.env.device)
     with seeded(seed, session.env.device):
         session.env.step(act)
-    spread = _pair_max(session.env.actions)
+    spread = _pair_max(session.env.applied_actions)
     session.poke_action_dr()
     ok = spread > 1e-4
     return [Verdict("has_effect", knob.name, ok,
-                    f"one shared command, post-DR actions spread {spread:.4f} "
-                    f"across envs at noise={hi}", {"spread": spread})]
+                    f"one shared command, actuated (post-DR) command spread "
+                    f"{spread:.4f} across envs at noise={hi}", {"spread": spread})]
 
 
 def prove_refusal(knob: EditorKnob, renderer: str) -> Verdict:

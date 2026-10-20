@@ -205,9 +205,12 @@ class CameraEnvironment(Stage):
         render: Rendering backend used to produce the camera image.
         resolution: Camera image width and height in pixels.
         fov: Vertical field of view in degrees (Genesis cameras take the
-            vertical FOV; 90 renders ~106 deg horizontally at 4:3).
+            vertical FOV; 90 renders ~106 deg horizontally at 4:3). The real
+            car measures 43.6 deg centre-equivalent (2026-10-16; see
+            docs/reference/calibration.md).
         camera_tilt_deg: Downward tilt of the camera below horizontal in
-            degrees, or None for the cfg default (5 deg down).
+            degrees, or None for the cfg default (5 deg down). The real car
+            measures 12.3 deg (2026-10-16).
         lookahead_k: Number of upcoming waypoints exposed to the agent.
         feature_set: FeatureSet subclass for the auxiliary state, or None for default.
         feature_params: Extra parameters for the chosen feature set.
@@ -434,6 +437,20 @@ class DomainRandomizationCamera(Stage):
             the defaults, or a dict with ``pitch_deg`` (+/- mount pitch),
             ``pos_m`` (+/- mount position) and ``fov_deg`` (a ``(lo, hi)``
             vertical-FOV range, a crop of the frame rendered at ``fov``).
+        camera_mount_height_m: Additive camera-mount z offset, drawn once per
+            run: a scalar fixes it for every env, a ``(lo, hi)`` tuple draws
+            per env, or None to disable it (the sim's unchanged default
+            height). Rides the same ``camera_jitter`` dict as ``height_m``.
+            The car's lens is 13.5 cm up, the sim's ~16 cm (-0.025 m; see
+            docs/reference/calibration.md).
+        camera_stall_p: Probability per second that the camera stream stalls
+            (observation freezes, decisions continue on the stale frame —
+            the inference-node path); 0 disables it.
+        camera_stall_dur: ``(lo, hi)`` stall-duration range in seconds, or
+            None for the default ``(1.0, 1.5)``; needs ``camera_stall_p`` > 0.
+            The car's stalls lasted at least 1 s (the drive watchdog cut them
+            there), so the upper bound is a choice (see
+            docs/reference/calibration.md).
         KIND: Stage category tag (obs_dr_camera).
     """
 
@@ -452,8 +469,11 @@ class DomainRandomizationCamera(Stage):
     shot_noise: float = 0.0        # sqrt-intensity sensor noise scale
     latency_steps: int = 0         # camera pipeline delay in steps (stateful)
     frame_drop: float = 0.0        # prob of repeating the previous frame (stateful)
+    camera_stall_p: float = 0.0            # prob/s of a multi-second stall (stateful)
+    camera_stall_dur: tuple[float, float] | None = None   # U(lo, hi) s; None -> (1.0, 1.5)
     pixel_noise: float = 0.0       # gaussian render-path noise (renderer applies)
     camera_jitter: bool | dict = False
+    camera_mount_height_m: tuple[float, float] | float | None = None
 
     KIND = "obs_dr_camera"
 
@@ -474,12 +494,22 @@ class DomainRandomizationCamera(Stage):
         if self.shot_noise:    aug["shot_noise"] = self.shot_noise
         if self.latency_steps: aug["latency_steps"] = self.latency_steps
         if self.frame_drop:    aug["frame_drop"] = self.frame_drop
+        if self.camera_stall_p:
+            aug["camera_stall_p"] = self.camera_stall_p
+            dur = self.camera_stall_dur or (1.0, 1.5)
+            aug["camera_stall_dur"] = tuple(float(v) for v in dur)
         if self.camera_jitter is True:
             jitter = {"pitch_deg": 2.0, "pos_m": 0.005}
         elif isinstance(self.camera_jitter, dict):
             jitter = dict(self.camera_jitter)
         else:
             jitter = {}
+        if self.camera_mount_height_m is not None:
+            h = self.camera_mount_height_m
+            jitter = dict(jitter)
+            jitter["height_m"] = ((float(h), float(h))
+                                  if isinstance(h, (int, float))
+                                  else tuple(float(v) for v in h))
         return replace(spec, obs_dr=replace(spec.obs_dr, image_aug=aug,
                                             camera_jitter=jitter,
                                             pixel_noise=self.pixel_noise))
@@ -645,6 +675,11 @@ class AsymmetricVectorPolicy(Stage):
 class DomainRandomizationActions(Stage):
     """Action DR: adds noise and latency to the agent's commanded actions.
 
+    The noise and the steering asymmetry act on the actuated command only:
+    the policy is observed and penalised on the command it chose. The
+    measured car values and their sources are in
+    docs/reference/calibration.md.
+
     Attributes:
         steer_noise: Standard deviation of steering noise.
         speed_noise: Standard deviation of speed noise.
@@ -656,6 +691,20 @@ class DomainRandomizationActions(Stage):
         latency_jitter_ms: Uniform ``±`` jitter on each decision's latency.
         decision_drop: Per-decision probability the command is dropped (the
             previous one holds one more period).
+        steer_asym_ratio_range: Per-episode left/right steering-gain ratio
+            ``(lo, hi)`` (log-uniform), or None to disable steering
+            asymmetry (2026-10-17 car-pull calibration: the EVO pulls ~1.5x
+            to one side).
+        steer_asym_trim: Trim magnitude; the per-episode draw is
+            ``b ~ U(-trim, trim)``, added after the gain. 0 disables it.
+        steer_asym_symmetric_frac: Fraction of episodes forced to the
+            symmetric draw ``(g_L, g_R, b) = (1, 1, 0)`` instead.
+        throttle_scale: Stock navigation-node throttle-curve scale
+            (``throttle = scale * (-1.2x^2 + 2.2x)``), or None to keep the
+            direct linear action->speed map (today's behaviour).
+        throttle_deadband: Static-friction threshold on the throttle
+            fraction below which the car does not move (speed forced to 0);
+            needs ``throttle_scale`` set.
         KIND: Stage category tag (action_dr).
     """
 
@@ -665,18 +714,31 @@ class DomainRandomizationActions(Stage):
     latency_ms: tuple[float, float] | None = None
     latency_jitter_ms: float = 0.0
     decision_drop: float = 0.0
+    steer_asym_ratio_range: tuple[float, float] | None = None
+    steer_asym_trim: float = 0.0
+    steer_asym_symmetric_frac: float = 0.0
+    throttle_scale: float | None = None
+    throttle_deadband: float = 0.0
 
     KIND = "action_dr"
 
     def apply(self, spec: ExperimentSpec) -> ExperimentSpec:
         latency = (tuple(float(v) for v in self.latency_ms)
                    if self.latency_ms is not None else None)
+        ratio = (tuple(float(v) for v in self.steer_asym_ratio_range)
+                 if self.steer_asym_ratio_range is not None else None)
         return replace(spec, action_dr=ActionDRSpec(
             steer_noise=self.steer_noise, speed_noise=self.speed_noise,
             delay_steps=self.delay_steps,
             latency_ms=latency,
             latency_jitter_ms=float(self.latency_jitter_ms),
             decision_drop=float(self.decision_drop),
+            steer_asym_ratio_range=ratio,
+            steer_asym_trim=float(self.steer_asym_trim),
+            steer_asym_symmetric_frac=float(self.steer_asym_symmetric_frac),
+            throttle_scale=(float(self.throttle_scale)
+                            if self.throttle_scale is not None else None),
+            throttle_deadband=float(self.throttle_deadband),
         ))
 
 

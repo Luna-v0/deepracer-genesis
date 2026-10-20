@@ -43,11 +43,16 @@ class DeepRacerEnv:
         reset_buf: Per-env done flags for the current step.
         rew_buf: Per-env reward for the current step.
         time_out_buf: Per-env truncation flags.
-        actions: The command issued this step (what the features and the
-            reward penalties read).
-        applied_actions: The command the physics currently follows; equals
-            ``actions`` unless actuation timing DR delays it (ADR 0005).
-        last_actions: Actions issued on the previous step.
+        actions: The command the policy chose this step, clipped to
+            [-1, 1]: what the ``last_action`` feature and the reward penalties
+            (``action_rate``, ``steering``) read, as on the car, whose node
+            only knows what it chose. Action DR (noise, steering asymmetry)
+            never writes it; only the legacy ``delay_steps`` does (ADR 0005).
+        applied_actions: The command the physics currently follows: ``actions``
+            after the actuation DR (noise, steering asymmetry) and, with the
+            timing knobs, after their latency queue (ADR 0005). The same tensor
+            as ``actions`` while no action DR is set.
+        last_actions: ``actions`` of the previous step.
         progress_m: Per-env arc-length progress along the track.
         laps: Per-env completed-lap count.
         dir_sign: Per-env driving direction (+1 forward, -1 reversed).
@@ -133,6 +138,19 @@ class DeepRacerEnv:
         # k-step command latency then per-channel gaussian noise. Off by default.
         self.action_dr = dict(env_cfg.get("action_dr", {}))
         self._act_delay = int(self.action_dr.get("delay_steps", 0))
+        # steering asymmetry (sim2real car-pull calibration): None while the
+        # ratio range and the trim are both unset, so the legacy path (no
+        # gain/trim applied) stays bit-identical.
+        asym_ratio = self.action_dr.get("steer_asym_ratio_range")
+        asym_trim = float(self.action_dr.get("steer_asym_trim") or 0.0)
+        self._steer_asym_active = bool(asym_ratio) or asym_trim > 0
+        if self._steer_asym_active:
+            lo, hi = asym_ratio if asym_ratio is not None else (1.0, 1.0)
+            self._asym_ratio_lo = float(lo)
+            self._asym_ratio_hi = float(hi)
+            self._asym_trim = asym_trim
+            self._asym_symmetric_frac = float(
+                self.action_dr.get("steer_asym_symmetric_frac") or 0.0)
         # image-space DR config (applied on the camera obs by the vision subclass)
         self.image_aug = dict(env_cfg.get("image_aug", {}))
         # discrete action support: a (K, 2) table of [steer, speed] pairs.
@@ -260,6 +278,10 @@ class DeepRacerEnv:
         self.last_actions = torch.zeros(N, 2, device=self.device)
         if self._act_delay > 0:      # ring buffer of the last k commands (action DR)
             self._act_buf = torch.zeros(N, self._act_delay, 2, device=self.device)
+        if self._steer_asym_active:  # per-env steering gain/trim, redrawn on reset
+            self._asym_g_l = torch.ones(N, device=self.device)
+            self._asym_g_r = torch.ones(N, device=self.device)
+            self._asym_b = torch.zeros(N, device=self.device)
         # actuation timing DR (ADR 0005): a per-env pending-command queue the
         # substep loop drains; None while every timing knob is unset, so the
         # legacy path stays bit-identical. Its draws come from its own
@@ -383,27 +405,63 @@ class DeepRacerEnv:
             seed=int(sim.get("seed", 0)))
 
     def _apply_action_dr(self, a: torch.Tensor) -> torch.Tensor:
-        """Env-side action DR: k-step latency then per-channel gaussian noise.
+        """Env-side action DR: k-step latency, gaussian noise, steering asymmetry.
+
+        :meth:`step` applies the two parts separately (:meth:`_delay_action`,
+        then :meth:`_actuation_dr`) so the noise and the asymmetry reach only
+        the actuated command, never ``self.actions``.
 
         Args:
             a: The clipped ``(N, 2)`` action tensor in [-1, 1].
 
         Returns:
-            The delayed, noised action, clamped to [-1, 1].
+            The delayed, noised (and, if set, asymmetric) command, clamped to
+            [-1, 1].
+        """
+        if self._act_delay > 0:
+            a = self._delay_action(a)
+        return self._actuation_dr(a)
+
+    def _delay_action(self, a: torch.Tensor) -> torch.Tensor:
+        """Legacy ``delay_steps``: return the command chosen k steps ago.
+
+        Args:
+            a: The clipped ``(N, 2)`` action chosen this step.
+
+        Returns:
+            The ``(N, 2)`` action chosen ``delay_steps`` steps ago (zeros at
+            the start of an episode).
+        """
+        out = self._act_buf[:, -1].clone()
+        self._act_buf.copy_(
+            torch.cat([a.unsqueeze(1), self._act_buf[:, :-1]], dim=1))
+        return out
+
+    def _actuation_dr(self, a: torch.Tensor) -> torch.Tensor:
+        """Perturb a command on its way to the actuator: noise, then asymmetry.
+
+        Args:
+            a: The ``(N, 2)`` command in [-1, 1] (after any legacy delay).
+
+        Returns:
+            A new ``(N, 2)`` tensor: ``a`` plus per-channel gaussian noise,
+            clamped to [-1, 1], then the per-episode steering asymmetry if set.
+            ``a`` itself is not modified.
         """
         dr = self.action_dr
-        if self._act_delay > 0:
-            out = self._act_buf[:, -1].clone()
-            self._act_buf.copy_(
-                torch.cat([a.unsqueeze(1), self._act_buf[:, :-1]], dim=1))
-            a = out
         sn, pn = dr.get("steer_noise", 0.0), dr.get("speed_noise", 0.0)
         if sn or pn:
             noise = torch.stack([
                 torch.randn(a.shape[0], device=a.device) * sn,
                 torch.randn(a.shape[0], device=a.device) * pn], dim=1)
             a = a + noise
-        return a.clamp(-1.0, 1.0)
+        a = a.clamp(-1.0, 1.0)
+        if self._steer_asym_active:
+            # AFTER noise/latency/clamp, right before the command would reach
+            # the actuator: s' = clip(s * (g_L if s > 0 else g_R) + b, -1, 1)
+            from ..randomization.steer_asym import apply_steer_asym
+            a = apply_steer_asym(a, self._asym_g_l, self._asym_g_r, self._asym_b)
+        return a
 
     def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
         """Advance every env by one control step (``decimation`` physics steps).
@@ -422,22 +480,33 @@ class DeepRacerEnv:
         """
         if self.action_table is not None and actions.dim() == 1:
             actions = self.action_table[actions.long()]
+        # The policy's chosen command. The last_action feature and the
+        # action_rate / steering penalties read it, as on the car, whose node
+        # only knows what it chose; the action DR below perturbs only the
+        # command the actuator receives (QUESTIONS 8d, 2026-10-20: the noise
+        # and the steering asymmetry used to be written back into
+        # self.actions, so the policy was observed and charged on them).
         self.actions = torch.clip(actions, -1.0, 1.0)
+        command = self.actions
         if self.action_dr:
-            self.actions = self._apply_action_dr(self.actions)
+            if self._act_delay > 0:
+                # legacy delay_steps keeps feeding the features the delayed
+                # command (ADR 0005), bit-identical for existing specs
+                self.actions = self._delay_action(self.actions)
+            command = self._actuation_dr(self.actions)
         decimation = self.cfg["sim"]["decimation"]
         if self._timing is None:
-            self.applied_actions = self.actions
-            steer, speed = mdp.map_action(self)
+            self.applied_actions = command
+            steer, speed = mdp.map_command(self, command)
             self.car.drive(steer, speed)
             for _ in range(decimation):
                 self.scene.step()
         else:
-            # ADR 0005: the issued command joins the queue now; every substep
-            # lands what is due and drives the car with it, so a command takes
-            # effect ceil(latency / sim dt) substeps after its decision while
-            # `actions` (features, penalties) stays the issued one.
-            self._timing.issue(self.actions)
+            # ADR 0005: the actuated command joins the queue now; every
+            # substep lands what is due and drives the car with it, so a
+            # command takes effect ceil(latency / sim dt) substeps after its
+            # decision while `actions` (features, penalties) stays the chosen one.
+            self._timing.issue(command)
             for _ in range(decimation):
                 self.applied_actions = self._timing.advance()
                 self.car.drive(*mdp.map_command(self, self.applied_actions))
@@ -607,8 +676,20 @@ class DeepRacerEnv:
         self.laps[env_ids] = 0.0
         self.actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.0
+        if self._timing is None and self.applied_actions is not self.actions:
+            # with action DR the actuated command is its own tensor; zero the
+            # respawned rows as the aliased tensor was (telemetry reads it)
+            self.applied_actions[env_ids] = 0.0
         if self._act_delay > 0:              # clear delayed commands on reset
             self._act_buf[env_ids] = 0.0
+        if self._steer_asym_active:          # resample the per-episode gain/trim
+            from ..randomization.steer_asym import sample_steer_asym
+            g_l, g_r, b = sample_steer_asym(
+                n, self.device, ratio_lo=self._asym_ratio_lo, ratio_hi=self._asym_ratio_hi,
+                trim=self._asym_trim, symmetric_frac=self._asym_symmetric_frac)
+            self._asym_g_l[env_ids] = g_l
+            self._asym_g_r[env_ids] = g_r
+            self._asym_b[env_ids] = b
         if self._timing is not None:         # drop queued commands, redraw latency
             self._timing.reset(env_ids)
             self.applied_actions = self._timing.applied

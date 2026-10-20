@@ -25,6 +25,11 @@ def map_action(env: DeepRacerEnv) -> tuple[torch.Tensor, torch.Tensor]:
     immutable limits. The Ackermann/parallel split of the returned center angle
     happens downstream in :meth:`~deepracer_genesis.envs.entities.Car.drive`.
 
+    ``env.actions`` is the command the policy chose. The env itself drives
+    the car with ``map_command(env, env.applied_actions)``, the command after
+    the actuation DR (noise, steering asymmetry, timing); the two are equal
+    while no action DR is set.
+
     Args:
         env: The live env; reads ``actions`` ``(N, 2)`` in ``[-1, 1]`` and the
             ``max_steering_deg`` / ``min_speed`` / ``max_speed`` action caps.
@@ -40,7 +45,9 @@ def map_command(env: DeepRacerEnv, command: torch.Tensor) -> tuple[torch.Tensor,
     """Map one normalized ``(N, 2)`` command to physical steering and speed.
 
     Args:
-        env: The live env; reads the action caps from ``env.cfg["action"]``.
+        env: The live env; reads the action caps from ``env.cfg["action"]``
+            and, when set, ``env.action_dr["throttle_scale"]`` /
+            ``["throttle_deadband"]`` (the stock throttle-curve knobs).
         command: ``(N, 2)`` ``[steer, throttle]`` in ``[-1, 1]``.
 
     Returns:
@@ -48,8 +55,29 @@ def map_command(env: DeepRacerEnv, command: torch.Tensor) -> tuple[torch.Tensor,
     """
     act = env.cfg["action"]
     steer = command[:, 0:1] * math.radians(act["max_steering_deg"])
-    speed = act["min_speed"] + (command[:, 1:2] + 1) * 0.5 * (
-        act["max_speed"] - act["min_speed"])
+    action_dr = getattr(env, "action_dr", None) or {}
+    scale = action_dr.get("throttle_scale")
+    if scale:
+        # stock navigation-node throttle law: throttle = scale * f(x),
+        # f(x) = -1.2x^2 + 2.2x (f(0)=0, f(1)=1.0), x = (speed_action+1)/2,
+        # replacing the direct linear action->speed map below. A static-
+        # friction deadband (measured ~0.35 on the mat) forces a full stop
+        # (not the min_speed floor) when the throttle fraction is too low
+        # to overcome friction.
+        # Provenance: the law matched the car node's logged throttle exactly
+        # (run R05, 2026-10-16); 0.35 stalls / 0.45 drives on the mat was
+        # measured before that session. The m/s per throttle is NOT measured:
+        # the linear throttle -> [min_speed, max_speed] map below is assumed.
+        # docs/reference/calibration.md#throttle-curve
+        x = (command[:, 1:2] + 1) * 0.5
+        throttle = (scale * (-1.2 * x ** 2 + 2.2 * x)).clamp(min=0.0, max=1.0)
+        deadband = float(action_dr.get("throttle_deadband") or 0.0)
+        speed = torch.where(
+            throttle < deadband, torch.zeros_like(throttle),
+            act["min_speed"] + throttle * (act["max_speed"] - act["min_speed"]))
+    else:
+        speed = act["min_speed"] + (command[:, 1:2] + 1) * 0.5 * (
+            act["max_speed"] - act["min_speed"])
     return steer, speed
 
 

@@ -71,10 +71,15 @@ def _radial_grid(h: int, w: int, device) -> tuple[torch.Tensor, torch.Tensor]:
 def _barrel_distort(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     """Apply per-image radial (barrel/pincushion) distortion.
 
+    Each output pixel samples the input at ``p * (1 + k * r2)``, so for
+    ``k > 0`` the edges sample further out and straight lines bow outward.
+
     Args:
         x: Image batch ``(n, c, h, w)``.
-        k: Per-image radial coefficient ``(n,)``; positive = pincushion,
-            negative = barrel.
+        k: Per-image radial coefficient ``(n,)``; positive = barrel,
+            negative = pincushion. The real car's lens (fisheye fit k1 =
+            -0.157, k2 = -0.058, 2026-10-16) is about +0.29 in this model
+            (docs/reference/calibration.md#lens-distortion).
 
     Returns:
         The resampled batch, same shape as ``x`` (edges held, not wrapped).

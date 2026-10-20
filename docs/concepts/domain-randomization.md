@@ -30,11 +30,14 @@ Knob("friction", FloatRange(0.6, 1.4), "physics", "rand.friction_range",
 |-------|---------------|----------|---------------|
 | `physics` | env `__init__`, before any stepping (`randomization/physics.py`) | once per run, per env | friction, mass_shift, com_shift, steer_kp_scale, wheel_kv_scale, armature |
 | `geometry` | the rulebook width at reset (`base_env.reset_idx`); feature mode only | per episode | track_width_scale |
-| `visual` | in the renderer (`randomization/visual.py`) | world_color per episode; mount jitter and FOV range once per run; env_map baked at build | world_color (YIQ remap), camera_pitch_jitter, camera_pos_jitter, camera_fov_range, pixel_noise, env_map_tint, env_map_multiplier |
+| `visual` | in the renderer (`randomization/visual.py`) | world_color per episode; mount jitter/height and FOV range once per run; env_map baked at build | world_color (YIQ remap), camera_pitch_jitter, camera_pos_jitter, camera_mount_height, camera_fov_range, pixel_noise, env_map_tint, env_map_multiplier |
 | `actuation` | env-side in the sim step (`base_env._apply_action_dr`) | per step | steer_noise, speed_noise, delay_steps |
 | `actuation` (timing) | a per-env command queue drained inside the substep loop (`randomization/actuation_timing.py`, ADR 0005) | latency_ms per episode; jitter and drops per decision | latency_ms, latency_jitter_ms, decision_drop |
+| `actuation` (steering asymmetry) | env-side, after the other action DR (`base_env.reset_idx` draw, `_apply_action_dr` apply; `randomization/steer_asym.py`) | ratio/trim drawn per episode; applied per step | steer_asym_ratio, steer_asym_trim, steer_asym_symmetric_frac |
+| `actuation` (throttle curve) | the action->speed map (`envs/mdp.map_command`) | fixed constant for the whole run | throttle_scale, throttle_deadband |
 | `image` | env-side on the camera obs (`vision_env._observe_camera` → `apply_image_aug` in `randomization/image_aug.py`) | per step, per sub-env | brightness, contrast, saturation, hue, blur, cutout, noise, gamma, white_balance, vignette, distortion, crop, shot_noise |
 | `image` (temporal) | env-side, stateful (`FrameLatency` in `randomization/latency.py`) | advanced once per step | latency_steps, frame_drop |
+| `image` (camera stall) | env-side, stateful, after `FrameLatency` (`CameraStall` in `randomization/latency.py`) | multi-second events, advanced once per step | camera_stall_p, camera_stall_dur |
 
 `CATALOG` (`catalog.py:69`) is the full list; `by_layer(layer)` filters it and
 `BY_NAME` indexes it. DR, HPO, and the build-time learnability check all read this
@@ -74,19 +77,31 @@ declaration *sites* stay separate.
   `tools.track_builder.width_variants()` (see [Tracks](tracks.md)).
 - **Visual** (in the [renderer](renderers.md)): a per-episode **world-color YIQ
   remap** (hue/saturation/value shift in chroma space), camera-mount
-  pitch/position jitter (Madrona + rasterizer, **once per run** alongside the
-  physics DR), the per-env **vertical FOV range** (`camera_jitter={"fov_deg":
-  (lo, hi)}`, once per run, all renderers), additive pixel noise, and the
-  per-env Nyx sky env-map tint/multiplier (baked at build → per-env-fixed for
-  the run). Every renderer takes one FOV per camera, so the FOV range is a
+  pitch/position/**height** jitter (Madrona + rasterizer, **once per run**
+  alongside the physics DR), the per-env **vertical FOV range** (`camera_jitter=
+  {"fov_deg": (lo, hi)}`, once per run, all renderers), additive pixel noise,
+  and the per-env Nyx sky env-map tint/multiplier (baked at build → per-env-fixed
+  for the run). Every renderer takes one FOV per camera, so the FOV range is a
   centre crop-zoom of the frame rendered at `EnvSpec.fov`: for a pinhole
   camera that is exactly the narrower view, at the cropped window's lower
   resolution, and `fov_deg` may not exceed `fov`. The mount pitch jitter is
   `±` around `EnvSpec.camera_tilt_deg`, the camera's total downward tilt below
   horizontal (None keeps the cfg default, 5° down: the cfg's
   `vision.camera_pitch_deg` tilts the view *up* from the URDF's 15°-down link).
+  The mount **height** (`camera_jitter={"height_m": (lo, hi)}`, or the
+  `camera_mount_height_m=...` shortcut) is an additive z offset applied on the
+  same mount transform, along the camera_link's own axis — which the URDF
+  tilts ~15° from vertical, so a *pure*-vertical delta needs a small (~3.5% at
+  this tilt) compensation the knob does not apply for you; see
+  [Calibrating to the physical car](#calibrating-to-the-physical-car) below.
 - **Actuation** (`base_env._apply_action_dr`, env-side in the sim step): k-step
-  command latency then per-channel Gaussian noise on `[steer, speed]`.
+  command latency then per-channel Gaussian noise on `[steer, speed]`, then
+  (if set) the steering-asymmetry gain/trim below. The noise and the asymmetry
+  act on the **actuated** command only (`env.applied_actions`, what the car is
+  driven with); `env.actions` keeps the command the policy chose, which the
+  `last_action` feature and the `action_rate` / `steering` penalties read, as
+  on the car. The legacy `delay_steps` still feeds `env.actions` the delayed
+  command (see below).
 - **Actuation timing** (ADR 0005; `randomization/actuation_timing.py`): the
   command the policy issues joins a per-env queue and lands at the physics
   substep where `max(previous landing, issue + latency)` elapses, so commands
@@ -96,13 +111,34 @@ declaration *sites* stay separate.
   draw per decision, and `decision_drop` drops a decision with probability
   `p`, so the previous command holds one more period. The env keeps the
   *issued* command in `env.actions` (the features and the `steering` /
-  `action_rate` penalties read it, as on the car) and the delayed one in
-  `env.applied_actions` (physics and telemetry). The draws come from the
+  `action_rate` penalties read it, as on the car); the queue carries the
+  actuated one (after the noise and the steering asymmetry), and the delayed
+  actuated command is `env.applied_actions` (physics and telemetry). The draws come from the
   env's own generator (`cfg["sim"]["seed"]`, set from `spec.seed`), so turning
   the knobs on leaves every spawn and image-aug draw unchanged; nothing is
   drawn while they are off. They cannot be combined with the legacy
   `delay_steps` (which feeds the features the delayed command) or with a
   discrete policy — `validate()` refuses both.
+- **Steering asymmetry** (`randomization/steer_asym.py`; sim2real calibration
+  for a car that pulls to one side): per episode, draw a log-uniform
+  left/right gain ratio `r = g_L / g_R` (`steer_asym_ratio_range`, so
+  `g_L = sqrt(r)`, `g_R = 1/sqrt(r)`) and a trim `b ~ U(-trim, trim)`
+  (`steer_asym_trim`); a `steer_asym_symmetric_frac` share of episodes stay
+  symmetric (`r=1, b=0`) instead. Applied to the commanded steering AFTER the
+  other action DR, on the actuated command only (the policy sees and is charged
+  for the steering it chose): `s' = clip(s * (g_L if s > 0 else g_R) + b, -1, 1)`. All
+  three default to off (today's symmetric steering, bit-identical); combining
+  them with a discrete policy refuses to build, same as the other action DR.
+- **Stock throttle curve** (`envs/mdp.map_command`; sim2real calibration for
+  the car's navigation-node throttle law): replaces the direct linear
+  `action -> speed` map with `throttle = scale * f(x)`,
+  `f(x) = -1.2x² + 2.2x`, `x = (speed_action + 1) / 2` (`throttle_scale`), and
+  a static-friction **deadband** (`throttle_deadband`) that forces a full
+  stop — not the `min_speed` floor — when the throttle fraction is below
+  threshold. `throttle_scale=None` (the default) keeps today's behaviour;
+  `throttle_deadband` needs `throttle_scale` set. Unlike the other actuation
+  knobs this is a **fixed constant for the whole run**, not resampled per
+  episode or step — it models one physical car's ESC trim, not noise.
 - **Image** (env-side on the camera obs, `vision_env._observe_camera`):
   `apply_image_aug` (`randomization/image_aug.py`) resamples the 13 stateless
   per-frame effects — brightness/contrast/saturation/hue/blur/cutout/noise plus
@@ -112,6 +148,17 @@ declaration *sites* stay separate.
   (`randomization/latency.py`), advanced once per control step, before the
   feature vector is built: the policy, and any feature set reading the frame
   stack, sees a frame exactly `latency_steps` steps old.
+- **Camera stall events** (`CameraStall` in `randomization/latency.py`,
+  applied AFTER `FrameLatency`): with probability `camera_stall_p` per second,
+  an idle env starts a multi-second stall of duration
+  `d ~ U(*camera_stall_dur)`; the observation FREEZES at the exact frame at
+  onset — repeated every step, so the frame stack fully fills with it once the
+  stall outlasts the stack depth — while the caller keeps stepping and
+  deciding on the stale frame. This models the measured car behaviour of the
+  **inference-node path** specifically: the node keeps deciding on stale
+  frames through a stall. The car's `e2e_drive` fallback script instead holds
+  the last command then **zeroes** it after 0.5 s (a watchdog on the drive
+  side, not an observation effect) — that difference is NOT modelled here.
 
 ## Compatibility matrix
 
@@ -125,9 +172,10 @@ enforces the matrix (`_validate_knob_compat`): an activated knob either acts or
 |---------|------------|-----------|
 | friction, mass_shift, com_shift, steer_kp_scale, wheel_kv_scale, armature | feature + camera | all |
 | steer_noise, speed_noise, delay_steps, latency_ms, latency_jitter_ms, decision_drop | feature + camera | all |
+| steer_asym_ratio, steer_asym_trim, steer_asym_symmetric_frac, throttle_scale, throttle_deadband | feature + camera | all |
 | track_width_scale | feature only | — (feature envs render nothing) |
-| world_color, pixel_noise, camera_fov_range, all 15 image knobs | camera only | all |
-| camera_pitch_jitter, camera_pos_jitter | camera only | madrona, rasterizer |
+| world_color, pixel_noise, camera_fov_range, all 17 image knobs (incl. camera_stall_p, camera_stall_dur) | camera only | all |
+| camera_pitch_jitter, camera_pos_jitter, camera_mount_height | camera only | madrona, rasterizer |
 | env_map_tint, env_map_multiplier | camera only | nyx |
 
 The renderer column is checked against `EnvSpec.effective_renderer` — the single
@@ -139,9 +187,9 @@ otherwise `render` picks Nyx or Madrona. What refuses to build:
   only the rulebook would desync what the camera sees from what the rules
   enforce. Use `tools.track_builder.width_variants()` to bake real
   width-variant tracks instead ([Tracks](tracks.md)).
-- **Camera-mount jitter under Nyx** — Nyx has one shared sensor offset, no
-  per-env mounts (Madrona batches the attach offset; the rasterizer holds one
-  camera per env).
+- **Camera-mount jitter/height under Nyx** — Nyx has one shared sensor offset,
+  no per-env mounts (Madrona batches the attach offset; the rasterizer holds
+  one camera per env).
 - **`env_map` under Madrona / rasterizer** — per-env sky maps exist only as Nyx
   `EnvironmentMapAsset`s baked at build; Madrona replicates its lights
   identically into every world.
@@ -190,3 +238,27 @@ CameraEnvironment(render="madrona", num_envs=128, frame_stack=4,
                                   decision_drop=0.05)
     >> PPO(horizon_s=2.0)                   # gamma = exp(-0.07 / 2.0) = 0.9656
 ```
+
+## Calibrating to the physical car
+
+The 2026-10-16/17 car sessions (`~/Deepracer/stats/sim-vs-real-discrepancies.md` §7
+and `car-session-2026-10-16.md` on lcc) measured five sim2real gaps this
+repo's knobs now cover. [Car calibration](../reference/calibration.md) gives,
+for every value, what was measured, when, how and the source, and which values
+are choices or placeholders. All five default off/unchanged; none moves an
+existing spec's identity or behaviour unless explicitly set.
+
+| What was measured | Value | Source | Knob(s) |
+|---|---|---|---|
+| Steering pull | the car pulls ~1.5x to one side; trim unmeasured | user, 2026-10-17; colab1 drives well one way only | `steer_asym_ratio_range` covering `r=1.5` and `r=1/1.5` (e.g. `(1/1.7, 1.7)`), `steer_asym_trim` (unmeasured — start from the wrapper's `±0.12` and tighten once `car-straight` runs give a number) |
+| Camera height | sim ~16 cm, car 13.5 cm | car-session-2026-10-16: lens height, hand-measured | `camera_mount_height_m=-0.025` (the ~2.5 cm delta; see the vertical-tilt caveat above) |
+| Throttle law | stock node: `throttle = scale * (-1.2x² + 2.2x)`; static friction stalls at ~0.35 on the mat, drives at 0.45 | NIGHT-MODELS.md "Throttle"; car-session-2026-10-16 | `throttle_scale=0.45`, `throttle_deadband=0.35` |
+| Frame timing | idle 50 ms (20.2 Hz); driving median 92–124 ms (8–11 Hz), max 284–360 ms; jitter | measured, car-session-2026-10-16 | `latency_ms`/`latency_jitter_ms`/`decision_drop` (already existed, `cb7b0c9`) — a `latency_ms=(30, 90)`-style range with `latency_jitter_ms` centred higher (~90–120 ms) tracks the driving-load regime better than the idle one |
+| Camera stalls | stalls of >= 1 s, 3–13 s into driving, in 4 of 5 recent runs; node path keeps deciding on stale frames, `e2e_drive` holds then zeroes after 0.5 s | measured, car-session-2026-10-16 | `camera_stall_p`/`camera_stall_dur` (models the node path only — see the caveat above) |
+
+Two things this round does **not** calibrate, left for a later pass: the
+barrel-distortion **bias** (the sim's `distortion` knob is symmetric-only;
+the car needs a `k0 ≈ 0.25` bias — see `train_night.bias_distortion` in the
+downstream studies repo for the in-process monkeypatch used so far, not
+wired into this library), and the steering lock/bias themselves (open:
+`car-radius`/`car-straight` runs).

@@ -22,6 +22,37 @@ from deepracer_genesis.experiment import (
     Experiment,
 )
 
+# Car-calibrated values (the 2026-10-16/17 car sessions). Each note says what
+# was measured, when and how, or that the value is a choice or a placeholder;
+# docs/reference/calibration.md has the full provenance and the sources.
+
+#: Steering asymmetry: the user reported the car pulls ~1.5x to one side
+#: (2026-10-17 ~13:30; method not recorded, side not stated). The range is a
+#: choice: both sides, 1.7 for margin (the asym-cal_t7s5 training range).
+STEER_ASYM_RATIO = (1.0 / 1.7, 1.7)
+#: Steering trim: NOT measured (car-straight runs pending). Placeholder: the
+#: +/-0.12 of the scratch wrapper that trained asym-cal_t7s5.
+STEER_ASYM_TRIM = 0.12
+#: Camera height: the car's lens is 13.5 cm above the floor (hand-measured,
+#: 2026-10-16, an input to the FOV fit); the sim's camera_link is ~16 cm at
+#: spawn (read off the built scene, 2026-10-17). Derived delta, -2.5 cm.
+CAMERA_HEIGHT_DELTA_M = -0.025
+#: Throttle scale: the stock node's law throttle = scale * (-1.2x^2 + 2.2x)
+#: matched the car's logged throttle exactly (R05, 2026-10-16). 0.45 is a
+#: choice: the --throttle of R05b, the only full 30 s run that day (10-17 runs
+#: used 0.50-0.80 per model). m/s per throttle is not measured.
+THROTTLE_SCALE = 0.45
+#: Static friction: on the track mat a sent throttle of 0.35 stalls the car
+#: and 0.45 drives it (measured before 2026-10-16; R05 that day agrees).
+THROTTLE_DEADBAND = 0.35
+#: Camera stalls: >= 1 s command-stream pauses in 8 of 10 runs on 2026-10-16
+#: (stock node; runs table R07-R17), ~0.06/s by a rough count; 1 of 26 fast-
+#: node runs on 10-17 (~0.001/s). 0.1/s is a choice, not a fit.
+CAMERA_STALL_P = 0.1
+#: Stall length: >= 1 s measured, but the drive watchdog cut every stall at
+#: 1.0 s, so the true length is unknown; the 1.5 s upper bound is a choice.
+CAMERA_STALL_DUR = (1.0, 1.5)
+
 
 class CameraCpu(Experiment):
     """End-to-end vision with NO GPU at all — the CPU rasterizer (Part M).
@@ -203,6 +234,91 @@ class CameraMaxDr(Experiment):
             >> DomainRandomizationActions(steer_noise=0.05, speed_noise=0.05,
                                           delay_steps=3)
             >> PPO(minibatches=8)
+        )
+
+
+class CameraCarCalibrated(Experiment):
+    """The cal_t7 recipe (downstream deepracer-studies' winning camera
+    calibration, 2026-10-16/17) PLUS the 2026-10-17 car-pull/throttle/stall
+    calibration knobs, at their measured values — ready for the next
+    car-calibrated training (on Colab; this example trains a smaller batch).
+
+    cal_t7 = the calibrated camera (vertical FOV 38-52 deg centred on the
+    measured ~43.6-47 deg, pitch 12.3 deg, 110 ms decisions) + the t007 PPO
+    hyperparameters from the prelim camera HPO. This repo-native version
+    drops two downstream-only pieces that live in deepracer-studies, not
+    here: the ``PPOLiveStd`` algorithm class and the ``reward_speed_target``
+    custom reward (the built-in ``deepracer`` default reward is used
+    instead) — everything else matches ``train_night.night_spec`` for the
+    ``cal_t7sN`` variants.
+
+    New this round (not yet run on the car): steering asymmetry covering the
+    measured ~1.5x pull, the stock throttle curve + deadband, the camera
+    mount lowered to the measured 13.5 cm, and camera stall events at the
+    observed rate. See docs/reference/calibration.md for every value's
+    source (what was measured, when, how, and which values are choices).
+    """
+
+    total_env_steps = 10_000_000
+    eval_every_steps = 2_000_000
+    group = "examples"
+    variant = "camera_car_calibrated"
+
+    def pipeline(self):
+        return (
+            # cal_t7: 512 envs / 16 minibatches on Colab; 64 / 4 here so this
+            # example fits an 8 GB GPU (see CameraMadronaDr's note above).
+            # Camera (measured 2026-10-16, one taped-grid frame, pinhole +
+            # fisheye fits): vertical FOV 43.6 +/-1 deg centre-equivalent
+            # (47.2 edge to edge), pitch 12.3 +/-0.3 deg down. fov=52 is the
+            # render the 38-52 crop range needs (hi <= fov).
+            # Timing: at the node while driving the frame interval was
+            # 92-124 ms median (2026-10-16); 110 ms is a choice, the centre of
+            # 80-140 ms. docs/reference/calibration.md#camera
+            CameraEnvironment(render="madrona", resolution=(160, 120), num_envs=64,
+                              fov=52.0, camera_tilt_deg=12.3, frame_stack=2,
+                              tracks=("reinvent_base",), random_direction=True,
+                              control_dt_s=0.11, frame_interval_s=0.11)
+            >> DomainRandomizationTrackAppearance(strength=0.6)
+            >> DomainRandomizationCamera(
+                brightness=(0.7, 1.3), hue=0.05, blur=0.3,
+                # distortion stays symmetric (today's knob): the car needs a
+                # barrel BIAS (k0 ~ 0.25) this library does not expose yet —
+                # out of scope for this round, left for a later pass. The
+                # car's lens fit (k1 -0.157, k2 -0.058, 2026-10-16) maps to
+                # k ~ 0.29 in this library's model (k > 0 = barrel).
+                distortion=0.15,
+                # pitch +/-3 deg and the 38-52 deg FOV crop range are choices
+                # around the measured 12.3 deg / 43.6 deg (see above)
+                camera_jitter={"pitch_deg": 3.0, "pos_m": 0.005,
+                               "fov_deg": (38.0, 52.0)},
+                # camera mount height: sim ~16 cm -> measured car 13.5 cm
+                camera_mount_height_m=CAMERA_HEIGHT_DELTA_M,
+                # camera stalls (node-path behaviour): observation freezes,
+                # decisions continue on the stale frame
+                camera_stall_p=CAMERA_STALL_P, camera_stall_dur=CAMERA_STALL_DUR,
+            )
+            >> DomainRandomizationPhysics()
+            >> AsymmetricCameraPolicy(actor_keys=("camera",),
+                                      critic_keys=("camera", "state"))
+            >> DomainRandomizationActions(
+                steer_noise=0.02, speed_noise=0.05,
+                # timing: cal_t7's centred latency + jitter (already existed).
+                # 30-90 ms is ADR 0005's placeholder (the car's node callback
+                # measured 65 ms median, 2026-10-16); +/-15 ms and 10 % are
+                # choices that spread actuations over ~80-140 ms
+                latency_ms=(30.0, 90.0), latency_jitter_ms=15.0, decision_drop=0.10,
+                # steering asymmetry: covers the measured ~1.5x pull both ways
+                steer_asym_ratio_range=STEER_ASYM_RATIO, steer_asym_trim=STEER_ASYM_TRIM,
+                steer_asym_symmetric_frac=0.2,
+                # stock throttle curve + static-friction deadband (measured)
+                throttle_scale=THROTTLE_SCALE, throttle_deadband=THROTTLE_DEADBAND,
+            )
+            # t007 of the prelim camera HPO (held-out 1.024)
+            >> PPO(lr=0.00010136372903995223, desired_kl=0.007886040108132325,
+                   entropy_coef=0.0037043988141726974, epochs=4,
+                   clip=0.18613320513186274, minibatches=4, horizon=24,
+                   horizon_s=7.347253845976498, lam_horizon_s=2.7405694401770733)
         )
 
 

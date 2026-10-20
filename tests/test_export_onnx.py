@@ -391,6 +391,33 @@ def test_action_physical_tracks_the_same_cap():
             == model_metadata(spec)["action_space"]["speed"]["high"] == 1.5)
 
 
+def test_throttle_deadband_notes_the_true_speed_floor_in_the_card_only():
+    """2026-10-17 car calibration: training time with throttle_deadband > 0
+    actually stops dead (0 m/s) below the deadband, not the action-space
+    'low' floor. The card documents it; model_metadata's device-parsed
+    low/high (the action CONTRACT) must stay exactly as before."""
+    from deepracer_genesis.experiment import AsymmetricCameraPolicy, CameraEnvironment
+    from deepracer_genesis.experiment import DomainRandomizationActions
+    from deepracer_genesis.deploy.onnx import action_physical, model_metadata
+
+    off = _camera_spec()
+    assert "note" not in action_physical(off)["speed"]
+
+    on = (CameraEnvironment(render="madrona", resolution=(160, 120))
+          >> AsymmetricCameraPolicy(actor_keys=("camera",),
+                                    critic_keys=("camera", "state"))
+          >> DomainRandomizationActions(throttle_scale=0.45,
+                                        throttle_deadband=0.35)).build()
+    phys = action_physical(on)
+    note = phys["speed"]["note"]
+    assert "0.45" in note and "0.35" in note and "0 m/s" in note
+    # the action contract itself (what the device rescales into) is unchanged
+    assert phys["speed"]["low"] == action_physical(off)["speed"]["low"]
+    meta_off, meta_on = model_metadata(off), model_metadata(on)
+    assert meta_off["action_space"]["speed"] == meta_on["action_space"]["speed"]
+    assert "note" not in meta_on["action_space"]["speed"]   # never reaches the device file
+
+
 # --- the written caps must be the caps the training sim was built with ------
 # The exporter once hard-coded MIN_SPEED/MAX_STEERING_DEG while Builder set the
 # sim's caps on its own, so a knob threaded into one side only (PR #5's

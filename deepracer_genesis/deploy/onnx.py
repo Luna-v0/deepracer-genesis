@@ -65,18 +65,36 @@ def action_physical(spec: ExperimentSpec) -> dict:
     """Physical meaning of the normalized action channels for one spec.
 
     Read from ``action_caps``, the same caps the training sim is built with.
+    This IS the AWS device action contract (``model_metadata()`` reads only
+    the ``low``/``high``/``unit`` keys it picks out below, so an extra
+    ``note`` key here never reaches the device file — it rides only into
+    ``model_card.json``'s documentation copy).
 
     Args:
         spec: The experiment the exported model was trained from.
 
     Returns:
-        Per-channel ``low``/``high``/``unit`` ranges.
+        Per-channel ``low``/``high``/``unit`` ranges; ``speed`` additionally
+        carries a ``note`` when the spec trained with a static-friction
+        throttle deadband (2026-10-17 car calibration) — the car-reported
+        ``low`` is the action-space floor, not the true training-time speed
+        floor, which is 0 m/s below the deadband.
     """
     caps = action_caps(spec.env)
     steer = caps["max_steering_deg"]
+    speed = {"low": caps["min_speed"], "high": caps["max_speed"], "unit": "m/s"}
+    if spec.action_dr.throttle_scale is not None and spec.action_dr.throttle_deadband:
+        speed["note"] = (
+            f"throttle_deadband={spec.action_dr.throttle_deadband} was set "
+            f"(throttle_scale={spec.action_dr.throttle_scale}): the policy "
+            "actually trained with a TRUE STOP (0 m/s, static-friction "
+            "stall), not this 'low' floor, whenever the stock throttle "
+            f"curve's fraction fell below {spec.action_dr.throttle_deadband} "
+            "— this action-space range is unchanged (the car's rescale "
+            "contract), this note documents the training-time behaviour only")
     return {
         "steering": {"low": -steer, "high": steer, "unit": "deg"},
-        "speed": {"low": caps["min_speed"], "high": caps["max_speed"], "unit": "m/s"},
+        "speed": speed,
     }
 
 #: ONNX input/output names. The camera input is named after the sensor (not

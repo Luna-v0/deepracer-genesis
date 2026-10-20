@@ -104,7 +104,8 @@ def _active_knobs(spec: ExperimentSpec) -> list[tuple]:
     resolve(spec.obs_dr.camera_jitter,
             {"pitch_deg": BY_NAME["camera_pitch_jitter"],
              "pos_m": BY_NAME["camera_pos_jitter"],
-             "fov_deg": BY_NAME["camera_fov_range"]}, "obs_dr.camera_jitter")
+             "fov_deg": BY_NAME["camera_fov_range"],
+             "height_m": BY_NAME["camera_mount_height"]}, "obs_dr.camera_jitter")
     resolve(spec.obs_dr.appearance,
             {"world_color": BY_NAME["world_color"]}, "obs_dr.appearance")
     resolve(spec.obs_dr.env_map,
@@ -262,8 +263,12 @@ HASH_EXEMPT_ENV_WHEN_NONE = ("crash_penalty", "episode_length_s", "max_laps",
                              "control_dt_s", "frame_interval_s",
                              "camera_tilt_deg")
 #: ``ActionDRSpec`` timing fields: absent from ``id()`` while unset (falsy)
-HASH_EXEMPT_ACTION_DR_WHEN_UNSET = ("latency_ms", "latency_jitter_ms",
-                                    "decision_drop")
+HASH_EXEMPT_ACTION_DR_WHEN_UNSET = (
+    "latency_ms", "latency_jitter_ms", "decision_drop",
+    # steering asymmetry + throttle curve (2026-10-17 calibration round):
+    # added after launch, so pre-existing run hashes stay stable while unset
+    "steer_asym_ratio_range", "steer_asym_trim", "steer_asym_symmetric_frac",
+    "throttle_scale", "throttle_deadband")
 
 
 @dataclass(frozen=True)
@@ -478,6 +483,11 @@ class PolicySpec:
 class ActionDRSpec:
     """Action-side domain randomization for continuous policies.
 
+    The noise and the steering asymmetry perturb the actuated command only;
+    the policy is observed and penalised on the command it chose (only the
+    legacy ``delay_steps`` changes what the features read). Car-measured
+    values and their sources: docs/reference/calibration.md.
+
     Attributes:
         steer_noise: magnitude of noise added to the steering action.
         speed_noise: magnitude of noise added to the speed action.
@@ -488,6 +498,18 @@ class ActionDRSpec:
         latency_jitter_ms: uniform ``±`` jitter on each decision's latency.
         decision_drop: per-decision probability the command is dropped and
             the previous one holds one more period.
+        steer_asym_ratio_range: per-episode left/right steering-gain ratio
+            ``(lo, hi)`` (log-uniform, ``r = g_L / g_R``), or None to disable
+            steering asymmetry (2026-10-17 car-pull calibration).
+        steer_asym_trim: trim magnitude; the per-episode draw is
+            ``b ~ U(-trim, trim)``, added after the gain. 0 disables it.
+        steer_asym_symmetric_frac: fraction of episodes forced to the
+            symmetric draw ``(g_L, g_R, b) = (1, 1, 0)`` instead.
+        throttle_scale: stock navigation-node throttle-curve scale, or None
+            to keep the direct linear action->speed map (today's behaviour).
+        throttle_deadband: static-friction threshold on the throttle
+            fraction below which the car does not move (speed forced to 0);
+            needs ``throttle_scale`` set.
     """
 
     steer_noise: float = 0.0
@@ -500,6 +522,14 @@ class ActionDRSpec:
     latency_ms: tuple[float, float] | None = None
     latency_jitter_ms: float = 0.0
     decision_drop: float = 0.0
+    # Steering asymmetry + stock throttle curve (2026-10-17 calibration
+    # round, ADR-less). Unset (None / 0.0) keeps them out of id(), so
+    # pre-existing hashes are stable (HASH_EXEMPT_ACTION_DR_WHEN_UNSET).
+    steer_asym_ratio_range: tuple[float, float] | None = None
+    steer_asym_trim: float = 0.0
+    steer_asym_symmetric_frac: float = 0.0
+    throttle_scale: float | None = None
+    throttle_deadband: float = 0.0
 
     @property
     def timing_active(self) -> bool:
@@ -891,10 +921,13 @@ class ExperimentSpec:
                         f"discrete actions are (steer, speed) pairs in [-1, 1]; got {a}")
             if (self.action_dr.steer_noise or self.action_dr.speed_noise
                     or self.action_dr.delay_steps
-                    or self.action_dr.timing_active):
-                raise SpecError("action DR (noise/delay/timing) operates on "
-                                "continuous actions; not compatible with a "
-                                "discrete policy")
+                    or self.action_dr.timing_active
+                    or self.action_dr.steer_asym_ratio_range
+                    or self.action_dr.steer_asym_trim
+                    or self.action_dr.throttle_scale):
+                raise SpecError("action DR (noise/delay/timing/steer-asymmetry/"
+                                "throttle-curve) operates on continuous "
+                                "actions; not compatible with a discrete policy")
         if policy.cnn is None and "camera" in (a_keys | c_keys):
             raise SpecError("a vector policy cannot consume the raw 'camera' key; "
                             "add an encoder stage or use a camera policy")
@@ -962,6 +995,20 @@ class ExperimentSpec:
                     "camera_jitter['fov_deg'] must satisfy 0 < lo <= hi <= fov "
                     f"(each env's view is a crop of the {env.fov} deg render; it "
                     f"cannot widen it); got {fov_range!r}")
+        height_range = obs_dr.camera_jitter.get("height_m")
+        if height_range is not None:
+            try:
+                if isinstance(height_range, (str, bytes)) or len(height_range) != 2:
+                    raise TypeError
+                h_lo, h_hi = float(height_range[0]), float(height_range[1])
+            except (TypeError, ValueError):
+                raise SpecError(
+                    "camera_jitter['height_m'] must be a (lo, hi) additive "
+                    f"mount-height range in metres; got {height_range!r}") from None
+            if h_hi < h_lo:
+                raise SpecError(
+                    "camera_jitter['height_m'] must satisfy lo <= hi; "
+                    f"got {height_range!r}")
 
     def _validate_action_dr(self) -> None:
         """Check action-DR magnitudes, the timing ranges, and their exclusions.
@@ -976,6 +1023,38 @@ class ExperimentSpec:
             raise SpecError("delay_steps must be >= 0")
         if ad.steer_noise < 0 or ad.speed_noise < 0:
             raise SpecError("action noise magnitudes must be >= 0")
+        if ad.steer_asym_ratio_range is not None:
+            try:
+                r_lo, r_hi = (float(ad.steer_asym_ratio_range[0]),
+                             float(ad.steer_asym_ratio_range[1]))
+            except (TypeError, IndexError, ValueError):
+                raise SpecError("steer_asym_ratio_range must be a (lo, hi) "
+                                f"range; got {ad.steer_asym_ratio_range!r}") from None
+            if r_lo <= 0 or r_hi < r_lo:
+                raise SpecError("steer_asym_ratio_range must satisfy "
+                                f"0 < lo <= hi; got {ad.steer_asym_ratio_range!r}")
+        if ad.steer_asym_trim < 0:
+            raise SpecError("steer_asym_trim must be >= 0")
+        if not 0.0 <= ad.steer_asym_symmetric_frac <= 1.0:
+            raise SpecError("steer_asym_symmetric_frac is a probability in "
+                            f"[0, 1]; got {ad.steer_asym_symmetric_frac!r}")
+        if ad.steer_asym_symmetric_frac and not (
+                ad.steer_asym_ratio_range or ad.steer_asym_trim):
+            raise SpecError(
+                "steer_asym_symmetric_frac needs steer_asym_ratio_range or "
+                "steer_asym_trim set (with both at their inert default, "
+                "every episode is already symmetric; the knob would silently "
+                "have no effect, and the builder would drop it before it "
+                "reaches the env)")
+        if ad.throttle_scale is not None and ad.throttle_scale <= 0:
+            raise SpecError("throttle_scale must be > 0 (None disables the "
+                            "stock throttle curve)")
+        if not 0.0 <= ad.throttle_deadband < 1.0:
+            raise SpecError("throttle_deadband is a throttle fraction in "
+                            f"[0, 1); got {ad.throttle_deadband!r}")
+        if ad.throttle_deadband and ad.throttle_scale is None:
+            raise SpecError("throttle_deadband needs throttle_scale set (the "
+                            "deadband applies to the throttle-curve fraction)")
         if not ad.timing_active:
             return
         if ad.delay_steps:

@@ -36,8 +36,8 @@ Each knob declares how the editor realizes a new value — its **liveness**:
 
 | Liveness | Meaning | Knobs |
 |----------|---------|-------|
-| `offline` | pure-torch replay on a raw frame | all 15 image-aug knobs, latency/frame-drop, world_color, pixel_noise |
-| `reroll` | poke the live env and re-render | camera_pitch_jitter, camera_pos_jitter, steer_noise, speed_noise, delay_steps |
+| `offline` | pure-torch replay on a raw frame | all 17 image-aug knobs (incl. camera_stall_p/dur), latency/frame-drop, world_color, pixel_noise |
+| `reroll` | poke the live env and re-render | camera_pitch_jitter, camera_pos_jitter, camera_mount_height, steer_noise, speed_noise, delay_steps, steer_asym_*, throttle_scale, throttle_deadband |
 | `rebuild` | a new scene is required | physics knobs, env_map_tint/multiplier, track_width_scale, all static scene knobs |
 
 Rebuild-class knobs are handled by injecting their build-time cfg before the

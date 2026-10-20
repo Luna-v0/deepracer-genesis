@@ -102,6 +102,9 @@ class Builder:
             rand.update(obs_dr.physics)
             rand["camera_pitch_jitter_deg"] = obs_dr.camera_jitter.get("pitch_deg", 0.0)
             rand["camera_pos_jitter_m"] = obs_dr.camera_jitter.get("pos_m", 0.0)
+            height = obs_dr.camera_jitter.get("height_m")
+            rand["camera_mount_height_m"] = (
+                (float(height[0]), float(height[1])) if height else (0.0, 0.0))
             rand["randomize"] = True
             cfg["rand"] = rand
         if obs_dr.appearance:
@@ -121,7 +124,8 @@ class Builder:
         # path (eval, preview, datasets, plain Builder.sim()).
         extra_dr: dict = {}
         ad = self.spec.action_dr
-        if ad.delay_steps or ad.steer_noise or ad.speed_noise or ad.timing_active:
+        if (ad.delay_steps or ad.steer_noise or ad.speed_noise or ad.timing_active
+                or ad.steer_asym_ratio_range or ad.steer_asym_trim or ad.throttle_scale):
             extra_dr["action_dr"] = {"steer_noise": ad.steer_noise,
                                      "speed_noise": ad.speed_noise,
                                      "delay_steps": ad.delay_steps}
@@ -133,6 +137,19 @@ class Builder:
                                    if ad.latency_ms is not None else None),
                     "latency_jitter_ms": ad.latency_jitter_ms,
                     "decision_drop": ad.decision_drop})
+            if ad.steer_asym_ratio_range or ad.steer_asym_trim:
+                # steering asymmetry rides along only when set, same reasoning
+                extra_dr["action_dr"].update({
+                    "steer_asym_ratio_range": (tuple(ad.steer_asym_ratio_range)
+                                               if ad.steer_asym_ratio_range is not None
+                                               else None),
+                    "steer_asym_trim": ad.steer_asym_trim,
+                    "steer_asym_symmetric_frac": ad.steer_asym_symmetric_frac})
+            if ad.throttle_scale:
+                # the stock throttle curve rides along only when its scale is set
+                extra_dr["action_dr"].update({
+                    "throttle_scale": ad.throttle_scale,
+                    "throttle_deadband": ad.throttle_deadband})
         if obs_dr.image_aug:
             extra_dr["image_aug"] = dict(obs_dr.image_aug)
         return {**cfg, **extra_dr}

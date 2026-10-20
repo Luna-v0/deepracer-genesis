@@ -80,9 +80,14 @@ def test_schedules_match_verified_application_sites():
             # scale; catalog-layer physics is applied once, before stepping
             expected = ("per_episode" if knob.source.layer == "geometry"
                         else "per_run")
-        elif knob.name == "latency_ms":
-            # the base latency is drawn once per episode (ActuationTiming.reset)
+        elif knob.name in ("latency_ms", "steer_asym_ratio", "steer_asym_trim",
+                          "steer_asym_symmetric_frac"):
+            # the base latency / steering-asymmetry draw is once per episode
+            # (ActuationTiming.reset / base_env.reset_idx)
             expected = "per_episode"
+        elif knob.name in ("throttle_scale", "throttle_deadband"):
+            # fixed constants for the whole run (read every step, never resampled)
+            expected = "per_run"
         else:
             expected = EXPECTED_SCHEDULE[knob.kind]
         assert knob.schedule == expected, knob.name

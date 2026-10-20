@@ -92,9 +92,18 @@ def _wrap(k: Knob) -> EditorKnob:
         return EditorKnob(schedule="per_step", liveness="offline",
                           kind=kind, **common)
     if k.layer == "actuation":
-        # latency_ms is drawn once per episode (ActuationTiming.reset); the
+        # latency_ms and the steering-asymmetry draw are once per episode
+        # (ActuationTiming.reset / base_env.reset_idx); the throttle-curve
+        # knobs are fixed constants for the whole run (base_env.__init__,
+        # read every step in mdp.map_command but never resampled); the
         # noise, jitter and drop knobs act on every decision
-        schedule = "per_episode" if k.name == "latency_ms" else "per_step"
+        if k.name in ("latency_ms", "steer_asym_ratio", "steer_asym_trim",
+                      "steer_asym_symmetric_frac"):
+            schedule = "per_episode"
+        elif k.name in ("throttle_scale", "throttle_deadband"):
+            schedule = "per_run"
+        else:
+            schedule = "per_step"
         return EditorKnob(schedule=schedule, liveness="reroll",
                           kind="action", **common)
     if k.layer == "physics":
