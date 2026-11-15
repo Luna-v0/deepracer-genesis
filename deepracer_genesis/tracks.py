@@ -93,7 +93,7 @@ def info(name: str) -> TrackInfo:
     Raises:
         KeyError: If ``name`` is not a registered track.
     """
-    from deepracer_genesis.envs.track import TRACKS, load_route
+    from deepracer_genesis.envs.track import TRACKS, load_route, route_half_width
     require(name)
     mesh_rel, route_rel, _field = TRACKS[name]
     route_path = os.path.join(ASSETS_DIR, route_rel)
@@ -102,7 +102,8 @@ def info(name: str) -> TrackInfo:
     wps = load_route(route_path)
     center = wps[:, 0:2]
     seg = np.linalg.norm(np.roll(center, -1, axis=0) - center, axis=1)
-    width = np.linalg.norm(wps[:, 4:6] - wps[:, 2:4], axis=1)  # outer - inner
+    # physical width, not the index-paired border span (2.5x too wide in corners)
+    width = 2.0 * route_half_width(wps)
     # a loop's closing hop is an ordinary segment; an open line's "closing"
     # hop spans the whole course
     closed = bool(seg[-1] <= 4.0 * float(np.median(seg[:-1])))

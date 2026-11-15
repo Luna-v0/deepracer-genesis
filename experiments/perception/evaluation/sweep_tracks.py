@@ -48,7 +48,7 @@ def evaluate(ckpt, track):
 
 def track_geometry(track):
     """Length, width, waypoint spacing and curvature spread of one track."""
-    from deepracer_genesis.envs.track import ASSETS_DIR, TRACKS, load_route
+    from deepracer_genesis.envs.track import ASSETS_DIR, TRACKS, load_route, route_half_width
 
     # the shared loader, so k_std here is measured on the same waypoints the
     # env drives: a degenerate segment poisons its predecessor's yaw
@@ -59,7 +59,7 @@ def track_geometry(track):
     dyaw = (np.roll(yaw, -1) - yaw + math.pi) % (2 * math.pi) - math.pi
     k = dyaw / np.maximum(seg, 1e-6) / 2.5
     return {"length_m": seg.sum(),
-            "width_m": float(np.linalg.norm(w[:, 4:6] - w[:, 2:4], axis=1).mean()),
+            "width_m": float(2.0 * route_half_width(w).mean()),
             "waypoint_step_m": float(seg[seg > 1e-3].mean()),
             "k_std": float(k[np.abs(k) < 1].std())}
 

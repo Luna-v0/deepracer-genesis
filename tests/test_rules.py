@@ -138,3 +138,26 @@ def test_lap_progress_reversed_direction():
     dp, _ = lap_progress(torch.tensor([5.0]), torch.tensor([4.95]),
                          L, torch.tensor([-1.0]), max_step=0.12)
     assert torch.allclose(dp, torch.tensor([0.05]), atol=1e-6)   # positive progress
+
+
+def test_lap_progress_phantom_crossing_is_not_a_lap():
+    """A localize jump across the finish line must not count a lap.
+
+    A pinch can jump the localized arclength by metres; when that jump crosses
+    the wrap threshold it looks like a finish-line crossing (the clamp only
+    protects the reward, not `crossed`, which feeds env.laps).
+    """
+    from deepracer_genesis.envs.rules import lap_progress
+    L = torch.tensor([20.0])
+    # 11.7 m jump forward: |d| > 0.5*L, but not a car stepping over the line
+    dp, crossed = lap_progress(torch.tensor([15.0]), torch.tensor([6.7]),
+                               L, torch.tensor([1.0]), max_step=0.12)
+    assert crossed.item() is False
+    # a real crossing still counts
+    _, crossed = lap_progress(torch.tensor([19.98]), torch.tensor([0.02]),
+                              L, torch.tensor([1.0]), max_step=0.12)
+    assert crossed.item() is True
+    # and so does a real one driving the track reversed
+    _, crossed = lap_progress(torch.tensor([0.02]), torch.tensor([19.98]),
+                              L, torch.tensor([-1.0]), max_step=0.12)
+    assert crossed.item() is True

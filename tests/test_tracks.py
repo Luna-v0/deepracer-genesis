@@ -76,3 +76,22 @@ def test_track_drops_degenerate_segments(tmp_path, monkeypatch):
     assert torch.isfinite(t.curvature).all()
     # a kept duplicate leaves a zero-length segment, spiking curvature ~1e6x
     assert float(t.curvature.abs().max()) == pytest.approx(1 / 2.0, rel=0.05)
+
+
+def test_catalog_width_is_the_physical_track_width():
+    """China ships 0.66 m wide; the index-paired border span reads 0.90 m."""
+    assert tracks.info("China_track").avg_width_m == pytest.approx(0.66, abs=0.01)
+    assert tracks.info("Oval_track").avg_width_m == pytest.approx(0.61, abs=0.01)
+    # the old formula, for the record: 2*0.5*|outer[i]-inner[i]|
+    from deepracer_genesis.envs.track import ASSETS_DIR, load_route
+    w = load_route(f"{ASSETS_DIR}/{TRACKS['China_track'][1]}")
+    assert float(np.linalg.norm(w[:, 4:6] - w[:, 2:4], axis=1).mean()) > 0.85
+
+
+def test_track_metrics_reports_the_physical_width():
+    from deepracer_genesis.tools.track_builder import track_metrics
+    from deepracer_genesis.envs.track import ASSETS_DIR, load_route, route_half_width
+    w = load_route(f"{ASSETS_DIR}/{TRACKS['China_track'][1]}")
+    assert track_metrics(w)["width_m"] == pytest.approx(
+        round(2 * float(route_half_width(w).mean()), 3), abs=1e-3)
+    assert track_metrics(w)["width_m"] == pytest.approx(0.66, abs=0.01)

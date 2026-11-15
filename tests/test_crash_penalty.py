@@ -29,6 +29,7 @@ class _StubEnv:
         self.emit_cost = False
         self.lateral = torch.tensor([0.0, 1.0, 0.0, 0.0])
         self.half_width = torch.full((N,), 0.35)
+        self.half_width_term = torch.full((N,), 0.35)
         self.up_z = torch.tensor([1.0, 1.0, -1.0, 1.0])
         self.episode_length_buf = torch.tensor([10, 10, 10, 1500])
         self.max_episode_length = 1500

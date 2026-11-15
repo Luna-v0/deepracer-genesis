@@ -34,6 +34,7 @@ class _StubEnv:
         self.cost_fn = "offtrack"
         self.lateral = torch.zeros(N)
         self.half_width = torch.full((N,), 0.35)
+        self.half_width_term = torch.full((N,), 0.35)
         self.up_z = torch.ones(N)
         self.laps = torch.tensor([0.4, 2.0, 2.3])
         self.episode_length_buf = torch.full((N,), 10)

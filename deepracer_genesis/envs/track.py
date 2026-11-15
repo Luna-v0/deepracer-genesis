@@ -55,6 +55,48 @@ def load_route(path: str) -> np.ndarray:
     return wps[np.linalg.norm(step, axis=1) >= _MIN_SEG_M]
 
 
+def route_half_width(route: np.ndarray) -> np.ndarray:
+    """Physical half track width per waypoint, in metres (numpy, for tooling).
+
+    Mean distance from the centre waypoint to the inner and to the outer border
+    polyline. Use this instead of ``0.5 * |outer[i] - inner[i]|``: in a corner
+    those two border points are not opposite each other, and that formula reads
+    up to 2.5x too wide (China_track 0.837 m against a real 0.330 m).
+
+    Args:
+        route: ``(W, 6)`` array of ``[cx, cy, ix, iy, ox, oy]`` rows.
+
+    Returns:
+        ``(W,)`` half width per waypoint.
+    """
+    centre, inner, outer = route[:, 0:2], route[:, 2:4], route[:, 4:6]
+
+    def dist_to_poly(points, poly):
+        ab = np.roll(poly, -1, axis=0) - poly
+        ap = points[:, None, :] - poly[None, :, :]
+        t = np.clip((ap * ab[None]).sum(-1) / np.maximum((ab * ab).sum(-1), 1e-12)[None], 0.0, 1.0)
+        proj = poly[None] + t[..., None] * ab[None]
+        return np.linalg.norm(points[:, None, :] - proj, axis=-1).min(axis=1)
+
+    hw = 0.5 * (dist_to_poly(centre, inner) + dist_to_poly(centre, outer))
+    # Where a tight bend folds the inner border over itself (centreline radius
+    # below half the road width) the nearest-point distance dips for a few
+    # waypoints before the geometry recovers: red_star_open 0.49 against 0.53,
+    # thunder_hill_open 0.51 against 0.53. The road is locally constant width,
+    # so take a small window maximum -- it repairs the dip and does not move a
+    # good waypoint (China/Oval/New_York stay within 4 mm of constant).
+    return np.maximum.reduce([np.roll(hw, k) for k in range(-2, 3)])
+
+
+def _point_polyline_dist(points: torch.Tensor, poly: torch.Tensor) -> torch.Tensor:
+    """Distance from each point ``(P, 2)`` to the closed polyline through ``poly`` ``(Q, 2)``."""
+    ab = torch.roll(poly, -1, dims=0) - poly
+    ap = points[:, None, :] - poly[None, :, :]
+    t = ((ap * ab[None]).sum(-1) / (ab * ab).sum(-1).clamp(min=1e-12)[None]).clamp(0.0, 1.0)
+    proj = poly[None] + t[..., None] * ab[None]
+    return (points[:, None, :] - proj).norm(dim=-1).min(dim=1).values
+
+
 class Track:
     """Per-variant track geometry container (centerline + derived quantities).
 
@@ -100,7 +142,28 @@ class Track:
         outer = torch.tensor(wps[:, 4:6], device=device)
 
         self.center = center                                   # (W, 2)
-        self.half_width = 0.5 * (outer - inner).norm(dim=1)    # (W,)
+        # Road half width. The old rulebook formula, half the distance between the
+        # outer and inner border points *of the same index*, is only right where
+        # those three points are collinear on the normal; in a corner they are not,
+        # so it reads up to 2.5x too wide (China_track 0.837 m against a real
+        # 0.330 m). It feeds the reward (centered, off_track), the observation
+        # (lateral/half_width) and the termination, so the computed width has to be
+        # the physical one: the distance from the centre to each border polyline.
+        # Verified against a ray-cast of the centreline normal: <= 7 mm on the 11
+        # eval tracks where that ray reaches a border (<= 13 mm on H_track).
+        self.half_width_rule = 0.5 * (outer - inner).norm(dim=1)    # (W,), kept for tools/tests
+        self.half_width_true = 0.5 * (_point_polyline_dist(center, inner)
+                                      + _point_polyline_dist(center, outer))
+        # A tight bend (centreline radius below half the road width) folds the
+        # inner border over itself, and the nearest-point distance dips for a few
+        # waypoints (red_star_open 0.49 against 0.53, thunder_hill 0.51 against
+        # 0.53). The road is locally constant width, so take a window maximum.
+        self.half_width_true = torch.stack([torch.roll(self.half_width_true, k)
+                                            for k in range(-2, 3)]).max(dim=0).values
+        self.half_width = self.half_width_true                  # (W,)
+        # Termination reads its own copy so a caller can widen the rulebook without
+        # moving the halt line (track_width_scale, evaluation protocols).
+        self.half_width_term = self.half_width_true
         self.n_wps = center.shape[0]
 
         nxt = torch.roll(center, -1, dims=0)
@@ -210,6 +273,7 @@ class MultiTrack:
         self.cum_len = pad("cum_len", float("inf"))   # +inf pad keeps rows sorted
         self.curvature = pad("curvature", 0.0)
         self.half_width = pad("half_width", 1.0)
+        self.half_width_term = pad("half_width_term", 1.0)
         self.n_wps_v = torch.tensor([t.n_wps for t in self.tracks], device=device)
         self.total_len_v = torch.stack([t.total_len for t in self.tracks])
         self.mesh_paths = [t.mesh_path for t in self.tracks]
@@ -243,6 +307,7 @@ class MultiTrack:
             "wp_idx": wp_idx,
             "lateral": lateral,
             "half_width": self.half_width[ev, wp_idx],
+            "half_width_term": self.half_width_term[ev, wp_idx],
             "progress_m": progress_m,
             "track_yaw": self.track_yaw[ev, wp_idx],
         }

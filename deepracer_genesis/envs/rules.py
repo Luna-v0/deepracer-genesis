@@ -118,4 +118,8 @@ def lap_progress(prev_m: torch.Tensor, new_m: torch.Tensor,
     wrapped = torch.where(d > 0.5 * total_len, d - total_len,
                           torch.where(d < -0.5 * total_len, d + total_len, d))
     d_progress = (wrapped * dir_sign).clamp(-max_step, max_step)
+    # A localize jump at a pinch can also exceed half a lap: it is a phantom
+    # crossing, not a lap. A real crossing leaves a residual of at most one
+    # step after wrapping, so bound the wrap as well as the reward.
+    crossed = crossed & (wrapped.abs() <= max_step)
     return d_progress, crossed

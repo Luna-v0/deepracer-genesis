@@ -161,13 +161,14 @@ def check_termination(env: DeepRacerEnv) -> None:
     Evaluates the off-track and flipped predicates and writes the per-env termination buffers.
 
     Args:
-        env: The live DeepRacer env; reads ``lateral``, ``half_width``, ``up_z``,
+        env: The live DeepRacer env; reads ``lateral``, ``half_width``,
+            ``half_width_term``, ``up_z``,
             ``v_forward``, ``laps``, ``episode_length_buf``,
             ``max_episode_length``, ``emit_cost``, ``cost_fn``, and ``cfg``,
             and writes the termination (and cost) buffers listed above.
     """
     cfg = env.cfg
-    off = rules.is_off_track(env.lateral, env.half_width, cfg["termination"]["off_track_margin"])
+    off = rules.is_off_track(env.lateral, env.half_width_term, cfg["termination"]["off_track_margin"])
     flipped = rules.is_flipped(env.up_z)
     env.flipped_buf = flipped
     env.time_out_buf = env.episode_length_buf >= env.max_episode_length
@@ -182,7 +183,7 @@ def check_termination(env: DeepRacerEnv) -> None:
         # CMDP framing: offtrack is a COST, not a termination — declare
         # "violate at most `budget`" instead of hand-tuning a penalty.
         # Only unrecoverable states terminate (flip, or far off the road).
-        hard_off = rules.is_off_track(env.lateral, env.half_width,
+        hard_off = rules.is_off_track(env.lateral, env.half_width_term,
                                       cfg["termination"]["off_track_margin"] + 0.4)
         env.offtrack_buf = hard_off
         env.reset_buf = hard_off | flipped | env.time_out_buf

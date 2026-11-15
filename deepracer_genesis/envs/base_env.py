@@ -575,6 +575,7 @@ class DeepRacerEnv:
         # everywhere the rulebook reads it (off_track, lateral/half_width,
         # centered reward). 1.0 when the knob is off.
         self.half_width = loc["half_width"] * self.track_width_factor
+        self.half_width_term = loc["half_width_term"] * self.track_width_factor
         # all track-frame quantities are expressed in the env's own driving
         # direction (dir_sign): a reversed car aligned with the reversed tangent
         # has heading_err 0 and accumulates positive progress

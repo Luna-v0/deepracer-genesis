@@ -10,6 +10,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from .. import ASSETS_DIR
+from ..envs.track import route_half_width
 
 RACE_DATA_RAW = ("https://raw.githubusercontent.com/aws-deepracer-community/"
                  "deepracer-race-data/main/raw_data/tracks/npy/{name}.npy")
@@ -197,7 +198,7 @@ def track_metrics(route: np.ndarray) -> dict:
         x, y = poly[:, 0], poly[:, 1]
         return 0.5 * abs(float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
 
-    width = float(np.linalg.norm(outer - inner, axis=1).mean())
+    width = float(2.0 * route_half_width(route).mean())
     lo = np.minimum(inner, outer).min(axis=0)
     hi = np.maximum(inner, outer).max(axis=0)
 

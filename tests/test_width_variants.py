@@ -37,7 +37,7 @@ def _ellipse_route(n: int = 64) -> np.ndarray:
 
 
 def _half_width(route: np.ndarray) -> np.ndarray:
-    """Per-waypoint half width, exactly as track.py derives it (0.5*|outer-inner|)."""
+    """Index-paired half width, 0.5*|outer[i]-inner[i]| (kept for the exact-scaling check)."""
     return 0.5 * np.linalg.norm(route[:, 4:6] - route[:, 2:4], axis=1)
 
 
@@ -175,12 +175,21 @@ def test_width_variants_rejects_nonpositive_scale(sandbox, scale):
 
 # ------------------------------------------------------- rulebook follows mesh
 def test_track_rulebook_follows_variant_width(sandbox):
-    """Track.half_width of a baked variant is scale * the source's, per waypoint."""
+    """Track.half_width of a baked variant tracks scale * the source's, per waypoint.
+
+    Not bit-exact: ``scale_route_width`` moves each border point along its own
+    radial line, which is not a homothety of the ribbon, so the *perpendicular*
+    width of the scaled border is within 3% of ``scale * w`` rather than equal to
+    it (the index-paired span, ``half_width_rule``, does scale exactly). What the
+    halt rule must follow is the scaled border itself, which is what
+    ``half_width`` measures.
+    """
     scale = 1.15
     (variant,) = width_variants("src", (scale,))
     src = Track("src", device="cpu")
     var = Track(variant, device="cpu")
     assert var.n_wps == src.n_wps
-    assert torch.allclose(var.half_width, scale * src.half_width, atol=1e-6)
+    assert torch.allclose(var.half_width, scale * src.half_width, rtol=0.03)
+    assert torch.allclose(var.half_width_rule, scale * src.half_width_rule, rtol=1e-6)
     # centerline (and thus arclength/spawn geometry) is shared bit-for-bit
     assert torch.equal(var.center, src.center)

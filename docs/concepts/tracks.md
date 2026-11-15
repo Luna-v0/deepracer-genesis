@@ -19,7 +19,13 @@ Each `.npy` has rows `[center_x, center_y, inner_x, inner_y, outer_x, outer_y]`
 - drops any waypoint less than 1 mm from its successor — 54 of the 62 shipped
   routes also repeat one mid-loop, and a zero-length segment has no direction:
   `arctan2(0, 0)` poisons `track_yaw`, which then spikes `curvature`,
-- stores `center` `(W, 2)`, computes `half_width = 0.5·‖outer − inner‖`,
+- stores `center` `(W, 2)`, computes `half_width` as half the mean distance
+  from the centre waypoint to the inner and to the outer border **polyline**
+  (a 5-waypoint window maximum repairs the dip where a tight bend folds the
+  inner border over itself). Not `0.5·‖outer[i] − inner[i]‖`: in a corner those
+  two border points are not opposite each other and that span reads up to 2.5x
+  too wide. `half_width_rule` keeps the old span for tools, `half_width_term` is
+  what the halt rule reads,
 - precomputes `tangent`, `normal`, `track_yaw`, `curvature`, `cum_len`, `total_len`.
 
 `W` is the **post-filter** waypoint count — usually one or two below the row count
