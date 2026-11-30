@@ -6,14 +6,17 @@ import dataclasses
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
 
 if TYPE_CHECKING:
+    from tensordict import TensorDict
+
     from ..envs.deepracer_env import DeepRacerEnv
+    from .spec import ExperimentSpec
 
 
 @dataclass
@@ -38,6 +41,12 @@ class EvalRecord:
             perception_onnx.py's own ``onboard_feature_caps`` block, so a
             feature-actor export can read this run's own record instead of
             inferring the run's code version from git history.
+        determinism: The effective ``DR_DETERMINISTIC`` switch and GPU-kernel
+            flags this process trained with (``seeding.determinism_state()``:
+            env value, cudnn deterministic/benchmark, TF32 on/off,
+            use_deterministic_algorithms + warn_only, torch/CUDA/cuDNN
+            versions). Empty for records written before the field existed —
+            read as "switch state unknown" when auditing old runs.
         created_at: Timestamp string set when the record is saved.
     """
 
@@ -48,9 +57,10 @@ class EvalRecord:
     variant: str | None
     metrics: dict = field(default_factory=dict)
     train: dict = field(default_factory=dict)   # steps_per_s, wall_clock_s, ...
-    eval_history: list = field(default_factory=list)  # periodic evals: [{frames, **metrics}]
-    holdout: dict = field(default_factory=dict)  # out-of-loop per-track eval: {track: {metrics}}
+    eval_history: list[dict] = field(default_factory=list)  # periodic evals: [{frames, **metrics}]
+    holdout: dict[str, dict] = field(default_factory=dict)  # out-of-loop per-track eval: {track: {metrics}}
     onboard_feature_caps: dict = field(default_factory=dict)  # see docstring
+    determinism: dict = field(default_factory=dict)  # see docstring
     created_at: str = ""
 
     def save(self, run_dir: str) -> str:
@@ -76,7 +86,9 @@ class EvalRecord:
 
         Args:
             path: Path to an eval_record.json file (records written before
-                the ``ablation_group`` → ``group`` rename load fine).
+                the ``ablation_group`` → ``group`` rename load fine, and
+                records predating ``determinism`` load with an empty block —
+                meaning "switch state unknown", not "switch off").
 
         Returns:
             The reconstructed EvalRecord.
@@ -88,11 +100,15 @@ class EvalRecord:
         return EvalRecord(**payload)
 
 
-def evaluate_policy(sim: DeepRacerEnv, actor, steps: int | None = None,
-                    obs_transform: Callable | None = None,
+def evaluate_policy(sim: DeepRacerEnv,
+                    actor: Callable[[TensorDict], TensorDict],
+                    steps: int | None = None,
+                    obs_transform: Callable[[TensorDict], TensorDict] | None = None,
                     cost_budget: float | None = None,
                     telemetry: str | None = None,
-                    telemetry_envs: int | None = None) -> dict:
+                    telemetry_envs: int | None = None,
+                    teacher_fn: Callable[[TensorDict], torch.Tensor] | None = None,
+                    state_key: str = "state") -> dict:
     """Run a deterministic eval rollout on the raw sim, reading exact
     terminal stats from sim.step_info (no collector/autoreset).
 
@@ -109,9 +125,17 @@ def evaluate_policy(sim: DeepRacerEnv, actor, steps: int | None = None,
         telemetry: Optional ``.parquet`` path — records per-step trajectory
             telemetry for the whole rollout (``analysis.telemetry``) and
             flushes it there; recording failures are printed, never raised
-            (an eval must not die over its bookkeeping).
+            (an eval must not die over its bookkeeping). The recorder is handed
+            ``sim.step_info`` each step, so the row that ends an episode carries
+            the state that ended it rather than the respawn behind it.
         telemetry_envs: Record only this many evenly spaced envs (None = all);
             metrics still cover every env.
+        teacher_fn: Optional ``obs -> (N, 2)`` callable (e.g. the DAgger
+            teacher MLP read on the student's visited states). When given and
+            telemetry is on, its per-step mean action and the ``state_key``
+            observation are captured into the v2 telemetry columns.
+        state_key: Observation group the teacher reads (default ``"state"``);
+            recorded as the ``state28`` list column when ``teacher_fn`` runs.
 
     Returns:
         Scalar metrics dict from aggregate_episodes().
@@ -132,12 +156,24 @@ def evaluate_policy(sim: DeepRacerEnv, actor, steps: int | None = None,
             print(f"[telemetry] recorder unavailable ({e}); eval continues")
 
     use_cost = cost_budget is not None and hasattr(sim, "cost_buf")
-    streams = {k: [] for k in ("reward", "done", "progress_delta", "offtrack")}
+    streams = {k: [] for k in ("reward", "done", "progress_delta", "offtrack",
+                               "flipped")}
+    # v3: the four termination predicates per step, apart from `streams` (which
+    # feeds aggregate_episodes by name) so the per-episode term_reason counts
+    # reach the eval record without the parquet. `time_out`/`nonfinite` are read
+    # with .get() because a sim double predating them records neither.
+    term = {k: [] for k in ("off_track_raw", "flipped", "nonfinite", "timeout")}
     costs = [] if use_cost else None
 
     with torch.no_grad():
         for _ in range(steps):
             td = sim.get_observations().clone()
+            # The teacher label and proprio state are read on the UNTRANSFORMED
+            # obs (the raw state the DAgger teacher consumed at training time).
+            teacher_actions = state_obs = None
+            if recorder is not None and teacher_fn is not None:
+                teacher_actions = teacher_fn(td)
+                state_obs = td[state_key]
             if obs_transform is not None:
                 td = obs_transform(td)
             td = actor(td)
@@ -147,9 +183,16 @@ def evaluate_policy(sim: DeepRacerEnv, actor, steps: int | None = None,
             streams["done"].append(dones.clone())
             streams["progress_delta"].append(info["progress_delta"])
             streams["offtrack"].append(info["offtrack"] | info["flipped"])
+            streams["flipped"].append(info["flipped"])
+            term["off_track_raw"].append(info["offtrack"])
+            term["flipped"].append(info["flipped"])
+            term["nonfinite"].append(info.get("nonfinite"))
+            term["timeout"].append(info.get("time_out"))
             if recorder is not None:
                 recorder.step(rew, dones, info["offtrack"] | info["flipped"],
-                              info["progress_delta"])
+                              info["progress_delta"],
+                              teacher_actions=teacher_actions,
+                              state=state_obs, snapshot=info)
             if use_cost:
                 costs.append(sim.cost_buf.clone())
     if recorder is not None:
@@ -164,7 +207,36 @@ def evaluate_policy(sim: DeepRacerEnv, actor, steps: int | None = None,
         track_length=sim.track.total_len_env,
         cost=torch.stack(costs) if use_cost else None,
         cost_budget=cost_budget,
+        term_reason=_term_reason_codes(term, device),
         **stacked)
+
+
+def _term_reason_codes(term: dict[str, list], device) -> torch.Tensor | None:
+    """Fold the per-step termination predicates into one ``(T, N)`` code tensor.
+
+    Args:
+        term: Predicate name -> per-step tensors, entries None where the sim's
+            ``step_info`` does not carry that predicate.
+        device: Device the codes must land on for :func:`aggregate_episodes`.
+
+    Returns:
+        ``(T, N)`` uint8 codes indexing ``telemetry.TERM_REASONS``, or None
+        when the two mandatory predicates (geometry exit, flip) are missing —
+        an older sim double — which leaves the term counts out of the metrics.
+    """
+    from ..analysis.telemetry import term_codes
+
+    def _stack(key: str):
+        rows = term[key]
+        if not rows or any(r is None for r in rows):
+            return None
+        return torch.stack(rows).detach().cpu().numpy()
+
+    off, flip = _stack("off_track_raw"), _stack("flipped")
+    if off is None or flip is None:
+        return None
+    codes = term_codes(off, flip, _stack("nonfinite"), _stack("timeout"))
+    return torch.as_tensor(codes, device=device)
 
 
 def aggregate_episodes(
@@ -176,27 +248,60 @@ def aggregate_episodes(
     track_length,                    # scalar or (N,): meters per lap (per env)
     cost: torch.Tensor | None = None,    # (T, N) per-step cost
     cost_budget: float | None = None,
+    flipped: torch.Tensor | None = None,  # (T, N) bool: flip termination event
+    term_reason: torch.Tensor | None = None,  # (T, N) uint8 telemetry.TERM_* codes
 ) -> dict:
     """Fold per-step streams into scalar metrics, counting only completed
     episodes and deriving laps from cumulative progress / track_length.
+
+    Also emits the S_HPO halt/flip counters (additive keys, 2026-11-20): a
+    *halt* is an episode ended by the off-track or flip termination rule —
+    under the corrected physical road width this is the "halt at the real
+    border" event the safe_recipe scorer counts as ``(offtrack | flipped)``
+    on every ``done`` step; a *flip* is an episode ended by the flip rule.
+
+    Also emits ``clean_completion_rate`` (additive key, 2026-11-22): the
+    share of episodes that completed ``lap_counts >= 1`` AND ended without a
+    halt, the proposal's clean-lap rule (proposal.typ:1418 — "a lap counts
+    toward completion only if driven without a halt"; Luna's call: gate on
+    clean laps). It reads a halt from the same ``(offtrack | flipped)``-at-
+    done vector as ``halts``, so an episode that finishes a lap and then
+    halts counts in ``completion_rate`` (kept unchanged for backward compat)
+    but never here, and clean_completion_rate <= completion_rate always.
 
     Args:
         reward: (T, N) per-step rewards.
         done: (T, N) bool; True where the episode ended after this step.
         progress_delta: (T, N) meters gained this step.
-        offtrack: (T, N) bool; offtrack termination event.
+        offtrack: (T, N) bool; offtrack termination event. ``evaluate_policy``
+            feeds ``info["offtrack"] | info["flipped"]``, as the scorer does;
+            a caller passing the raw off-track predicate must pass ``flipped``
+            too so halts keep the same meaning.
         control_dt: Control timestep in seconds.
         track_length: Scalar or (N,): meters per lap (per env).
         cost: Optional (T, N) per-step cost.
         cost_budget: Per-episode budget; adds the violation metrics when
             `cost` is given.
+        flipped: Optional (T, N) bool; flip termination event. Without it
+            flips cannot be separated, and ``flips``/``flip_rate`` fall back
+            to zero events — the same reading ``hpo_prelim.score`` gives a
+            stored record that predates the counters.
+        term_reason: Optional (T, N) uint8 codes from
+            ``analysis.telemetry.term_codes`` — why each step ended its
+            episode (``TERM_REASONS``). Adds one flat ``term_<reason>``
+            episode count per reason, so a summary can attribute halts
+            without opening the parquet. Absent for callers that predate it,
+            and no term key is emitted then.
 
     Returns:
         Metrics dict: episodes, mean_return, mean_progress_m, mean_episode_s,
         completion_rate, mean_laps, offtrack_rate, lap_time_s, mean_speed_mps
         (+ mean_cost, cost_violation_rate, budget_satisfied when cost is
-        given). Just {"episodes": 0} when no episode finished inside the
-        window.
+        given; + halts, halt_rate, flips, flip_rate, clean_completion_rate —
+        per-episode counts, their rate over ``episodes``, and the clean-lap
+        rate defined above; + term_none/term_nan/term_flipped/term_off_track/
+        term_timeout when ``term_reason`` is given, summing to ``episodes``).
+        Just {"episodes": 0} when no episode finished inside the window.
     """
     T, N = reward.shape
     device = reward.device
@@ -208,6 +313,7 @@ def aggregate_episodes(
     ep_cost = torch.zeros(N, device=device)
 
     returns, progresses, lengths, lap_counts, offs, costs = ([] for _ in range(6))
+    halts, flips, terms = [], [], []
 
     for t in range(T):
         ep_return += reward[t]
@@ -223,6 +329,16 @@ def aggregate_episodes(
             lengths.append(ep_len[idx])
             lap_counts.append(ep_progress[idx] / track_length[idx])
             offs.append(offtrack[t][idx].float())
+            # halt indicator, identical to the scorer's (offtrack | flipped)
+            # at done; flip indicator, identical to its flipped at done.
+            if flipped is not None:
+                fl_t = flipped[t][idx]
+                halts.append((offtrack[t][idx] | fl_t).float())
+                flips.append(fl_t.float())
+            else:
+                halts.append(offtrack[t][idx].float())
+            if term_reason is not None:
+                terms.append(term_reason[t][idx])
             if cost is not None:
                 costs.append(ep_cost[idx])
             ep_return[idx] = 0
@@ -260,13 +376,37 @@ def aggregate_episodes(
         if cost_budget is not None:
             metrics["cost_violation_rate"] = float((ep_costs > cost_budget).float().mean())
             metrics["budget_satisfied"] = bool(ep_costs.mean() <= cost_budget)
+    # S_HPO halt/flip counters and the clean-lap rate, appended last so every
+    # pre-existing key keeps its exact position and value in stored records
+    # (additive change only).
+    episodes = metrics["episodes"]
+    ep_halts = torch.cat(halts)            # (episodes,) float; 1 = ended by halt
+    metrics["halts"] = int(ep_halts.sum())
+    metrics["halt_rate"] = float(metrics["halts"] / episodes)
+    metrics["flips"] = int(torch.cat(flips).sum()) if flips else 0
+    metrics["flip_rate"] = float(metrics["flips"] / episodes)
+    # Clean laps (proposal.typ:1418): completed AND not halted. A subset of
+    # `completed` by construction, so the rate is always <= completion_rate.
+    clean_completed = completed & (ep_halts == 0)
+    metrics["clean_completion_rate"] = float(clean_completed.float().mean())
+    # Per-episode termination reasons (schema-v3 telemetry), flat int keys so
+    # every consumer that filters metrics by isinstance(int|float) keeps
+    # working and the counts still reach MLflow/TensorBoard. Appended last,
+    # like the counters above, so no existing key moves.
+    if terms:
+        from ..analysis.telemetry import TERM_REASONS
+
+        ep_terms = torch.cat(terms)
+        for code, name in enumerate(TERM_REASONS):
+            metrics[f"term_{name}"] = int((ep_terms == code).sum())
     return metrics
 
 
 # ---------------------------------------------------------------------------
 # Out-of-loop per-track holdout evaluation (Part N.3)
 
-def build_single_track_sim(spec, track: str, num_envs: int, view: str = "none"):
+def build_single_track_sim(spec: ExperimentSpec, track: str, num_envs: int,
+                           view: str = "none") -> DeepRacerEnv:
     """Build a fresh single-track sim for ``track`` under NOMINAL conditions.
 
     A fresh sim per track sidesteps the one-scene-per-process / camera
@@ -309,8 +449,14 @@ def build_single_track_sim(spec, track: str, num_envs: int, view: str = "none"):
     return DeepRacerEnv(num_envs=num_envs, env_cfg=cfg)
 
 
-def evaluate_on_tracks(actor, tracks, *, sim_factory, obs_transform=None,
-                       cost_budget=None, telemetry_dir=None) -> dict:
+def evaluate_on_tracks(actor: Callable[[TensorDict], TensorDict],
+                       tracks: Sequence[str], *, sim_factory: Callable[[str], DeepRacerEnv],
+                       obs_transform: Callable[[TensorDict], TensorDict] | None = None,
+                       cost_budget: float | None = None,
+                       telemetry_dir: str | None = None,
+                       teacher_fn: Callable[[TensorDict], torch.Tensor] | None = None,
+                       state_key: str = "state",
+                       telemetry_envs: int | None = None) -> dict:
     """Evaluate ``actor`` on each track INDEPENDENTLY; return {track: metrics}.
 
     Args:
@@ -324,6 +470,10 @@ def evaluate_on_tracks(actor, tracks, *, sim_factory, obs_transform=None,
         cost_budget: Per-episode cost budget (enables cost metrics).
         telemetry_dir: Optional directory — records per-step trajectory
             telemetry per track as ``holdout_<track>.parquet``.
+        teacher_fn: Optional DAgger-teacher callable threaded to
+            :func:`evaluate_policy` for v2 telemetry capture.
+        state_key: Observation group the teacher reads (default ``"state"``).
+        telemetry_envs: Envs recorded per track (None = all).
 
     Returns:
         ``{track: metrics}`` — per-track metrics from :func:`evaluate_policy`,
@@ -335,5 +485,7 @@ def evaluate_on_tracks(actor, tracks, *, sim_factory, obs_transform=None,
         path = (os.path.join(telemetry_dir, f"holdout_{track}.parquet")
                 if telemetry_dir else None)
         out[track] = evaluate_policy(sim, actor, obs_transform=obs_transform,
-                                     cost_budget=cost_budget, telemetry=path)
+                                     cost_budget=cost_budget, telemetry=path,
+                                     telemetry_envs=telemetry_envs,
+                                     teacher_fn=teacher_fn, state_key=state_key)
     return out

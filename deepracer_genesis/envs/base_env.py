@@ -71,6 +71,14 @@ class DeepRacerEnv:
         reward_params: Spec-recorded constants the reward fn may read.
         episode_sums: Running per-episode sums of each reward term.
         base_pos: Cached car position each step.
+        base_quat: Cached base-link orientation quaternion each step (wxyz,
+            world frame; the source of ``yaw`` and, in telemetry, roll/pitch).
+        ang_vel: Cached base-link angular velocity each step, ``(N, 3)``, in
+            the frame the simulator reports it (its z component is what the env
+            already exposes as ``yaw_rate``; for a nearly level car that is the
+            world yaw rate).
+        action_latency_steps: Per-env actuation latency in control steps
+            (read-only; zero while no actuation-timing DR is set).
         yaw: Cached car heading each step.
         v_forward: Forward speed in the car frame.
         v_lateral: Lateral speed in the car frame.
@@ -81,7 +89,10 @@ class DeepRacerEnv:
         half_width: Local track half-width.
         heading_err: Heading error relative to the track tangent.
         d_progress: Signed progress delta this step.
-        step_info: Pre-reset snapshot of terminal per-step quantities.
+        step_info: Pre-reset snapshot of terminal per-step quantities, plus (once
+            ``enable_step_snapshot`` is called) the step's own pose, speeds,
+            body rates and applied command — the state that ended the episode
+            for a done row, not the respawn ``reset_idx`` writes after it.
     """
 
     def __new__(cls, num_envs: int, env_cfg: dict, show_viewer: bool = False,
@@ -187,6 +198,14 @@ class DeepRacerEnv:
         self.steering_model = self.car.steering_model
         self.renderer.finalize(self, env_cfg["vision"])   # attach cameras, appearance/obs state
         self._init_buffers(env_cfg)
+        # Opt-in output-space controller (control.pid): corrects the command on
+        # its way to the actuator from the measured state. Empty config -> None,
+        # and the step below stays bit-identical to the no-controller path.
+        from ..control import build_controller
+        self.control = build_controller(
+            env_cfg.get("control") or {},
+            action_cfg=env_cfg["action"], action_dr=self.action_dr,
+            num_envs=self.num_envs, dt=self.dt, device=self.device)
 
     # ------------------------------------------------------------------ hooks
     def _init_obs_buffers(self, env_cfg: dict) -> None:
@@ -254,6 +273,34 @@ class DeepRacerEnv:
         """
         return None
 
+    @property
+    def action_latency_steps(self) -> torch.Tensor:
+        """Per-env actuation latency of this episode, in whole control steps.
+
+        Read-only view of the actuation-timing DR's per-episode base latency
+        (ADR 0005), so telemetry can report the delay the physics actually saw
+        without reaching into ``_timing``. Zero for every env while no timing
+        knob is set. Per-decision jitter and drops are not included: they are
+        drawn inside the queue and are not recoverable after the fact.
+
+        Returns:
+            ``(N,)`` latency in control steps (``latency_s / dt``), float.
+        """
+        if self._timing is None:
+            return torch.zeros(self.num_envs, device=self.device)
+        return self._timing.latency_s / self.dt
+
+    def enable_step_snapshot(self) -> None:
+        """Publish the step's own pose/speed/command in ``step_info`` (telemetry).
+
+        ``step_info`` already carries the terminal flags pre-reset; this adds
+        the pose, the track-frame terms, the body rates and the applied command,
+        so a recorder can log the state that ENDED an episode instead of the
+        respawn that ``reset_idx`` writes a moment later. Opt-in because only
+        eval consumes it: training keeps paying nothing for the copies.
+        """
+        self._snapshot_state = True
+
     # ---------------------------------------------------------------- buffers
     def _init_buffers(self, env_cfg: dict) -> None:
         """Allocate per-env episode state and resolve the reward function.
@@ -299,6 +346,10 @@ class DeepRacerEnv:
         self.track_width_factor = torch.ones(N, device=self.device)
         self.offtrack_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
         self.flipped_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
+        self.nonfinite_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
+        # telemetry-only: publish the step's own pose/speed/command in
+        # step_info (see enable_step_snapshot). Off, so training pays nothing.
+        self._snapshot_state = False
         self.emit_cost = bool(env_cfg["reward"]["emit_cost"])
         self.cost_fn = env_cfg["reward"]["cost_fn"] or "offtrack"
         if self.emit_cost:
@@ -488,6 +539,16 @@ class DeepRacerEnv:
         # self.actions, so the policy was observed and charged on them).
         self.actions = torch.clip(actions, -1.0, 1.0)
         command = self.actions
+        if self.control is not None:
+            # controller first, then the actuator's own imperfections: the PID
+            # is part of the car's control stack, the noise/asymmetry/timing DR
+            # is the hardware downstream of it. Reads the previous step's
+            # (causally available) measured state.
+            command = self.control(command, {
+                "lateral": self.lateral,
+                "v_lateral": self.v_lateral,
+                "v_forward": self.v_forward,
+            })
         if self.action_dr:
             if self._act_delay > 0:
                 # legacy delay_steps keeps feeding the features the delayed
@@ -527,8 +588,41 @@ class DeepRacerEnv:
             "offtrack": self.offtrack_buf.clone(),
             "flipped": self.flipped_buf.clone(),
             "time_out": self.time_out_buf.clone(),
+            "nonfinite": self.nonfinite_buf.clone(),
             "terminal_state": self.state_buf.clone(),
         }
+        if self._snapshot_state:
+            # The step's own physics/pose/command state, for telemetry only
+            # (enable_step_snapshot; off in training, which reads none of it).
+            # reset_idx teleports done rows and _post_physics(env_ids) re-reads
+            # them, so without this a done row logs the RESPAWN state of the
+            # step that ended the episode — a flipped car reads upright, a
+            # moving car reads stopped, and the pose sits on the next spawn
+            # point. Cloned where the reset rewrites the same tensor in place
+            # (base_pos may be a zero-copy view of solver memory the reset
+            # writes through, and the persistent buffers are indexed into);
+            # the rest are fresh tensors _post_physics rebinds, so plain
+            # references stay valid.
+            self.step_info.update({
+                "base_pos": self.base_pos.clone(),
+                "yaw": self.yaw,
+                "lateral": self.lateral,
+                "half_width": self.half_width,
+                "heading_err": self.heading_err,
+                "progress_m": self.progress_m.clone(),
+                "dir_sign": self.dir_sign.clone(),
+                "v_forward": self.v_forward,
+                "v_lateral": self.v_lateral,
+                "yaw_rate": self.yaw_rate.clone(),
+                "base_quat": self.base_quat.clone(),
+                "ang_vel": self.ang_vel.clone(),
+                "applied_actions": self.applied_actions.clone(),
+                "chosen_actions": self.actions.clone(),
+            })
+            if self.control is not None:
+                # policy-vs-applied divergence + the loops' internals, on the
+                # same pre-reset row (telemetry only; nothing in training reads it)
+                self.step_info.update(self.control.diag())
         if self.emit_cost:
             self.step_info["cost"] = self.cost_buf.clone()
 
@@ -561,6 +655,12 @@ class DeepRacerEnv:
         pos, quat, vel, ang = self.car.kinematics()
 
         self.base_pos = pos
+        # raw base-link orientation and angular velocity: kept as references
+        # (both are rebound, never mutated in place) so the telemetry recorder
+        # can derive roll/pitch and read the body rates without a second
+        # kinematics read. No extra kernels, no training-path numerics change.
+        self.base_quat = quat
+        self.ang_vel = ang
         self.yaw = rules.yaw_from_quat(quat)
         cy, sy = torch.cos(self.yaw), torch.sin(self.yaw)
         self.v_forward = vel[:, 0] * cy + vel[:, 1] * sy
@@ -694,6 +794,8 @@ class DeepRacerEnv:
         if self._timing is not None:         # drop queued commands, redraw latency
             self._timing.reset(env_ids)
             self.applied_actions = self._timing.applied
+        if self.control is not None:         # clear the loops' integrators/history
+            self.control.reset(env_ids)
         self.feature_set.reset(env_ids)   # clear any per-env feature history
         self._reset_obs_dr(env_ids)       # clear stateful obs DR (camera latency)
         self.progress_m[env_ids] = self.track.localize(pos_xy, envs_idx=env_ids)["progress_m"]
@@ -710,7 +812,7 @@ class DeepRacerEnv:
         """
         return TensorDict(self._obs_groups(), batch_size=[self.num_envs], device=self.device)
 
-    def render_topdown(self):
+    def render_topdown(self) -> torch.Tensor:
         """Render a per-env top-down view for validation.
 
         Delegates to the renderer's top-down pass.
@@ -720,7 +822,7 @@ class DeepRacerEnv:
         """
         return self.renderer.topdown(self)
 
-    def render_spectator(self):
+    def render_spectator(self) -> torch.Tensor:
         """Render a single high-res top-down view of all envs.
 
         Delegates to the renderer's spectator pass.

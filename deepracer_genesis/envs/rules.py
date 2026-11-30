@@ -24,6 +24,29 @@ def yaw_from_quat(q: torch.Tensor) -> torch.Tensor:
     return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
+def roll_pitch_from_quat(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract the body roll and pitch angles from a batch of orientations.
+
+    Uses the same ZYX (yaw-pitch-roll) split as :func:`yaw_from_quat`, so the
+    three angles are one consistent Euler decomposition of the base link's
+    world orientation. Body axes are x forward, y left, z up, hence a positive
+    roll puts the car's RIGHT side down (it leans right) and a positive pitch
+    raises the nose. ``cos(roll) * cos(pitch)`` reproduces
+    :func:`up_z_from_quat` exactly, including past 90 degrees of lean.
+
+    Args:
+        q: Batch of ``(N, 4)`` orientation quaternions in wxyz order.
+
+    Returns:
+        ``(roll, pitch)``, each ``(N,)`` in radians: roll about the body x axis
+        in ``[-pi, pi]``, pitch about the body y axis in ``[-pi/2, pi/2]``.
+    """
+    w, x, y, z = q.unbind(dim=1)
+    roll = torch.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = torch.asin((2 * (w * y - z * x)).clamp(-1.0, 1.0))
+    return roll, pitch
+
+
 def wrap(a: torch.Tensor) -> torch.Tensor:
     """Wrap angles into the ``[-pi, pi)`` range.
 

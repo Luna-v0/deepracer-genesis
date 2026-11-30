@@ -213,6 +213,10 @@ def check_termination(env: DeepRacerEnv) -> None:
     # inf in the loss backward pass before any NaN ever appears.
     broken = (~torch.isfinite(env.state_buf).all(dim=-1)
               | (env.state_buf.abs() > 1e6).any(dim=-1))
+    # telemetry reads this to attribute a reset to the blow-up guard instead of
+    # reporting it as an off-track exit or a timeout (the three are otherwise
+    # indistinguishable after the fact)
+    env.nonfinite_buf = broken
     if broken.any():
         env.reset_buf |= broken
         env.rew_buf = torch.where(broken, torch.zeros_like(env.rew_buf), env.rew_buf)

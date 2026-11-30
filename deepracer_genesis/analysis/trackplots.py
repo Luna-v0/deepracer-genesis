@@ -13,10 +13,19 @@ TensorBoard via ``SummaryWriter.add_figure``.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from types import ModuleType
+from typing import TYPE_CHECKING
+
 import numpy as np
 
+if TYPE_CHECKING:
+    import pandas as pd
+    from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
 
-def _require_mpl():
+
+def _require_mpl() -> ModuleType:
     """Import matplotlib with the headless Agg backend, or explain.
 
     Returns:
@@ -50,7 +59,7 @@ def _route(track: str) -> np.ndarray:
     return np.load(tracks.info(track).route_path)
 
 
-def _resolve_track(df, track: str | None) -> str:
+def _resolve_track(df: pd.DataFrame, track: str | None) -> str:
     """Pick the single track a plot should draw.
 
     Args:
@@ -72,7 +81,8 @@ def _resolve_track(df, track: str | None) -> str:
     return present[0]
 
 
-def _fig_ax(ax, figsize=(7, 6)):
+def _fig_ax(ax: Axes | None, figsize: tuple[float, float] = (7, 6)
+            ) -> tuple[Figure, Axes]:
     """Reuse the caller's axes or open a fresh single-axes figure.
 
     Args:
@@ -88,7 +98,8 @@ def _fig_ax(ax, figsize=(7, 6)):
     return plt.subplots(figsize=figsize)
 
 
-def _episode_segments(d, color_by: str, max_episodes: int | None):
+def _episode_segments(d: pd.DataFrame, color_by: str, max_episodes: int | None
+                      ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
     """Split single-track telemetry into drawable line segments per episode.
 
     A done row's pose is already the RESPAWN pose (the env auto-resets
@@ -136,7 +147,7 @@ def _nearest_waypoints(xy: np.ndarray, center: np.ndarray) -> np.ndarray:
     return out
 
 
-def _outline(ax, route: np.ndarray) -> None:
+def _outline(ax: Axes, route: np.ndarray) -> None:
     """Draw the track borders + start marker under a trajectory plot.
 
     Args:
@@ -152,9 +163,10 @@ def _outline(ax, route: np.ndarray) -> None:
     ax.set_yticks([])
 
 
-def plot_trajectories(df, track: str | None = None, *,
-                      color_by: str = "speed", ax=None,
-                      max_episodes: int | None = None, cmap="viridis"):
+def plot_trajectories(df: pd.DataFrame, track: str | None = None, *,
+                      color_by: str = "speed", ax: Axes | None = None,
+                      max_episodes: int | None = None,
+                      cmap: str = "viridis") -> Figure:
     """Lap trajectories over the track, colored by a telemetry column.
 
     The headline deepracer-analysis view: every recorded episode drawn as a
@@ -177,8 +189,8 @@ def plot_trajectories(df, track: str | None = None, *,
     """
     track = _resolve_track(df, track)
     d = df[df["track"] == track]
-    fig, ax = _fig_ax(ax)
-    _outline(ax, _route(track))
+    fig, axes = _fig_ax(ax)
+    _outline(axes, _route(track))
 
     from matplotlib.collections import LineCollection
 
@@ -188,17 +200,18 @@ def plot_trajectories(df, track: str | None = None, *,
         lc = LineCollection(segments, cmap=cmap, zorder=3, linewidths=1.4)
         lc.set_array(values)
         lc.set_clim(vmin, vmax)
-        ax.add_collection(lc)
-    ax.autoscale()
+        axes.add_collection(lc)
+    axes.autoscale()
     if lc is not None:
-        fig.colorbar(lc, ax=ax, label=color_by, shrink=0.8)
-    ax.set_title(f"{track} — trajectories by {color_by}")
+        fig.colorbar(lc, ax=axes, label=color_by, shrink=0.8)
+    axes.set_title(f"{track} — trajectories by {color_by}")
     fig.tight_layout()
     return fig
 
 
-def plot_variant_grid(df, *, color_by: str = "speed", cols: int = 3,
-                      max_episodes: int | None = None):
+def plot_variant_grid(df: pd.DataFrame, *, color_by: str = "speed",
+                      cols: int = 3,
+                      max_episodes: int | None = None) -> Figure:
     """One trajectory panel per zoo variant present in the telemetry.
 
     Args:
@@ -225,9 +238,9 @@ def plot_variant_grid(df, *, color_by: str = "speed", cols: int = 3,
     return fig
 
 
-def plot_waypoint_heat(df, track: str | None = None, *,
+def plot_waypoint_heat(df: pd.DataFrame, track: str | None = None, *,
                        value: str = "speed", agg: str = "mean",
-                       cmap="plasma"):
+                       cmap: str = "plasma") -> Figure:
     """A per-waypoint aggregate painted on the centerline.
 
     The deepracer-analysis "speed per waypoint" view: every telemetry row is
@@ -245,8 +258,9 @@ def plot_waypoint_heat(df, track: str | None = None, *,
         The matplotlib figure.
     """
     track = _resolve_track(df, track)
-    # done rows carry the post-respawn pose (see _crash_positions) — they
-    # would smear each episode's final sample onto the spawn waypoint
+    # terminal rows are left out of the per-waypoint average: a v1/v2 frame
+    # carries the post-respawn pose on them (see _crash_positions), and mixing
+    # the two schemas' meanings in one heatmap is worse than dropping one row.
     d = df[(df["track"] == track) & ~df["done"]]
     route = _route(track)
     center = route[:, 0:2]
@@ -265,15 +279,18 @@ def plot_waypoint_heat(df, track: str | None = None, *,
     return fig
 
 
-def _crash_positions(d):
-    """The last on-track pose before each off-track exit.
+def _crash_positions(d: pd.DataFrame) -> np.ndarray:
+    """Off-track exit poses: the row itself on a v3 frame, the one before it before.
 
-    An off-track row's own ``x``/``y`` is already the RESPAWN pose (the env
-    auto-resets inside ``step()``), which is why naive plotting puts every
-    "crash" back inside the corridor. The closest recorded pose to the real
-    exit point is the same car's previous step, so each off-track row takes
-    the pose one row earlier within its (env, episode); a crash on an
-    episode's very first recorded step has no prior pose and is dropped.
+    A pre-v3 frame records the POST-RESPAWN pose on the row that carries
+    ``off_track`` (the env auto-resets inside ``step()``), which is why naive
+    plotting put every "crash" back inside the corridor; the closest recorded
+    pose to the real exit point there is the same car's previous step, so those
+    rows are shifted one back (a crash on an episode's first recorded step has
+    no prior pose and is dropped). Schema 3 fixed the recorder, so on a frame
+    carrying ``term_reason`` the off-track row IS the exit pose and nothing is
+    shifted. The shift is a pre-v3 workaround, kept only for the files that
+    need it.
 
     Args:
         d: Telemetry DataFrame filtered to one track.
@@ -282,11 +299,14 @@ def _crash_positions(d):
         ``(K, 2)`` array of crash positions.
     """
     d = d.sort_values(["env", "episode", "step"])
+    crash = d["off_track"].to_numpy().astype(bool)
+    if "term_reason" in d.columns:            # schema 3: the row is the truth
+        return d.loc[crash, ["x", "y"]].dropna().to_numpy()
     prev = d.groupby(["env", "episode"], observed=True)[["x", "y"]].shift(1)
-    return prev[d["off_track"].to_numpy()].dropna().to_numpy()
+    return prev[crash].dropna().to_numpy()
 
 
-def plot_offtrack_hotspots(df, track: str | None = None):
+def plot_offtrack_hotspots(df: pd.DataFrame, track: str | None = None) -> Figure:
     """Where cars leave the track — the actionable sim2real view.
 
     Args:

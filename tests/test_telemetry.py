@@ -33,6 +33,21 @@ def _synthetic(track: str = "reinvent_base", envs: int = 2, steps: int = 20,
                 "lateral": 0.0, "half_width": 0.3,
                 "off_track": bool(done), "done": bool(done),
                 "track_len": track_len, "dt": dt,
+                # schema-v2 terms: benign defaults for the synthetic trace so
+                # the loader/aggregation/plot tests keep their v1 behaviour.
+                "v_lateral": 0.0, "yaw_rate": 0.0, "dir_sign": 1.0,
+                "heading_err": 0.0, "teacher_steer": 0.1,
+                "teacher_throttle": 0.5, "state28": [0.0] * 28,
+                # schema-v3 terms: a level, driving car, so the only flagged
+                # event in the trace stays env 1's off-track exit.
+                "roll": 0.0, "pitch": 0.0, "up_z": 1.0,
+                "ang_vel_x": 0.0, "ang_vel_y": 0.0, "ang_vel_z": 0.0,
+                "speed_v": 1.0 + 0.1 * e, "speed_lat": 0.0, "cmd_speed": 2.05,
+                "action_latency_steps": 0.0,
+                "off_track_raw": bool(done), "flipped": False,
+                "stall": False,
+                "term_reason": "off_track" if done else "none",
+                "is_terminal": bool(done),
             })
     return pd.DataFrame(rows)[list(COLUMNS)]
 
@@ -105,21 +120,27 @@ def test_trackplots_render_all_views(tmp_path, _route_registry):
                for n in ("traj.png", "grid.png", "heat.png", "hot.png"))
 
 
-def test_crash_positions_use_pre_respawn_pose():
-    """Off-track rows carry the RESPAWN pose; crashes must plot the pose
-    one step earlier in the same (env, episode)."""
+def test_crash_positions_follow_the_frame_schema():
+    """A v3 row carries the exit pose; a pre-v3 row carried the respawn."""
     from deepracer_genesis.analysis.trackplots import _crash_positions
 
-    df = _synthetic()
+    df = _synthetic()                                  # schema v3
     crash = df[df["off_track"]]
     assert len(crash) == 1
+    c = crash.iloc[0]
     pts = _crash_positions(df)
     assert len(pts) == 1
-    c = crash.iloc[0]
+    assert pts[0] == pytest.approx([c["x"], c["y"]])    # the row itself
+
+    # the pre-v3 layout (no term_reason): the row holds the respawn pose, so
+    # the helper shifts one step back to the last pose of the episode
+    old = df.drop(columns=["term_reason", "is_terminal"])
     prev = df[(df["env"] == c["env"]) & (df["episode"] == c["episode"])
               & (df["step"] == c["step"] - 1)].iloc[0]
-    assert pts[0] == pytest.approx([prev["x"], prev["y"]])
-    assert list(pts[0]) != pytest.approx([c["x"], c["y"]])
+    pts_old = _crash_positions(old)
+    assert len(pts_old) == 1
+    assert pts_old[0] == pytest.approx([prev["x"], prev["y"]])
+    assert list(pts_old[0]) != pytest.approx([c["x"], c["y"]])
 
 
 def test_plot_trajectories_requires_track_when_ambiguous(_route_registry):
