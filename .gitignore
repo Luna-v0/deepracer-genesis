@@ -1,5 +1,6 @@
 .venv/
 .venv-latest/
+.host-venv/
 logs/
 __pycache__/
 *.pyc

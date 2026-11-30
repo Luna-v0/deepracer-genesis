@@ -3,8 +3,8 @@
 DeepRacer-Genesis runs on **Linux x86-64**. Everything trains CPU-only via
 `backend="cpu"` (feature-vector at useful speeds; camera through the CPU
 rasterizer at ~90 env-steps/s — debugging territory). An NVIDIA GPU makes
-camera training practical: Madrona is ~30× faster. Python 3.10–3.12
-(3.12 recommended).
+camera training practical: Madrona is ~30× faster. Python 3.10–3.13
+(3.12 recommended; 3.13 verified — see [Install on any host](../install.md)).
 
 > Mental model in one sentence: `uv sync` installs Genesis + rsl-rl (plus the
 > GPU renderers), then you train by defining an `Experiment` subclass and

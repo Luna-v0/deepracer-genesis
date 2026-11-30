@@ -16,7 +16,9 @@ ROS-free, GPU-batched, vision-based, trained with rsl-rl-lib PPO.
   `"state"` / `"camera"`, no `reset()` from the runner, `extras["time_outs"]`).
 - Reproducible by construction: `spec.seed` seeds python/numpy/torch before the
   sim builds (bit-identical same-seed runs on the CPU backend;
-  `DR_DETERMINISTIC=1` additionally requests deterministic torch kernels).
+  `DR_DETERMINISTIC=1` additionally pins the GPU kernel stack — cuDNN
+  deterministic, TF32 off, warn-only deterministic algorithms — and every run
+  records the effective flags in `eval_record.json`'s `determinism` block).
 
 ## Renderers (one stack, three options)
 
@@ -64,6 +66,10 @@ uv sync --extra vision --extra nyx       # + GPU renderers
 # other extras: hpo (optuna), analysis (pandas+matplotlib), perception,
 # export (onnx+onnxruntime; run exports in a genesis-free process)
 ```
+
+On Colab / a rented GPU host (system Python 3.13, no uv): one command —
+`sh scripts/host_bootstrap.sh --python 3.13 --extras vision` (see
+[docs/install.md](docs/install.md) for the MPLBACKEND and extras-quoting traps).
 
 Camera training wants Linux x86-64 + an NVIDIA GPU; feature-vector training
 and the CPU rasterizer path run without one. Madrona's device heap is

@@ -76,9 +76,12 @@ json.dump({"file_format_version": "1.0.0",
           open("/etc/vulkan/icd.d/nvidia_icd.json", "w"))
 ```
 
-The VM's system Python is 3.13; genesis needs <3.13, so install into a uv
-3.12 env (`uv python install 3.12`, then `uv sync -p 3.12` from a project that
-pins genesis with the `vision` extra) and run scripts with that env's python.
+The VM's system Python is 3.13, which the package supports (`requires-python
+<3.14`; the CUDA renderers ship cp312-abi3 wheels). One command from the repo
+root: `sh scripts/host_bootstrap.sh --python 3.13 --extras vision` — it
+installs uv if missing, builds `.host-venv` and sets `MPLBACKEND=Agg` (Colab's
+inline backend breaks genesis's module-load matplotlib import). Prefer 3.12?
+Pass `--python 3.12` (uv downloads it). See [Install on any host](../install.md).
 
 With the [Colab CLI](https://github.com/googlecolab/colab-cli):
 `colab new -s cam --gpu G4`, `colab upload` your `pyproject.toml`/`uv.lock`/
