@@ -8,6 +8,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from ..envs.features import FeatureSet
     from ..envs.rewards import RewardFn
     from ..randomization.spaces import Space
@@ -66,6 +68,19 @@ def _dr_cfg_value(x):
     return tuple(x) if isinstance(x, (list, tuple)) else x
 
 
+def _action_table(actions) -> tuple[tuple, ...] | None:
+    """Normalize a policy stage's discrete ``actions`` into a tuple of pairs.
+
+    Args:
+        actions: ``(steer, speed)`` pairs (any iterable), or None/falsy for a
+            continuous policy.
+
+    Returns:
+        The actions as a tuple of tuples, or None when unset.
+    """
+    return tuple(map(tuple, actions)) if actions else None
+
+
 # ----------------------------------------------------------------------
 class Stage:
     """One slice of the spec: subclasses implement `apply(spec) -> spec` and set
@@ -78,9 +93,11 @@ class Stage:
     KIND: str = "stage"
 
     def apply(self, spec: ExperimentSpec) -> ExperimentSpec:
+        """Fold this stage into ``spec``; subclasses must implement this."""
         raise NotImplementedError
 
-    def __rshift__(self, other):
+    def __rshift__(self, other: Stage | Pipeline) -> Pipeline:
+        """Compose this stage with ``other`` into a Pipeline."""
         return Pipeline([self]) >> other
 
 
@@ -92,14 +109,21 @@ class Pipeline:
         stages: Ordered list of Stages to fold into the spec.
     """
 
-    def __init__(self, stages):
+    def __init__(self, stages: Iterable[Stage]) -> None:
         self.stages = list(stages)
 
-    def __rshift__(self, other):
+    def __rshift__(self, other: Stage | Pipeline) -> Pipeline:
+        """Compose this pipeline with ``other`` (stage or pipeline)."""
         extra = other.stages if isinstance(other, Pipeline) else [other]
         return Pipeline(self.stages + extra)
 
-    def _check_structure(self):
+    def _check_structure(self) -> None:
+        """Validate stage ordering and per-KIND counts before folding.
+
+        Raises:
+            SpecError: On an empty pipeline, a non-Environment first stage,
+                a Policy count != 1, or a duplicated single-instance kind.
+        """
         if not self.stages:
             raise SpecError("empty pipeline")
         if self.stages[0].KIND != "environment":
@@ -120,6 +144,18 @@ class Pipeline:
                                 % (limit, kind, counts[kind]))
 
     def build(self, **overrides) -> ExperimentSpec:
+        """Fold the stages into one spec, infer the algorithm, and validate.
+
+        Args:
+            **overrides: ExperimentSpec fields replaced after folding (e.g.
+                ``seed``, ``variant`` — the Experiment-authoring attributes).
+
+        Returns:
+            The validated, frozen ExperimentSpec.
+
+        Raises:
+            SpecError: On stage-ordering violations or any validation failure.
+        """
         self._check_structure()
         spec = ExperimentSpec()
         for st in self.stages:
@@ -211,6 +247,9 @@ class CameraEnvironment(Stage):
         camera_tilt_deg: Downward tilt of the camera below horizontal in
             degrees, or None for the cfg default (5 deg down). The real car
             measures 12.3 deg (2026-10-16).
+        look: Opt-in Madrona look, e.g. "calibrated" (envs/look.py): fixed
+            exposure, sky and car-camera response applied to every frame
+            before the DR chain, or None for the plain render. Madrona only.
         lookahead_k: Number of upcoming waypoints exposed to the agent.
         feature_set: FeatureSet subclass for the auxiliary state, or None for default.
         feature_params: Extra parameters for the chosen feature set.
@@ -240,6 +279,7 @@ class CameraEnvironment(Stage):
     resolution: tuple[int, int] = (160, 120)
     fov: float = 90.0
     camera_tilt_deg: float | None = None    # deg below horizontal (None -> 5)
+    look: str | None = None            # opt-in Madrona look (None = plain render)
     frame_stack: int = 4               # frames stacked along channels (contract default)
     lookahead_k: int = 10
     feature_set: type[FeatureSet] | None = None
@@ -266,6 +306,7 @@ class CameraEnvironment(Stage):
             modality="camera", render=self.render,
             resolution=tuple(self.resolution), fov=self.fov,
             camera_tilt_deg=self.camera_tilt_deg,
+            look=self.look,
             frame_stack=self.frame_stack,
             lookahead_k=self.lookahead_k,
             feature_set=self.feature_set,
@@ -319,7 +360,7 @@ class SafeRLCameraEnvironment(CameraEnvironment):
 
 
 def discrete_grid(steer_bins: int = 5, speed_bins: int = 2,
-                  max_speed_frac: float = 1.0) -> tuple:
+                  max_speed_frac: float = 1.0) -> tuple[tuple[float, float], ...]:
     """Build the classic DeepRacer (steer x speed) action grid in [-1, 1] units.
 
     Args:
@@ -612,7 +653,7 @@ class AsymmetricCameraPolicy(Stage):
         return replace(spec, policy=PolicySpec(
             actor_keys=tuple(self.actor_keys), critic_keys=tuple(self.critic_keys),
             cnn=dict(self.cnn or DEFAULT_CNN), mlp=dict(self.mlp or DEFAULT_MLP),
-            actions=tuple(map(tuple, self.actions)) if self.actions else None,
+            actions=_action_table(self.actions),
             distribution=dict(self.distribution) if self.distribution else None,
         ))
 
@@ -638,7 +679,7 @@ class VectorPolicy(Stage):
         return replace(spec, policy=PolicySpec(
             actor_keys=tuple(self.keys), critic_keys=tuple(self.keys),
             cnn=None, mlp=dict(self.mlp or DEFAULT_MLP),
-            actions=tuple(map(tuple, self.actions)) if self.actions else None,
+            actions=_action_table(self.actions),
         ))
 
 
@@ -665,7 +706,7 @@ class AsymmetricVectorPolicy(Stage):
         return replace(spec, policy=PolicySpec(
             actor_keys=tuple(self.actor_keys), critic_keys=tuple(self.critic_keys),
             cnn=None, mlp=dict(self.mlp or DEFAULT_MLP),
-            actions=tuple(map(tuple, self.actions)) if self.actions else None,
+            actions=_action_table(self.actions),
         ))
 
 
@@ -785,7 +826,8 @@ class PPO(Stage):
 
     KIND = "algorithm"
 
-    def _ppo_dict(self):
+    def _ppo_dict(self) -> dict:
+        """Return the PPO hyperparameter dict; time horizons only when set."""
         ppo = {
             "clip": self.clip, "epochs": self.epochs,
             "minibatches": self.minibatches, "gamma": self.gamma,

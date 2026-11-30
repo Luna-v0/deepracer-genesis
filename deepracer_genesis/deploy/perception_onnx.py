@@ -125,6 +125,116 @@ def _verify(onnx_path: str, sample, reference, name: str, tol: float = 1e-4) -> 
     return diff
 
 
+def build_perception_cnn(checkpoint, *, input_hw: tuple[int, int] = (120, 160)):
+    """Rebuild the frozen perception CNN from a checkpoint path or payload.
+
+    Args:
+        checkpoint: Path to a ``PerceptionCNN`` state dict, or the loaded
+            payload (arch-carrying ``{"arch", "state_dict"}`` or a bare stock
+            state dict).
+        input_hw: Frame height and width a bare state dict was trained for;
+            arch-carrying checkpoints record their own and ignore this.
+
+    Returns:
+        The network in eval mode; ``net.arch`` describes its input.
+
+    Raises:
+        RuntimeError: If genesis is already imported in this process.
+    """
+    _require_genesis_free()
+    import torch
+
+    from deepracer_genesis.perception.model import load_checkpoint
+
+    state = (checkpoint if isinstance(checkpoint, dict)
+             else torch.load(checkpoint, map_location="cpu", weights_only=True))
+    if "state_dict" not in state:
+        # a bare stock state dict: the head was sized for the input_hw argument
+        state = {"arch": {"in_channels": state["features.0.weight"].shape[1],
+                          "n_targets": state["head.3.weight"].shape[0],
+                          "input_hw": tuple(input_hw)},
+                 "state_dict": state}
+    return load_checkpoint(state)
+
+
+def build_feature_actor(checkpoint, *, obs_dim: int = 29,
+                        hidden_dims: Sequence[int] = (256, 128, 64),
+                        activation: str = "elu",
+                        num_actions: int = NUM_ACTIONS):
+    """Rebuild the exported feature actor, observation normalizer baked in.
+
+    The returned module is the exact graph ``export_feature_actor`` writes:
+    raw ``(1, obs_dim)`` features in, ``(1, num_actions)`` action out. It is
+    checked bit-for-bit against rsl-rl's ``MLPModel`` forward before use, so a
+    wrongly folded normalizer fails here rather than on the car.
+
+    Args:
+        checkpoint: Path to an rsl-rl ``OnPolicyRunner`` save, or the loaded
+            payload carrying ``actor_state_dict``.
+        obs_dim: Width of the feature vector.
+        hidden_dims: Actor hidden layer widths.
+        activation: Actor activation name.
+        num_actions: Action dimension.
+
+    Returns:
+        The export wrapper in eval mode.
+
+    Raises:
+        KeyError: If the payload has no ``actor_state_dict``.
+        RuntimeError: If genesis is imported, or the wrapper diverges from the
+            ``MLPModel`` forward.
+    """
+    _require_genesis_free()
+    import copy
+
+    import torch
+    from rsl_rl.models import MLPModel
+    from tensordict import TensorDict
+    from torch import nn
+
+    payload = (checkpoint if isinstance(checkpoint, dict)
+               else torch.load(checkpoint, map_location="cpu",
+                               weights_only=False))
+    if "actor_state_dict" not in payload:
+        raise KeyError(
+            f"checkpoint has keys {sorted(payload)} — expected an rsl-rl "
+            "OnPolicyRunner save with 'actor_state_dict'")
+
+    obs = TensorDict({ACTOR_INPUT: torch.zeros(1, obs_dim)}, batch_size=[1])
+    groups = {"actor": [ACTOR_INPUT], "critic": [ACTOR_INPUT]}
+    model = MLPModel(obs, groups, "actor", num_actions,
+                     hidden_dims=list(hidden_dims), activation=activation,
+                     obs_normalization=True,
+                     distribution_cfg={"class_name": "GaussianDistribution",
+                                       "init_std": 1.0})
+    model.load_state_dict(payload["actor_state_dict"], strict=True)
+    model.eval()
+
+    class _ExportActor(nn.Module):
+        """state (1, obs_dim) in -> action (1, num_actions), no sampling."""
+
+        def __init__(self, m: MLPModel) -> None:
+            super().__init__()
+            self.normalizer = copy.deepcopy(m.obs_normalizer)
+            self.mlp = copy.deepcopy(m.mlp)
+            self.head = (m.distribution.as_deterministic_output_module()
+                         if m.distribution is not None else nn.Identity())
+
+        def forward(self, state: torch.Tensor) -> torch.Tensor:
+            return self.head(self.mlp(self.normalizer(state)))
+
+    actor = _ExportActor(model).eval()
+
+    sample = torch.rand(1, obs_dim)
+    with torch.no_grad():
+        reference = model(TensorDict({ACTOR_INPUT: sample}, batch_size=[1]))
+        if not torch.equal(reference, actor(sample)):
+            raise RuntimeError(
+                "export wrapper diverges from MLPModel forward "
+                f"(max abs diff {(reference - actor(sample)).abs().max():.3e})")
+    return actor
+
+
 def export_perception_cnn(checkpoint: str, out_dir: str, *,
                           frame_stack: int = 4,
                           input_hw: tuple[int, int] = (120, 160),
@@ -148,16 +258,9 @@ def export_perception_cnn(checkpoint: str, out_dir: str, *,
     _require_genesis_free()
     import torch
 
-    from deepracer_genesis.perception.model import CHANNEL_NAMES, SIGMA, load_checkpoint
+    from deepracer_genesis.perception.model import CHANNEL_NAMES, SIGMA
 
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if "state_dict" not in state:
-        # bare stock state dict: the head was sized for the input_hw ARGUMENT
-        state = {"arch": {"in_channels": state["features.0.weight"].shape[1],
-                          "n_targets": state["head.3.weight"].shape[0],
-                          "input_hw": tuple(input_hw)},
-                 "state_dict": state}
-    net = load_checkpoint(state)
+    net = build_perception_cnn(checkpoint, input_hw=input_hw)
     in_channels = net.arch["in_channels"]
     n_targets = net.arch["n_targets"]
     input_hw = tuple(net.arch["input_hw"])   # arch-carrying payloads win
@@ -267,12 +370,7 @@ def export_feature_actor(checkpoint: str, out_dir: str, *,
     _require_genesis_free()
     if speed_cmd_max_speed is None and run_dir is not None:
         speed_cmd_max_speed = speed_cmd_max_speed_from_run_dir(run_dir)
-    import copy
-
     import torch
-    from rsl_rl.models import MLPModel
-    from tensordict import TensorDict
-    from torch import nn
 
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     if "actor_state_dict" not in payload:
@@ -280,40 +378,15 @@ def export_feature_actor(checkpoint: str, out_dir: str, *,
             f"{checkpoint} has keys {sorted(payload)} — expected an rsl-rl "
             "OnPolicyRunner save with 'actor_state_dict'")
 
-    obs = TensorDict({ACTOR_INPUT: torch.zeros(1, obs_dim)}, batch_size=[1])
-    groups = {"actor": [ACTOR_INPUT], "critic": [ACTOR_INPUT]}
-    model = MLPModel(obs, groups, "actor", num_actions,
-                     hidden_dims=list(hidden_dims), activation=activation,
-                     obs_normalization=True,
-                     distribution_cfg={"class_name": "GaussianDistribution",
-                                       "init_std": 1.0})
-    model.load_state_dict(payload["actor_state_dict"], strict=True)
-    model.eval()
-
-    class _ExportActor(nn.Module):
-        """state (1, obs_dim) in -> action (1, num_actions), no sampling."""
-
-        def __init__(self, m: MLPModel) -> None:
-            super().__init__()
-            self.normalizer = copy.deepcopy(m.obs_normalizer)
-            self.mlp = copy.deepcopy(m.mlp)
-            self.head = (m.distribution.as_deterministic_output_module()
-                         if m.distribution is not None else nn.Identity())
-
-        def forward(self, state: torch.Tensor) -> torch.Tensor:
-            return self.head(self.mlp(self.normalizer(state)))
-
-    actor = _ExportActor(model).eval()
-
-    # the wrapper must reproduce the full model bit-for-bit before its ONNX is
-    # trusted — the normalizer is the easy thing to fold in wrong
+    # the wrapper is checked bit-for-bit against the full MLPModel inside
+    # build_feature_actor — the normalizer is the easy thing to fold in wrong
+    actor = build_feature_actor(payload, obs_dim=obs_dim,
+                                hidden_dims=hidden_dims,
+                                activation=activation,
+                                num_actions=num_actions)
     sample = torch.rand(1, obs_dim)
     with torch.no_grad():
-        reference = model(TensorDict({ACTOR_INPUT: sample}, batch_size=[1]))
-        if not torch.equal(reference, actor(sample)):
-            raise RuntimeError(
-                "export wrapper diverges from MLPModel forward "
-                f"(max abs diff {(reference - actor(sample)).abs().max():.3e})")
+        reference = actor(sample)
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "actor.onnx")

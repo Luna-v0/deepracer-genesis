@@ -77,6 +77,11 @@ def cost_reads(cost_fn: str | None) -> frozenset[str]:
 def deepracer(env: DeepRacerEnv) -> dict[str, torch.Tensor]:
     """Compute the built-in DeepRacer shaping: progress-dominated with stability.
 
+    Declares ``reads`` (Part K.4) covering every signal the terms plus the flip
+    terminal penalty read, so the K.5 build-time check can verify they are
+    critic-visible; ``up_z`` is not a term this fn returns — it feeds the
+    penalty ``mdp.check_termination`` adds on the default (non-cost) path.
+
     Args:
         env: The live DeepRacerEnv, providing the driving-direction-aware (N,)
             per-car state tensors (lateral, half_width, d_progress, v_forward,
@@ -89,13 +94,6 @@ def deepracer(env: DeepRacerEnv) -> dict[str, torch.Tensor]:
         off_track. The weighted sum under the spec's ``reward_scales`` is the
         step reward; ``steering_sq`` is absent from the default scales, so it
         is off unless a spec scales it.
-
-    Note:
-        Declares ``reads`` = {d_progress, v_forward, lateral, half_width,
-        heading_err, actions, action_rate, off_track, up_z} (Part K.4) so the
-        K.5 build-time check can verify these signals are critic-visible.
-        ``up_z`` is not a term this fn returns — it is read by the flip terminal
-        penalty ``mdp.check_termination`` adds on the default (non-cost) path.
     """
     on_track = env.lateral.abs() < (env.half_width - env.cfg["termination"]["wheel_margin"])
     action_rate = -((env.actions - env.last_actions) ** 2).sum(dim=1) * env.dt

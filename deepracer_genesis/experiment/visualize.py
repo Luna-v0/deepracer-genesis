@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -15,11 +16,18 @@ from .overrides import override
 from .run import build
 from .spec import ActionDRSpec, ExperimentSpec, ObsDRSpec
 
+if TYPE_CHECKING:
+    from PIL import Image
+
+    from ..envs.deepracer_env import DeepRacerEnv
+    from .rsl_backend import _RslActor
+
 _CONTROLLER = CenterlineFollower()
 _SPECTATOR = {"spectator": True, "spectator_res": (1280, 960)}
 
 
-def _rsl_actor(spec, ckpt_path: str, sim):
+def _rsl_actor(spec: ExperimentSpec, ckpt_path: str,
+               sim: DeepRacerEnv) -> _RslActor:
     """Load the trained rsl-rl policy as an evaluator-shaped ``actor(td)``.
 
     Args:
@@ -41,7 +49,7 @@ def _rsl_actor(spec, ckpt_path: str, sim):
 def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
                   track: str | None = None, steps: int = 500,
                   num_envs: int | None = None, out: str | None = None,
-                  spectator_res: tuple = (1280, 960),
+                  spectator_res: tuple[int, int] = (1280, 960),
                   **overrides) -> str:
     """Record a deterministic rollout of a trained experiment under nominal conditions.
 
@@ -192,7 +200,7 @@ def dr_preview_video(target="cam_baseline", *, steps: int = 300,
 
 def view_zoo(target, *, root: str = "runs", num_envs: int | None = None,
              steps: int = 40, upscale: int = 1, save: str | None = None,
-             **overrides) -> list:
+             **overrides) -> list[Image.Image]:
     """Capture each car's onboard camera view across the experiment's tracks.
 
     Builds the experiment's sim, drives a short seeded warmup with the
@@ -256,7 +264,7 @@ def view_zoo(target, *, root: str = "runs", num_envs: int | None = None,
     return images
 
 
-def _env_track_names(sim) -> list:
+def _env_track_names(sim: DeepRacerEnv) -> list[str]:
     """Per-env track names, or empty strings when the sim has no variants.
 
     Args:
@@ -272,7 +280,8 @@ def _env_track_names(sim) -> list:
         return [""] * sim.num_envs
 
 
-def _save_contact_sheet(images: list, labels: list, path: str) -> None:
+def _save_contact_sheet(images: list[Image.Image], labels: list[str],
+                        path: str) -> None:
     """Write a labelled grid PNG of the onboard views.
 
     Args:

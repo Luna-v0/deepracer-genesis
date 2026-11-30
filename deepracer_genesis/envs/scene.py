@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import genesis as gs
 
 from .entities import Car
+from .look import get_look, srgb_to_linear
 from .renderers import NyxRenderer, make_renderer
 
 if TYPE_CHECKING:
@@ -39,7 +40,8 @@ def build_scene(env: DeepRacerEnv, env_cfg: dict, show_viewer: bool) -> None:
             ``num_envs`` are read, and the scene attributes above are written.
         env_cfg: Scene configuration, including ``dt``, optional
             ``randomize`` (enables batched dofs/links physics info for domain
-            randomization), and optional ``background_color``, ``field_color``.
+            randomization), and optional ``background_color``, ``field_color``
+            and ``look`` (envs/look.py; reads ``field_color`` as sRGB).
         show_viewer: Whether to open an interactive Genesis viewer window.
 
     Raises:
@@ -86,6 +88,12 @@ def build_scene(env: DeepRacerEnv, env_cfg: dict, show_viewer: bool) -> None:
     # transparent under Madrona, and this is what shows through. Must be a
     # surface color — Madrona does not sample ImageTexture on primitives.
     fc = env_cfg["vision"].get("field_color", (0.30, 0.48, 0.32))
+    look = get_look(env_cfg["vision"].get("look"),
+                    env_cfg["vision"].get("background_color"))
+    if look is not None and look["field_srgb"]:
+        # Madrona takes a Surface colour as linear; a look reads field_color as
+        # sRGB, like the track textures, so the ground renders at its authored value
+        fc = srgb_to_linear(fc)
     env.plane = env.scene.add_entity(
         gs.morphs.Plane(pos=(0, 0, -0.001)),
         surface=gs.surfaces.Rough(color=(*fc, 1.0)),

@@ -5,7 +5,9 @@ The env holds ONE ``Renderer``; the strategy owns every vision decision.
 
 from __future__ import annotations
 
+import glob
 import math
+import os
 from typing import TYPE_CHECKING
 
 import genesis as gs
@@ -24,6 +26,7 @@ from ..randomization.visual import (
     sample_mount_transforms,
     sample_world_color,
 )
+from .look import LIGHT_DIR, apply_look, get_look
 
 #: offset on ``cfg["sim"]["seed"]`` for the FOV-DR generator, so its stream is
 #: independent of the actuation-timing generator seeded with the seed itself
@@ -123,10 +126,19 @@ def make_renderer(vision_cfg: dict) -> Renderer:
         The renderer strategy matching the config: :class:`NullRenderer`,
         :class:`NyxRenderer`, :class:`RasterizerObsRenderer`, or
         :class:`MadronaRenderer`.
+
+    Raises:
+        ValueError: If ``look`` is set for a renderer other than Madrona (the
+            looks are fitted to Madrona's shading), or names no known look.
     """
     if not vision_cfg["vision"]:
         return NullRenderer()
     renderer = vision_cfg.get("vision_renderer", "batch")
+    if vision_cfg.get("look") is not None:
+        get_look(vision_cfg["look"], vision_cfg.get("background_color"))
+        if renderer in ("nyx", "rasterizer"):
+            raise ValueError(f"vision.look={vision_cfg['look']!r} applies to the Madrona "
+                             f"renderer only; vision_renderer={renderer!r}")
     if renderer == "nyx":
         return NyxRenderer()
     if renderer == "rasterizer":
@@ -215,7 +227,7 @@ class Renderer:
         """
 
     # ------------------------------------------------- per-step / per-episode
-    def render(self, env: DeepRacerEnv):
+    def render(self, env: DeepRacerEnv) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Produce the per-step camera images for this strategy.
 
         Args:
@@ -392,6 +404,80 @@ class _CameraRenderer(Renderer):
         self.fov_deg[env_ids] = fov
         self._zoom[env_ids] = fov_zoom(fov, self._render_fov).to(env.device)
 
+    # ------------------------------------------- shared camera plumbing
+    # MadronaRenderer and RasterizerObsRenderer both drive a Genesis camera
+    # attached to the car's camera_link; these helpers carry the wiring they
+    # share. NyxRenderer never calls them — its sensors are set up in _build.
+    def _add_topdown_camera(self, env: DeepRacerEnv, res: tuple[int, int]) -> None:
+        """Add the per-env bird's-eye top-down camera (``topdown_camera``).
+
+        One batched camera over the home track of each env's variant; Part O
+        tiling means each variant's mesh lives on its own world tile, so the
+        bird's-eye centers follow the tile offsets (zero when tiling is off).
+
+        Args:
+            env: The env being built; its ``track`` frames the camera.
+            res: Camera resolution ``(W, H)`` from ``camera_res``.
+        """
+        centers, heights = [], []
+        for t in env.track.tracks:
+            c, extent = _track_extent(t)
+            centers.append(c)
+            heights.append(extent * 1.2)
+        ev = env.track.variant_idx
+        self._top_center = (torch.stack(centers)
+                            + env.track.variant_offset)[ev]  # (N, 2)
+        self._top_height = torch.stack(heights)[ev]          # (N,)
+        c0 = centers[0].cpu().numpy()
+        self.top_cam = env.scene.add_camera(
+            res=res, pos=(float(c0[0]), float(c0[1]), float(heights[0])),
+            lookat=(float(c0[0]), float(c0[1]), 0.0),
+            up=(0.0, 1.0, 0.0), fov=60, GUI=False)
+
+    def _attach_car_camera(self, env: DeepRacerEnv, vision_cfg: dict) -> None:
+        """Mount the obs camera on ``camera_link`` and pose the top-down cam.
+
+        Args:
+            env: The built env, providing the car link and ``num_envs``.
+            vision_cfg: Env config; ``camera_pitch_deg`` sets the mount pitch.
+        """
+        self.cam_offset_T = camera_offset_T(vision_cfg.get("camera_pitch_deg", 0.0))
+        self.cam.attach(env.car.get_link("camera_link"), self.cam_offset_T)
+        if self.top_cam is not None:
+            pos = torch.cat([self._top_center, self._top_height[:, None]], dim=1)
+            lookat = torch.cat([self._top_center,
+                                torch.zeros(env.num_envs, 1, device=env.device)], dim=1)
+            up = torch.tensor([[0.0, 1.0, 0.0]], device=env.device).expand(env.num_envs, 3)
+            self.top_cam.set_pose(pos=pos, lookat=lookat, up=up)
+
+    def _jitter_attached_mount(self, env: DeepRacerEnv, env_ids: torch.Tensor) -> None:
+        """Redraw the per-env attach offset of the car camera (mount DR).
+
+        A batched Genesis camera carries one attach-offset matrix per env, so
+        the same jitter path serves the Madrona and rasterizer strategies.
+
+        Args:
+            env: The env owning the attached camera; ``cfg['rand']`` supplies
+                ``camera_pitch_jitter_deg``, ``camera_pos_jitter_m`` and
+                ``camera_mount_height_m``.
+            env_ids: Indices of the envs whose camera mounts are redrawn.
+        """
+        cfg = env.cfg["rand"]
+        jitter_deg = cfg.get("camera_pitch_jitter_deg", 0.0)
+        jitter_pos = cfg.get("camera_pos_jitter_m", 0.0)
+        height_lo, height_hi = cfg.get("camera_mount_height_m", (0.0, 0.0))
+        if jitter_deg <= 0 and jitter_pos <= 0 and height_lo == 0.0 and height_hi == 0.0:
+            return
+        cam = self.cam
+        base = torch.as_tensor(self.cam_offset_T, dtype=torch.float32, device=env.device)
+        if cam._attached_offset_T.dim() == 2:
+            cam._attached_offset_T = base.expand(env.num_envs, 4, 4).clone()
+        T = sample_mount_transforms(self.cam_offset_T, jitter_deg, jitter_pos,
+                                    len(env_ids), env.device)
+        if height_lo != 0.0 or height_hi != 0.0:
+            T[:, 2, 3] += sample_mount_height(height_lo, height_hi, len(env_ids), env.device)
+        cam._attached_offset_T[env_ids] = T
+
     def _acquire_rgb(self, env: DeepRacerEnv) -> torch.Tensor:
         """Grab the raw camera frame from the backend for this step.
 
@@ -409,7 +495,7 @@ class _CameraRenderer(Renderer):
         """
         raise NotImplementedError
 
-    def render(self, env: DeepRacerEnv):
+    def render(self, env: DeepRacerEnv) -> tuple[torch.Tensor, torch.Tensor]:
         """Acquire and post-process the per-step camera images.
 
         Applies the color remap, the per-env FOV crop-zoom (FOV DR), optional
@@ -477,6 +563,8 @@ class MadronaRenderer(_CameraRenderer):
     merge_fixed_links = True
     _scene_batch_renderer = True
     _spectator_debug = True
+    #: the opt-in look (envs/look.py) applied to every frame, or None
+    _look: dict | None = None
 
     def _build(self, env: DeepRacerEnv, vision_cfg: dict) -> None:
         """Add the directional light, observation camera, and top-down camera.
@@ -486,33 +574,22 @@ class MadronaRenderer(_CameraRenderer):
         Args:
             env: The env being built; its ``scene`` and ``track`` receive the
                 light and cameras.
-            vision_cfg: Env config; reads ``light_intensity``, ``camera_res``
-                (W, H), ``camera_fov``, and ``topdown_camera``.
+            vision_cfg: Env config; reads ``light_intensity``, ``look``,
+                ``camera_res`` (W, H), ``camera_fov``, and ``topdown_camera``.
+                A ``look`` sets the light intensity itself (``light_intensity``
+                is then not read).
         """
-        env.scene.add_light(pos=(0.0, 0.0, 10.0), dir=(0.4, 0.3, -1.0),
+        self._look = get_look(vision_cfg.get("look"), vision_cfg.get("background_color"))
+        intensity = (self._look["light_intensity"] if self._look is not None
+                     else float(vision_cfg.get("light_intensity", 6.0)))
+        env.scene.add_light(pos=(0.0, 0.0, 10.0), dir=LIGHT_DIR,
                             directional=True, castshadow=False,
-                            intensity=float(vision_cfg.get("light_intensity", 6.0)))
+                            intensity=intensity)
         res = vision_cfg["camera_res"]  # (W, H)
         self.cam = env.scene.add_camera(res=res, fov=vision_cfg["camera_fov"], GUI=False)
         self.top_cam = None
         if vision_cfg.get("topdown_camera", False):
-            # per-env bird's-eye pose over each env's own track variant
-            centers, heights = [], []
-            for t in env.track.tracks:
-                c, extent = _track_extent(t)
-                centers.append(c)
-                heights.append(extent * 1.2)
-            ev = env.track.variant_idx
-            # Part O tiling: each variant's mesh lives on its own world tile, so
-            # the bird's-eye centers must follow the tile offsets (zero when off)
-            self._top_center = (torch.stack(centers)
-                                + env.track.variant_offset)[ev]  # (N, 2)
-            self._top_height = torch.stack(heights)[ev]          # (N,)
-            c0 = centers[0].cpu().numpy()
-            self.top_cam = env.scene.add_camera(
-                res=res, pos=(float(c0[0]), float(c0[1]), float(heights[0])),
-                lookat=(float(c0[0]), float(c0[1]), 0.0),
-                up=(0.0, 1.0, 0.0), fov=60, GUI=False)
+            self._add_topdown_camera(env, res)
 
     def finalize(self, env: DeepRacerEnv, vision_cfg: dict) -> None:
         """Attach the observation camera to the car and pose the top-down cam.
@@ -526,19 +603,13 @@ class MadronaRenderer(_CameraRenderer):
                 the base :meth:`_CameraRenderer.finalize` consumes).
         """
         super().finalize(env, vision_cfg)
-        self.cam_offset_T = camera_offset_T(vision_cfg.get("camera_pitch_deg", 0.0))
-        self.cam.attach(env.car.get_link("camera_link"), self.cam_offset_T)
-        if self.top_cam is not None:
-            pos = torch.cat([self._top_center, self._top_height[:, None]], dim=1)
-            lookat = torch.cat([self._top_center,
-                                torch.zeros(env.num_envs, 1, device=env.device)], dim=1)
-            up = torch.tensor([[0.0, 1.0, 0.0]], device=env.device).expand(env.num_envs, 3)
-            self.top_cam.set_pose(pos=pos, lookat=lookat, up=up)
+        self._attach_car_camera(env, vision_cfg)
 
     def _acquire_rgb(self, env: DeepRacerEnv) -> torch.Tensor:
         """Move the attached camera into place and render the batched frame.
 
-        Applies the optional ``madrona_rg_swap`` channel-order correction.
+        Applies the optional ``madrona_rg_swap`` channel-order correction, then
+        the opt-in look (``vision.look``), before any DR touches the frame.
 
         Args:
             env: The env whose current frame is captured.
@@ -550,38 +621,28 @@ class MadronaRenderer(_CameraRenderer):
         rgb = self.cam.render(rgb=True)[0]                       # (N, H, W, 3) uint8 cuda
         if self.rg_swap:
             rgb = rgb[..., [1, 0, 2]]
+        if self._look is not None:
+            rgb = apply_look(rgb, self._look)
         return rgb
 
     def randomize_mount(self, env: DeepRacerEnv, env_ids: torch.Tensor) -> None:
         """Re-randomize the camera mount pitch and position for the given envs.
 
-        Perturbs the camera-offset transform by uniform pitch/position jitter.
+        Perturbs the camera-offset transform by uniform pitch/position jitter
+        and the mount-height knob.
 
         Args:
             env: The env owning the attached camera; ``cfg['rand']`` supplies
-                ``camera_pitch_jitter_deg`` and ``camera_pos_jitter_m``.
+                ``camera_pitch_jitter_deg``, ``camera_pos_jitter_m`` and
+                ``camera_mount_height_m``.
             env_ids: Indices of the envs whose camera mounts are re-randomized.
         """
-        cfg = env.cfg["rand"]
-        jitter_deg = cfg.get("camera_pitch_jitter_deg", 0.0)
-        jitter_pos = cfg.get("camera_pos_jitter_m", 0.0)
-        height_lo, height_hi = cfg.get("camera_mount_height_m", (0.0, 0.0))
-        if jitter_deg <= 0 and jitter_pos <= 0 and height_lo == 0.0 and height_hi == 0.0:
-            return
-        cam = self.cam
-        base = torch.as_tensor(self.cam_offset_T, dtype=torch.float32, device=env.device)
-        if cam._attached_offset_T.dim() == 2:
-            cam._attached_offset_T = base.expand(env.num_envs, 4, 4).clone()
-        T = sample_mount_transforms(self.cam_offset_T, jitter_deg, jitter_pos,
-                                    len(env_ids), env.device)
-        if height_lo != 0.0 or height_hi != 0.0:
-            T[:, 2, 3] += sample_mount_height(height_lo, height_hi, len(env_ids), env.device)
-        cam._attached_offset_T[env_ids] = T
+        self._jitter_attached_mount(env, env_ids)
 
     def topdown(self, env: DeepRacerEnv) -> torch.Tensor:
         """Render the per-env top-down view from the batch top-down camera.
 
-        Applies the optional channel swap to match the obs camera's order.
+        Applies the optional channel swap and look, as on the obs camera.
 
         Args:
             env: The env to render from above.
@@ -595,7 +656,8 @@ class MadronaRenderer(_CameraRenderer):
         """
         assert self.top_cam is not None
         rgb = self.top_cam.render(rgb=True)[0]
-        return rgb[..., [1, 0, 2]] if self.rg_swap else rgb
+        rgb = rgb[..., [1, 0, 2]] if self.rg_swap else rgb
+        return apply_look(rgb, self._look) if self._look is not None else rgb
 
 
 class RasterizerObsRenderer(_CameraRenderer):
@@ -643,22 +705,7 @@ class RasterizerObsRenderer(_CameraRenderer):
         self.cam = env.scene.add_camera(res=res, fov=fov, GUI=False)
         self.top_cam = None
         if vision_cfg.get("topdown_camera", False):
-            # per-env bird's-eye pose over each env's own track variant, tile
-            # offset included — a batched camera takes per-env poses via set_pose
-            centers, heights = [], []
-            for t in env.track.tracks:
-                c, extent = _track_extent(t)
-                centers.append(c)
-                heights.append(extent * 1.2)
-            ev = env.track.variant_idx
-            self._top_center = (torch.stack(centers)
-                                + env.track.variant_offset)[ev]  # (N, 2)
-            self._top_height = torch.stack(heights)[ev]          # (N,)
-            c0 = centers[0].cpu().numpy()
-            self.top_cam = env.scene.add_camera(
-                res=res, pos=(float(c0[0]), float(c0[1]), float(heights[0])),
-                lookat=(float(c0[0]), float(c0[1]), 0.0),
-                up=(0.0, 1.0, 0.0), fov=60, GUI=False)
+            self._add_topdown_camera(env, res)
 
     def finalize(self, env: DeepRacerEnv, vision_cfg: dict) -> None:
         """Attach the batched camera to the cars' ``camera_link``.
@@ -670,14 +717,7 @@ class RasterizerObsRenderer(_CameraRenderer):
                 the base :meth:`_CameraRenderer.finalize` consumes).
         """
         super().finalize(env, vision_cfg)
-        self.cam_offset_T = camera_offset_T(vision_cfg.get("camera_pitch_deg", 0.0))
-        self.cam.attach(env.car.get_link("camera_link"), self.cam_offset_T)
-        if self.top_cam is not None:
-            pos = torch.cat([self._top_center, self._top_height[:, None]], dim=1)
-            lookat = torch.cat([self._top_center,
-                                torch.zeros(env.num_envs, 1, device=env.device)], dim=1)
-            up = torch.tensor([[0.0, 1.0, 0.0]], device=env.device).expand(env.num_envs, 3)
-            self.top_cam.set_pose(pos=pos, lookat=lookat, up=up)
+        self._attach_car_camera(env, vision_cfg)
 
     def randomize_mount(self, env: DeepRacerEnv, env_ids: torch.Tensor) -> None:
         """Re-randomize the camera mount pitch and position for the given envs.
@@ -691,21 +731,7 @@ class RasterizerObsRenderer(_CameraRenderer):
                 ``camera_mount_height_m``.
             env_ids: Indices of the envs whose camera mounts are re-randomized.
         """
-        cfg = env.cfg["rand"]
-        jitter_deg = cfg.get("camera_pitch_jitter_deg", 0.0)
-        jitter_pos = cfg.get("camera_pos_jitter_m", 0.0)
-        height_lo, height_hi = cfg.get("camera_mount_height_m", (0.0, 0.0))
-        if jitter_deg <= 0 and jitter_pos <= 0 and height_lo == 0.0 and height_hi == 0.0:
-            return
-        cam = self.cam
-        base = torch.as_tensor(self.cam_offset_T, dtype=torch.float32, device=env.device)
-        if cam._attached_offset_T.dim() == 2:
-            cam._attached_offset_T = base.expand(env.num_envs, 4, 4).clone()
-        T = sample_mount_transforms(
-            self.cam_offset_T, jitter_deg, jitter_pos, len(env_ids), env.device)
-        if height_lo != 0.0 or height_hi != 0.0:
-            T[:, 2, 3] += sample_mount_height(height_lo, height_hi, len(env_ids), env.device)
-        cam._attached_offset_T[env_ids] = T
+        self._jitter_attached_mount(env, env_ids)
 
     def _acquire_rgb(self, env: DeepRacerEnv) -> torch.Tensor:
         """Move the batched camera into place and render every env's frame.
@@ -874,10 +900,33 @@ class NyxRenderer(_CameraRenderer):
             kw["mult_range"] = tuple(cfg["multiplier"])
         tint, mult = sample_env_map(env.num_envs, device=env.device, **kw)
         tint, mult = tint.tolist(), mult.tolist()
+        # Background DR route A (2026-11-16): a fraction of envs get a textured
+        # sky env-map (a random BG-20k photo as a LongLat map) instead of a
+        # uniform sky. Baked at build, per-env-fixed; selection draws from the
+        # global torch seed so it is reproducible under DR_DETERMINISTIC. Off
+        # when texture/background_dir are absent (today's behaviour unchanged).
+        # UNVERIFIED / BLOCKED: EnvironmentMapAsset.texture segfaults on a bare
+        # asset in this gs_nyx build (even a nonexistent path crashes the native
+        # setter); it likely needs a bound Nyx context. Validate on a clean-GPU
+        # Nyx render before enabling texture>0. Default-off keeps this inert.
+        tex_p = float(cfg.get("texture", 0.0) or 0.0)
+        bg_dir = cfg.get("background_dir")
+        bg_paths = []
+        if tex_p > 0.0 and bg_dir:
+            bg_paths = sorted(glob.glob(os.path.join(bg_dir, "*.jpg"))
+                              + glob.glob(os.path.join(bg_dir, "*.jpeg"))
+                              + glob.glob(os.path.join(bg_dir, "*.png")))
+        use_tex = (torch.rand(env.num_envs, device=env.device) < tex_p
+                   if bg_paths else None)
+        tex_idx = (torch.randint(0, len(bg_paths), (env.num_envs,), device=env.device)
+                   if bg_paths else None)
         maps = []
         for i in range(env.num_envs):
             m = nps.EnvironmentMapAsset()
             m.tint = nps.float3(*tint[i])
             m.multiplier = float(mult[i])
+            if bg_paths and bool(use_tex[i]):
+                m.texture = bg_paths[int(tex_idx[i])]
+                m.layout = nps.EEnvMapLayout.LongLat
             maps.append(m)
         return tuple(maps)

@@ -17,9 +17,9 @@ import ast
 import importlib
 
 
-def _parse_set(pairs: list[str]) -> dict:
+def _parse_set(pairs: list[str]) -> dict[str, object]:
     """--set key=value pairs; values parsed as Python literals when possible."""
-    out = {}
+    out: dict[str, object] = {}
     for pair in pairs:
         key, _, raw = pair.partition("=")
         if not _:
@@ -31,7 +31,7 @@ def _parse_set(pairs: list[str]) -> dict:
     return out
 
 
-def _resolve(ref: str):
+def _resolve(ref: str) -> object:
     """Import ``module:ClassName`` (or ``module.ClassName``) and return the object."""
     module_path, sep, attr = ref.partition(":")
     if not sep:
@@ -47,6 +47,19 @@ def _resolve(ref: str):
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run (or report on) one experiment class from the command line.
+
+    Args:
+        argv: Argument list (defaults to ``sys.argv[1:]``); the ``ref``
+            positional is a ``module:ClassName`` path.
+
+    Returns:
+        Process exit code (0 on success; argparse/SystemExit errors bypass).
+
+    Raises:
+        SystemExit: On an unresolvable ref, a malformed ``--set`` pair, or a
+            missing ref without ``--report``.
+    """
     parser = argparse.ArgumentParser(prog="python -m deepracer_genesis.experiment",
                                      description=__doc__)
     parser.add_argument("ref", nargs="?",

@@ -154,7 +154,7 @@ class VisionDeepRacerEnv(DeepRacerEnv):
         if self._stack_buf is not None:
             self._stack_prime[env_ids] = True
 
-    def _obs_groups(self) -> dict:
+    def _obs_groups(self) -> dict[str, torch.Tensor]:
         """Assemble the observation groups, adding the ``camera`` frame(s).
 
         Returns:

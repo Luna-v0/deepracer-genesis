@@ -74,6 +74,7 @@ class SignalBus:
 
     def __init__(self, env: DeepRacerEnv,
                  registry: dict[str, Signal] | None = None) -> None:
+        """Bind the bus to ``env`` and start with an empty per-step cache."""
         self._env = env
         self.registry: dict[str, Signal] = registry if registry is not None else SIGNALS
         self._cache: dict[str, torch.Tensor] = {}

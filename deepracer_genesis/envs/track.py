@@ -2,6 +2,7 @@
 
 import math
 import os
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -88,6 +89,54 @@ def route_half_width(route: np.ndarray) -> np.ndarray:
     return np.maximum.reduce([np.roll(hw, k) for k in range(-2, 3)])
 
 
+#: Default locality window (border segments per side) for route_half_width_local.
+#: Sized from measurement (scripts/compare_width_definitions.py): the globally
+#: nearest border segment lags/leads the waypoint index by at most 7 on the 14
+#: eval tracks and 11 over all 299 shipped routes, while a different arm of a
+#: hairpin or crossing is O(W/2) indices away. 11 therefore keeps every shipped
+#: route bit-identical to the whole-polyline minimum and still excludes other arms.
+LOCAL_WIDTH_WINDOW = 11
+
+
+def route_half_width_local(route: np.ndarray, window: int | None = LOCAL_WIDTH_WINDOW) -> np.ndarray:
+    """Physical half width per waypoint from the LOCAL border segments (numpy).
+
+    Like :func:`route_half_width`, but each side's distance is the minimum over
+    the border segments within ``window`` indices of the waypoint (circular), so
+    a different stretch of road that comes close in space cannot shrink the
+    width; the same +/-2 window maximum repairs the tight-bend fold dip.
+
+    Args:
+        route: ``(W, 6)`` array of ``[cx, cy, ix, iy, ox, oy]`` rows.
+        window: Border segments per side around each waypoint; ``None`` or
+            >= W searches the whole polyline (equals route_half_width).
+
+    Returns:
+        ``(W,)`` half width per waypoint, in metres.
+    """
+    centre, inner, outer = route[:, 0:2], route[:, 2:4], route[:, 4:6]
+    hw = 0.5 * (_np_local_polyline_dist(centre, inner, window)
+                + _np_local_polyline_dist(centre, outer, window))
+    return np.maximum.reduce([np.roll(hw, k) for k in range(-2, 3)])
+
+
+def _np_local_polyline_dist(points: np.ndarray, poly: np.ndarray,
+                            window: int | None) -> np.ndarray:
+    """Distance to the nearest closed-polyline segment within +/-window indices."""
+    ab = np.roll(poly, -1, axis=0) - poly
+    ap = points[:, None, :] - poly[None, :, :]
+    t = np.clip((ap * ab[None]).sum(-1) / np.maximum((ab * ab).sum(-1), 1e-12)[None], 0.0, 1.0)
+    proj = poly[None] + t[..., None] * ab[None]
+    d = np.linalg.norm(points[:, None, :] - proj, axis=-1)
+    if window is not None:
+        W = len(poly)
+        idx = np.arange(W)
+        gap = np.abs(idx[None, :] - idx[:, None])
+        gap = np.minimum(gap, W - gap)
+        d = np.where(gap <= window, d, np.inf)
+    return d.min(axis=1)
+
+
 def _point_polyline_dist(points: torch.Tensor, poly: torch.Tensor) -> torch.Tensor:
     """Distance from each point ``(P, 2)`` to the closed polyline through ``poly`` ``(Q, 2)``."""
     ab = torch.roll(poly, -1, dims=0) - poly
@@ -95,6 +144,29 @@ def _point_polyline_dist(points: torch.Tensor, poly: torch.Tensor) -> torch.Tens
     t = ((ap * ab[None]).sum(-1) / (ab * ab).sum(-1).clamp(min=1e-12)[None]).clamp(0.0, 1.0)
     proj = poly[None] + t[..., None] * ab[None]
     return (points[:, None, :] - proj).norm(dim=-1).min(dim=1).values
+
+
+def _local_side_dist(points: torch.Tensor, poly: torch.Tensor,
+                     window: int | None) -> torch.Tensor:
+    """Distance to the nearest border segment within +/-window indices of each point.
+
+    Same per-segment distance math as :func:`_point_polyline_dist`, restricted
+    to a circular index window; ``window=None`` (or >= W) searches the whole
+    polyline. When the whole-polyline nearest segment lies inside the window
+    the result equals _point_polyline_dist exactly.
+    """
+    ab = torch.roll(poly, -1, dims=0) - poly
+    ap = points[:, None, :] - poly[None, :, :]
+    t = ((ap * ab[None]).sum(-1) / (ab * ab).sum(-1).clamp(min=1e-12)[None]).clamp(0.0, 1.0)
+    proj = poly[None] + t[..., None] * ab[None]
+    d = (points[:, None, :] - proj).norm(dim=-1)
+    if window is not None:
+        W = poly.shape[0]
+        idx = torch.arange(W, device=poly.device)
+        gap = (idx[None, :] - idx[:, None]).abs()
+        gap = torch.minimum(gap, W - gap)
+        d = torch.where(gap <= window, d, torch.inf)
+    return d.min(dim=1).values
 
 
 class Track:
@@ -118,10 +190,22 @@ class Track:
         track_yaw: heading of the centerline per waypoint.
         cum_len: cumulative arclength at each waypoint.
         total_len: total centerline length.
-        curvature: signed curvature per waypoint.
+        curvature: signed curvature per waypoint (legacy segment definition
+            unless vertex_curvature is set).
+        half_width_true: whole-polyline physical half width, fold-dip repaired.
+        half_width_local: local-window physical half width, fold-dip repaired;
+            the source of half_width (bit-identical to half_width_true on all
+            shipped routes).
+        width_window: locality window in border-segment indices; None searches
+            the whole polyline (the pre-follow-up definition).
+        vertex_curvature: whether curvature uses the opt-in vertex-centred
+            definition (default False keeps the legacy array bit-identical).
     """
 
-    def __init__(self, name, device):
+    def __init__(self, name: str, device: torch.device | str, *,
+                 vertex_curvature: bool = False,
+                 width_window: int | None = LOCAL_WIDTH_WINDOW):
+        """Load the route for ``name`` and derive the geometry tensors."""
         mesh_rel, route_rel, field_rel = TRACKS[name]
         self.name = name
         self.mesh_path = os.path.join(ASSETS_DIR, mesh_rel)
@@ -154,16 +238,32 @@ class Track:
         self.half_width_rule = 0.5 * (outer - inner).norm(dim=1)    # (W,), kept for tools/tests
         self.half_width_true = 0.5 * (_point_polyline_dist(center, inner)
                                       + _point_polyline_dist(center, outer))
+        # Locality guard (2026-11-15 follow-up): the whole-polyline minimum above
+        # is right wherever the road does not come near itself, but on a track
+        # whose two borders approach each other (a tight hairpin, a crossing) it
+        # can pick the OTHER stretch and under-report the width. half_width_local
+        # minimizes over the border segments within width_window indices of the
+        # waypoint instead. The window covers the measured index drift (<=7 on the
+        # 14 eval tracks, <=11 over all shipped routes), so on every shipped route
+        # it is bit-identical to half_width_true; it only diverges where a far
+        # stretch would otherwise win. See scripts/compare_width_definitions.py.
+        self.width_window = width_window
+        self.half_width_local = 0.5 * (_local_side_dist(center, inner, width_window)
+                                       + _local_side_dist(center, outer, width_window))
         # A tight bend (centreline radius below half the road width) folds the
         # inner border over itself, and the nearest-point distance dips for a few
         # waypoints (red_star_open 0.49 against 0.53, thunder_hill 0.51 against
         # 0.53). The road is locally constant width, so take a window maximum.
         self.half_width_true = torch.stack([torch.roll(self.half_width_true, k)
                                             for k in range(-2, 3)]).max(dim=0).values
-        self.half_width = self.half_width_true                  # (W,)
+        self.half_width_local = torch.stack([torch.roll(self.half_width_local, k)
+                                             for k in range(-2, 3)]).max(dim=0).values
+        # Default switches to the local (robust) definition; on every shipped
+        # route it equals the whole-polyline value bit-for-bit (tests pin this).
+        self.half_width = self.half_width_local                 # (W,)
         # Termination reads its own copy so a caller can widen the rulebook without
         # moving the halt line (track_width_scale, evaluation protocols).
-        self.half_width_term = self.half_width_true
+        self.half_width_term = self.half_width
         self.n_wps = center.shape[0]
 
         nxt = torch.roll(center, -1, dims=0)
@@ -180,9 +280,24 @@ class Track:
         dyaw = torch.remainder(torch.roll(self.track_yaw, -1) - self.track_yaw
                                + math.pi, 2 * math.pi) - math.pi
         self.curvature = dyaw / seg_len                        # (W,)
+        self.vertex_curvature = bool(vertex_curvature)
+        if vertex_curvature:
+            # Opt-in vertex-centred curvature (2026-11-15 follow-up, default OFF).
+            # The legacy line above divides the turn at vertex i+1 by segment i's
+            # length and reports it for segment i, which over-permits speed where
+            # waypoint spacing varies (p95 speed error 0.74-1.97 m/s, always
+            # permissive). The vertex-centred definition assigns the turn at
+            # vertex i to the road around vertex i: wrap(yaw[i]-yaw[i-1]) over the
+            # mean of the two segments meeting there. Opt-in only — flipping it
+            # changes every trained checkpoint's speed limits and the exported
+            # ONNX graph, so the default path stays bit-identical (tests pin it).
+            dyaw_v = torch.remainder(self.track_yaw - torch.roll(self.track_yaw, 1)
+                                     + math.pi, 2 * math.pi) - math.pi
+            self.curvature = dyaw_v / (0.5 * (torch.roll(seg_len, 1) + seg_len))
 
 
-def grid_offsets(n_variants, spacing, device):
+def grid_offsets(n_variants: int, spacing: float,
+                 device: torch.device | str) -> torch.Tensor:
     """World-XY offset per variant on a near-square grid (Part O tiling).
 
     Zero/degenerate spacing yields all-zero offsets (no tiling).
@@ -204,7 +319,8 @@ def grid_offsets(n_variants, spacing, device):
     return torch.stack([col * spacing, row * spacing], dim=1)
 
 
-def balanced_variant_mapping(n_variants, n_envs, device):
+def balanced_variant_mapping(n_variants: int, n_envs: int,
+                             device: torch.device | str) -> torch.Tensor:
     """Map variants to envs in contiguous blocks, matching Genesis morph assignment."""
     if n_envs >= n_variants:
         base, extra = divmod(n_envs, n_variants)
@@ -230,6 +346,7 @@ class MultiTrack:
         cum_len: padded cumulative arclengths per variant.
         curvature: padded signed curvature per variant.
         half_width: padded half track widths per variant.
+        half_width_local: padded local-window half widths per variant.
         n_wps_v: waypoint count per variant.
         total_len_v: total length per variant.
         mesh_paths: mesh path per variant.
@@ -238,8 +355,13 @@ class MultiTrack:
         n_wps_env: waypoint count per env.
     """
 
-    def __init__(self, names, num_envs, device, grid_spacing=0.0):
-        self.tracks = [Track(n, device) for n in names]
+    def __init__(self, names: Sequence[str], num_envs: int,
+                 device: torch.device | str, grid_spacing: float = 0.0, *,
+                 vertex_curvature: bool = False,
+                 width_window: int | None = LOCAL_WIDTH_WINDOW):
+        """Build the padded batched view over the named track variants."""
+        self.tracks = [Track(n, device, vertex_curvature=vertex_curvature,
+                             width_window=width_window) for n in names]
         self.names = list(names)
         self.device = device
         self.variant_idx = balanced_variant_mapping(len(self.tracks), num_envs, device)  # (N,)
@@ -256,6 +378,7 @@ class MultiTrack:
         self.variant_offset = grid_offsets(V, grid_spacing, device)   # (V, 2)
 
         def pad(attr, fill):
+            """Copy each variant's ``attr`` tensor into the padded (V, W, ...) batch."""
             out = torch.full((V, W, *getattr(self.tracks[0], attr).shape[1:]), fill, device=device)
             for v, t in enumerate(self.tracks):
                 out[v, : t.n_wps] = getattr(t, attr)
@@ -274,6 +397,7 @@ class MultiTrack:
         self.curvature = pad("curvature", 0.0)
         self.half_width = pad("half_width", 1.0)
         self.half_width_term = pad("half_width_term", 1.0)
+        self.half_width_local = pad("half_width_local", 1.0)
         self.n_wps_v = torch.tensor([t.n_wps for t in self.tracks], device=device)
         self.total_len_v = torch.stack([t.total_len for t in self.tracks])
         self.mesh_paths = [t.mesh_path for t in self.tracks]
@@ -286,10 +410,26 @@ class MultiTrack:
 
     @property
     def total_len(self):
-        # used by the env's lap-wrap logic as a (N,)-broadcastable quantity
+        """Per-env track length ``(N,)``; broadcastable for the env's lap wrap."""
         return self.total_len_env
 
-    def localize(self, pos_xy, envs_idx=None):
+    def localize(self, pos_xy: torch.Tensor,
+                 envs_idx: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """Localize each env's position against its own variant's centerline.
+
+        Nearest-waypoint search over the tile-offset centers; at a track pinch
+        the nearest waypoint by distance can sit far away in waypoint index,
+        so the localized arclength can jump (see :func:`rules.lap_progress`).
+
+        Args:
+            pos_xy: ``(N, 2)`` world-frame positions to localize.
+            envs_idx: Optional subset of env indices; None means all, in order.
+
+        Returns:
+            Per-env dict with keys ``wp_idx``, ``lateral``, ``half_width``,
+            ``half_width_term``, ``half_width_local``, ``progress_m`` (wrapped
+            arclength) and ``track_yaw``.
+        """
         ev = self._ev if envs_idx is None else self._ev[envs_idx]
         C = self.center[ev]                                  # (N, W, 2)
         d = (C - pos_xy[:, None, :]).norm(dim=2)
@@ -308,11 +448,13 @@ class MultiTrack:
             "lateral": lateral,
             "half_width": self.half_width[ev, wp_idx],
             "half_width_term": self.half_width_term[ev, wp_idx],
+            "half_width_local": self.half_width_local[ev, wp_idx],
             "progress_m": progress_m,
             "track_yaw": self.track_yaw[ev, wp_idx],
         }
 
-    def lookahead(self, wp_idx, k, stride=2, dir_sign=None):
+    def lookahead(self, wp_idx: torch.Tensor, k: int, stride: int = 2,
+                  dir_sign: torch.Tensor | None = None) -> torch.Tensor:
         """Indices of the k upcoming waypoints per env, (N, k); `dir_sign` (N,) of +/-1 reverses walk direction.
 
         CAUTION: index-based, so the horizon in meters is k*stride*spacing and
@@ -378,11 +520,36 @@ class MultiTrack:
         k = torch.gather(self.curvature[self._ev], 1, idx)      # (N, H)
         return k * sign[:, None]
 
-    def lookahead_points(self, la_idx):
+    def lookahead_points(self, la_idx: torch.Tensor) -> torch.Tensor:
+        """World-frame centerline points at the given waypoint indices.
+
+        Args:
+            la_idx: ``(N, K)`` per-env waypoint indices (e.g. from
+                :meth:`lookahead`).
+
+        Returns:
+            The ``(N, K, 2)`` centerline points, tile offsets included.
+        """
         ev = self._ev[:, None].expand_as(la_idx)
         return self.center[ev, la_idx]                       # (N, K, 2)
 
-    def spawn_pose(self, env_ids, random_start, lateral_noise=0.0, yaw_noise=0.0):
+    def spawn_pose(self, env_ids: torch.Tensor, random_start: bool,
+                   lateral_noise: float = 0.0,
+                   yaw_noise: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sample a spawn pose on the centerline for each of ``env_ids``.
+
+        Args:
+            env_ids: ``(n,)`` indices of the envs to spawn.
+            random_start: Sample a uniform random waypoint each; False spawns
+                every env at waypoint 0.
+            lateral_noise: Max metres of uniform lateral jitter off the
+                centerline.
+            yaw_noise: Max radians of uniform heading jitter off the track yaw.
+
+        Returns:
+            ``(pos, yaw)``: the ``(n, 2)`` world-frame spawn positions (tile
+            offset included) and the ``(n,)`` spawn headings.
+        """
         ev = self._ev[env_ids]
         n = len(env_ids)
         if random_start:

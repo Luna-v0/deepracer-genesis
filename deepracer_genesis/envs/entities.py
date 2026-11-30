@@ -34,7 +34,7 @@ class Car:
         wheel_radius: Rear-wheel radius used to map linear speed to angular speed.
     """
 
-    def __init__(self, scene, *, merge_fixed_links: bool) -> None:
+    def __init__(self, scene: gs.Scene, *, merge_fixed_links: bool) -> None:
         """Add the car URDF to the (unbuilt) scene; call :meth:`configure` after build.
 
         Args:
@@ -50,7 +50,7 @@ class Car:
                            links_to_keep=["camera_link"]))
         self.steering_model = "ackermann"
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str):
         """Forward undefined attribute lookups to the wrapped Genesis entity.
 
         Args:
@@ -65,7 +65,7 @@ class Car:
         return getattr(object.__getattribute__(self, "entity"), name)
 
     # ------------------------------------------------ post-build configuration
-    def configure(self, car_cfg: dict, device) -> None:
+    def configure(self, car_cfg: dict, device: torch.device) -> None:
         """Finish car setup after ``scene.build()``: DOF indices, gains, limits, radius.
 
         Args:
@@ -144,7 +144,7 @@ class Car:
         e.control_dofs_velocity(torch.zeros(n, 4, device=dev), self.wheel_dofs, envs_idx=env_ids)
 
     # -------------------------------------------------------------- kinematics
-    def kinematics(self):
+    def kinematics(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Read the current base-link kinematic state.
 
         Returns:

@@ -9,6 +9,13 @@ string handle.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .evaluator import EvalRecord
+    from .spec import ExperimentSpec
+    from .stages import Pipeline, Stage
+
 
 class Experiment:
     """Author an experiment as a single file: hyperparameters as class

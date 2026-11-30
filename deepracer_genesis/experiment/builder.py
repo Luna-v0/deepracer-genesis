@@ -53,6 +53,8 @@ class Builder:
             # the cfg pitch rotates the view UP from the 15 deg-down link
             cfg["vision"]["camera_pitch_deg"] = (CAMERA_LINK_TILT_DEG
                                                  - float(env.camera_tilt_deg))
+        if env.look is not None:
+            cfg["vision"]["look"] = env.look
         fov_range = obs_dr.camera_jitter.get("fov_deg")
         if fov_range:
             # per-env FOV DR: each env's view is a crop of the fov render
@@ -124,8 +126,7 @@ class Builder:
         # path (eval, preview, datasets, plain Builder.sim()).
         extra_dr: dict = {}
         ad = self.spec.action_dr
-        if (ad.delay_steps or ad.steer_noise or ad.speed_noise or ad.timing_active
-                or ad.steer_asym_ratio_range or ad.steer_asym_trim or ad.throttle_scale):
+        if ad.active:
             extra_dr["action_dr"] = {"steer_noise": ad.steer_noise,
                                      "speed_noise": ad.speed_noise,
                                      "delay_steps": ad.delay_steps}

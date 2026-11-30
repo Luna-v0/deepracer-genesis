@@ -32,8 +32,16 @@ def load_records(root: str = "runs") -> list[EvalRecord]:
                                       recursive=True))]
 
 
-def spec_axes(spec: dict) -> dict:
-    """The combination axes of plan section 5.1, derived from a spec dump."""
+def spec_axes(spec: dict) -> dict[str, str]:
+    """The combination axes of plan section 5.1, derived from a spec dump.
+
+    Args:
+        spec: One-way spec dump of a finished run (``EvalRecord.spec``).
+
+    Returns:
+        The six axes: modality, render, algorithm, asymmetry, encoder,
+        dr_profile.
+    """
     env, policy = spec["env"], spec["policy"]
     obs_dr, action_dr = spec["obs_dr"], spec["action_dr"]
     parts = []
@@ -59,19 +67,29 @@ def spec_axes(spec: dict) -> dict:
 
 
 def _agg(values: list[float]) -> tuple[float, float]:
+    """Mean and sample std of one combination cell's metric values."""
     mean = statistics.fmean(values)
     std = statistics.stdev(values) if len(values) > 1 else 0.0
     return mean, std
 
 
 def _fmt(mean: float, std: float, digits: int = 3) -> str:
+    """Format one table cell: NaN as ``-``, std dropped when it is zero."""
     if isinstance(mean, float) and math.isnan(mean):
         return "-"
     return f"{mean:.{digits}g} ± {std:.{digits}g}" if std else f"{mean:.{digits}g}"
 
 
 def grouped_rows(records: list[EvalRecord]) -> list[dict]:
-    """One row per combination cell, metrics mean ± std over seeds/records."""
+    """One row per combination cell, metrics mean ± std over seeds/records.
+
+    Args:
+        records: Loaded run records (typically from :func:`load_records`).
+
+    Returns:
+        Rows keyed by the spec axes plus ``n_runs``, ``seeds`` and each
+        ``TABLE_METRICS`` entry present, the metrics as ``(mean, std)``.
+    """
     cells: dict[tuple, list[EvalRecord]] = defaultdict(list)
     for r in records:
         cells[tuple(sorted(spec_axes(r.spec).items()))].append(r)

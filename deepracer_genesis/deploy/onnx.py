@@ -372,10 +372,17 @@ def export_policy(target, *, root: str = "runs", ckpt: str | None = None,
     os.makedirs(out, exist_ok=True)
 
     payload = torch.load(ckpt, map_location="cpu", weights_only=False)
+    # A DistillationRunner save carries the deployable actor under
+    # 'student_state_dict' (the frozen teacher is not exported); its inner
+    # keys are the same CNNModel/MLPModel names, so promote it to the actor
+    # dict the rest of this exporter reads.
+    if "actor_state_dict" not in payload and "student_state_dict" in payload:
+        payload = {**payload, "actor_state_dict": payload["student_state_dict"]}
     if "actor_state_dict" not in payload:
         raise KeyError(
             f"checkpoint {ckpt} has keys {sorted(payload)} — expected an "
-            "rsl-rl OnPolicyRunner save with 'actor_state_dict'")
+            "rsl-rl OnPolicyRunner save with 'actor_state_dict' (or a "
+            "DistillationRunner save with 'student_state_dict')")
     actor, _model = _rebuild_actor(spec, payload)
 
     if tuple(spec.policy.actor_keys) == ("state",):
@@ -586,6 +593,22 @@ def _spec_from_record(payload: dict) -> ExperimentSpec:
                                            "eval_every_steps")
            if k in payload["spec"]},
     ).validate()
+
+
+def spec_from_record(payload: dict) -> ExperimentSpec:
+    """Reconstruct an exportable spec from a saved ``eval_record.json``.
+
+    Public entry point for callers that need the trained spec's plain data
+    (action caps, camera geometry, control period) rather than a full export.
+
+    Args:
+        payload: The parsed ``eval_record.json``.
+
+    Returns:
+        A validated ExperimentSpec; callable fields lost in the record's
+        display dump come back as None, as in :func:`_spec_from_record`.
+    """
+    return _spec_from_record(payload)
 
 
 def export_from_run_dir(run_dir: str, *, out: str | None = None,

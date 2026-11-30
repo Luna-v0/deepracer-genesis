@@ -13,12 +13,18 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .evaluator import EvalRecord
 
 #: metrics charted by default (present-in-data ones are used)
 DEFAULT_METRICS = ("completion_rate", "lap_time_s", "offtrack_rate", "mean_speed_mps")
 
 
-def _require_mpl():
+def _require_mpl() -> ModuleType:
+    """Import matplotlib on the headless Agg backend and return its pyplot."""
     try:
         import matplotlib
         matplotlib.use("Agg")            # headless; no display needed
@@ -31,7 +37,15 @@ def _require_mpl():
 
 
 def _as_dict(record) -> dict:
-    """Accept an EvalRecord or its dict dump."""
+    """Accept an EvalRecord or its dict dump.
+
+    Args:
+        record: The run record, as the dataclass or its ``asdict`` dump
+            (duck-typed via ``hasattr`` so any record-shaped object works).
+
+    Returns:
+        The ``eval_history`` / ``holdout`` / ``metrics`` view both forms share.
+    """
     if hasattr(record, "eval_history"):
         return {"eval_history": record.eval_history, "holdout": record.holdout,
                 "metrics": record.metrics}
@@ -40,7 +54,7 @@ def _as_dict(record) -> dict:
             "metrics": record.get("metrics", {})}
 
 
-def learning_curves(record, out_dir: str,
+def learning_curves(record: EvalRecord | dict, out_dir: str,
                     metrics: Sequence[str] = DEFAULT_METRICS) -> list[str]:
     """Write metric-vs-frames learning curves from ``eval_history``.
 
@@ -71,12 +85,14 @@ def learning_curves(record, out_dir: str,
         ax.set_title(f"learning curve — {m}")
         ax.grid(True, alpha=0.3)
         path = os.path.join(out_dir, f"learning_{m}.png")
-        fig.tight_layout(); fig.savefig(path, dpi=100); plt.close(fig)
+        fig.tight_layout()
+        fig.savefig(path, dpi=100)
+        plt.close(fig)
         written.append(path)
     return written
 
 
-def per_track_bars(record, out_dir: str,
+def per_track_bars(record: EvalRecord | dict, out_dir: str,
                    metrics: Sequence[str] = DEFAULT_METRICS) -> list[str]:
     """Write per-track bar charts from the out-of-loop ``holdout`` results.
 
@@ -109,12 +125,14 @@ def per_track_bars(record, out_dir: str,
         ax.set_title(f"holdout per-track — {m}")
         ax.grid(True, axis="y", alpha=0.3)
         path = os.path.join(out_dir, f"holdout_{m}.png")
-        fig.tight_layout(); fig.savefig(path, dpi=100); plt.close(fig)
+        fig.tight_layout()
+        fig.savefig(path, dpi=100)
+        plt.close(fig)
         written.append(path)
     return written
 
 
-def render_charts(record, run_dir: str,
+def render_charts(record: EvalRecord | dict, run_dir: str,
                   metrics: Sequence[str] = DEFAULT_METRICS) -> list[str]:
     """Render all eval charts under ``run_dir/charts/``.
 

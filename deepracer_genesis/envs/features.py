@@ -6,6 +6,8 @@ Ships ``ClassicFeatures`` and ``PerceptionFeatures``; pass a FeatureSet subclass
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 
@@ -20,14 +22,12 @@ from ..physics.limits import (
     MAX_SPEED,
     MAX_STEER_RAD,
     MIN_SPEED,  # noqa: F401  (re-export, see comment above)
+    WHEELBASE_M as NOMINAL_WHEELBASE,
     YAW_RATE_NORM,
 )
-from ..physics.limits import (
-    WHEELBASE_M as NOMINAL_WHEELBASE,
-)
 
 
-def resolve_feature_set(feature_set):
+def resolve_feature_set(feature_set: type[FeatureSet] | None) -> type[FeatureSet]:
     """Return the FeatureSet class to use, defaulting ``None`` to ClassicFeatures.
 
     Args:
@@ -39,7 +39,7 @@ def resolve_feature_set(feature_set):
     return feature_set if feature_set is not None else ClassicFeatures
 
 
-def feature_dim(feature_set, *, lookahead_k: int = 10,
+def feature_dim(feature_set: type[FeatureSet] | None, *, lookahead_k: int = 10,
                 params: dict | None = None) -> int:
     """Return a feature set's vector width without building an env.
 
@@ -55,7 +55,7 @@ def feature_dim(feature_set, *, lookahead_k: int = 10,
         lookahead_k=lookahead_k, params=dict(params or {}))
 
 
-def feature_layout(feature_set, *, lookahead_k: int = 10,
+def feature_layout(feature_set: type[FeatureSet] | None, *, lookahead_k: int = 10,
                    params: dict | None = None) -> str:
     """Return a human-readable channel layout (model cards / dataset metas).
 
@@ -88,6 +88,7 @@ class FeatureSet:
 
     @property
     def dim(self) -> int:
+        """Width of this set's vector for the bound env; subclasses define it."""
         raise NotImplementedError
 
     def compute(self) -> torch.Tensor:
@@ -99,10 +100,12 @@ class FeatureSet:
 
     @classmethod
     def dim_for(cls, *, lookahead_k: int, params: dict) -> int:
+        """Vector width for the recipe ``params`` before an env exists."""
         raise NotImplementedError
 
     @classmethod
     def layout_for(cls, *, lookahead_k: int, params: dict) -> str:
+        """Human-readable channel layout for the recipe ``params``."""
         raise NotImplementedError
 
     @classmethod
@@ -349,9 +352,6 @@ def _push(history: torch.Tensor, newest: torch.Tensor,
 # live env state ClassicFeatures does, so selecting every block in order
 # reproduces the classic vector exactly.
 
-from collections.abc import Callable
-from dataclasses import dataclass
-
 
 @dataclass(frozen=True)
 class FeatureBlock:
@@ -383,7 +383,7 @@ class FeatureBlock:
     reads: tuple[str, ...] = ()
 
 
-def _block_width(width, lookahead_k: int) -> int:
+def _block_width(width: int | Callable[[int], int], lookahead_k: int) -> int:
     return width(lookahead_k) if callable(width) else width
 
 
@@ -563,10 +563,12 @@ class RoutedFeatures(FeatureSet):
 
     @property
     def actor_dim(self) -> int:
+        """Width of the actor-visible vector."""
         return self._widths(self._actor)
 
     @property
     def critic_dim(self) -> int:
+        """Width of the critic-visible (superset) vector."""
         return self._widths(self._critic)
 
     @property
@@ -574,10 +576,12 @@ class RoutedFeatures(FeatureSet):
         return self.critic_dim   # the env sizes state_buf to the critic superset
 
     def compute_actor(self) -> torch.Tensor:
+        """Return the (N, actor_dim) vector the policy conditions on."""
         return torch.cat([FEATURE_BLOCKS[n].compute(self.env)
                           for n in self._actor], dim=1)
 
     def compute_critic(self) -> torch.Tensor:
+        """Return the (N, critic_dim) superset vector the value fn sees."""
         return torch.cat([FEATURE_BLOCKS[n].compute(self.env)
                           for n in self._critic], dim=1)
 

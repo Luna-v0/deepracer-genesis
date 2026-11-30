@@ -120,6 +120,28 @@ def _active_knobs(spec: ExperimentSpec) -> list[tuple]:
     return active
 
 
+def _range_pair(value, what: str) -> tuple[float, float]:
+    """Parse a DR range value as a ``(lo, hi)`` float pair for validation.
+
+    Args:
+        value: The pair to parse (stringly-dict value; any 2-element
+            sequence of numbers).
+        what: Full SpecError message prefix naming the field.
+
+    Returns:
+        The parsed ``(lo, hi)`` floats.
+
+    Raises:
+        SpecError: If ``value`` is not a 2-element numeric pair.
+    """
+    try:
+        if isinstance(value, (str, bytes)) or len(value) != 2:
+            raise TypeError
+        return float(value[0]), float(value[1])
+    except (TypeError, ValueError):
+        raise SpecError(f"{what}; got {value!r}") from None
+
+
 class SpecError(ValueError):
     """A structurally or semantically invalid experiment declaration."""
 
@@ -261,7 +283,7 @@ _OUTPUT_ONLY_EVAL = ("telemetry_envs", "keep_checkpoints", "best_metric")
 #: pre-existing hashes and run dirs stay valid (absent == the old default)
 HASH_EXEMPT_ENV_WHEN_NONE = ("crash_penalty", "episode_length_s", "max_laps",
                              "control_dt_s", "frame_interval_s",
-                             "camera_tilt_deg")
+                             "camera_tilt_deg", "look")
 #: ``ActionDRSpec`` timing fields: absent from ``id()`` while unset (falsy)
 HASH_EXEMPT_ACTION_DR_WHEN_UNSET = (
     "latency_ms", "latency_jitter_ms", "decision_drop",
@@ -282,6 +304,9 @@ class EnvSpec:
         fov: camera field of view in degrees (vertical, as Genesis defines it).
         camera_tilt_deg: downward tilt of the onboard camera below horizontal,
             in degrees (None = the cfg default: 5 deg down).
+        look: opt-in Madrona look (``envs/look.py`` LOOKS, e.g. "calibrated"):
+            fixed exposure, sky and camera response applied to every frame
+            before the DR chain (None = the plain render).
         lookahead_k: number of upcoming waypoints exposed to the policy.
         feature_set: FeatureSet subclass to assemble the state, or None for the default.
         feature_params: tuning knobs (horizons, history lengths) for the feature set.
@@ -319,6 +344,8 @@ class EnvSpec:
     # link-relative vision.camera_pitch_deg (= 15 - tilt). The per-env pitch DR
     # is the camera_jitter "pitch_deg" +/- around it. Excluded from id() when None.
     camera_tilt_deg: float | None = None
+    # opt-in Madrona look (envs/look.py); excluded from id() when None
+    look: str | None = None
     max_speed: float | None = None
     # camera frames stacked along channels (1 = single frame). Gives the
     # actor temporal context (ego-velocity is unobservable from one frame);
@@ -537,6 +564,15 @@ class ActionDRSpec:
         return (self.latency_ms is not None or bool(self.latency_jitter_ms)
                 or bool(self.decision_drop))
 
+    @property
+    def active(self) -> bool:
+        """Whether any action-DR knob is set (noise, delay, ms-timing,
+        steering asymmetry or throttle curve) — the gate both spec validation
+        and the builder's ``action_dr`` config emission key off."""
+        return bool(self.steer_noise or self.speed_noise or self.delay_steps
+                    or self.timing_active or self.steer_asym_ratio_range
+                    or self.steer_asym_trim or self.throttle_scale)
+
 
 @dataclass(frozen=True)
 class AlgorithmSpec:
@@ -653,12 +689,20 @@ class ExperimentSpec:
     # ------------------------------------------------------------------
     def to_dict(self) -> dict:
         """One-way dump (tuples -> lists, callables -> their name) for the
-        hashing + run records."""
+        hashing + run records.
+
+        Returns:
+            The spec as a JSON-shaped dict (lists, scalars, names).
+        """
         return json.loads(json.dumps(asdict(self), default=_json_default))
 
     def id(self) -> str:
         """Content-hash identity (sha1 of the config JSON, excluding the
-        group/variant tags) so equal configs share a run dir."""
+        group/variant tags) so equal configs share a run dir.
+
+        Returns:
+            The 12-hex-char content hash of the spec.
+        """
         # sha1, NOT built-in hash(): identity must be stable across processes.
         # group/variant are bookkeeping tags, not configuration —
         # the same training config keeps one id however it is tagged.
@@ -683,13 +727,25 @@ class ExperimentSpec:
         return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
     def run_dir(self, root: str = "runs") -> str:
+        """Return the run directory for this spec under ``root``.
+
+        Args:
+            root: Runs directory root.
+
+        Returns:
+            ``<root>/<group|default>/<variant|run>-<seed>-<id()>``.
+        """
         group = self.group or "default"
         variant = self.variant or "run"
         return f"{root}/{group}/{variant}-{self.seed}-{self.id()}"
 
     # ------------------------------------------------------------------
     def available_keys(self) -> tuple[str, ...]:
-        """Observation keys the env (+ encoder) makes visible to policies."""
+        """Observation keys the env (+ encoder) makes visible to policies.
+
+        Returns:
+            The keys a PolicySpec may route to actor/critic.
+        """
         # Part K.3: routed envs emit two vectors instead of "state" (camera
         # envs keep their "camera" key beside them).
         if self.env is not None and self.env.obs_routing is not None:
@@ -782,6 +838,16 @@ class ExperimentSpec:
                     or not math.isfinite(tilt) or not -90.0 < tilt < 90.0):
                 raise SpecError("camera_tilt_deg must be a finite number of "
                                 f"degrees in (-90, 90); got {tilt!r}")
+        if env.look is not None:
+            from ..envs.look import LOOKS
+            if env.look not in LOOKS:
+                raise SpecError(f"unknown look {env.look!r}; available: {sorted(LOOKS)}")
+            # a look is fitted to Madrona's shading: it acts there or refuses
+            if env.modality != "camera" or env.render != "madrona" or env.backend != "gpu":
+                raise SpecError("look applies to the Madrona camera renderer only "
+                                "(camera env, render='madrona', backend='gpu'); got "
+                                f"modality={env.modality!r} render={env.render!r} "
+                                f"backend={env.backend!r}")
         if env.frame_interval_s is not None:
             # a knob either acts or refuses to build: the interval only shapes
             # a camera stack of >= 2 frames
@@ -919,12 +985,7 @@ class ExperimentSpec:
                 if len(a) != 2 or not all(-1.0 <= float(x) <= 1.0 for x in a):
                     raise SpecError(
                         f"discrete actions are (steer, speed) pairs in [-1, 1]; got {a}")
-            if (self.action_dr.steer_noise or self.action_dr.speed_noise
-                    or self.action_dr.delay_steps
-                    or self.action_dr.timing_active
-                    or self.action_dr.steer_asym_ratio_range
-                    or self.action_dr.steer_asym_trim
-                    or self.action_dr.throttle_scale):
+            if self.action_dr.active:
                 raise SpecError("action DR (noise/delay/timing/steer-asymmetry/"
                                 "throttle-curve) operates on continuous "
                                 "actions; not compatible with a discrete policy")
@@ -981,14 +1042,9 @@ class ExperimentSpec:
             raise SpecError("DomainRandomizationCamera requires a camera env")
         fov_range = obs_dr.camera_jitter.get("fov_deg")
         if fov_range is not None:
-            try:
-                if isinstance(fov_range, (str, bytes)) or len(fov_range) != 2:
-                    raise TypeError
-                lo, hi = float(fov_range[0]), float(fov_range[1])
-            except (TypeError, ValueError):
-                raise SpecError(
-                    "camera_jitter['fov_deg'] must be a (lo, hi) vertical-FOV "
-                    f"range in degrees; got {fov_range!r}") from None
+            lo, hi = _range_pair(
+                fov_range, "camera_jitter['fov_deg'] must be a (lo, hi) "
+                "vertical-FOV range in degrees")
             # the per-env view is a centre crop of the frame rendered at fov
             if not 0.0 < lo <= hi <= env.fov:
                 raise SpecError(
@@ -997,14 +1053,9 @@ class ExperimentSpec:
                     f"cannot widen it); got {fov_range!r}")
         height_range = obs_dr.camera_jitter.get("height_m")
         if height_range is not None:
-            try:
-                if isinstance(height_range, (str, bytes)) or len(height_range) != 2:
-                    raise TypeError
-                h_lo, h_hi = float(height_range[0]), float(height_range[1])
-            except (TypeError, ValueError):
-                raise SpecError(
-                    "camera_jitter['height_m'] must be a (lo, hi) additive "
-                    f"mount-height range in metres; got {height_range!r}") from None
+            h_lo, h_hi = _range_pair(
+                height_range, "camera_jitter['height_m'] must be a (lo, hi) "
+                "additive mount-height range in metres")
             if h_hi < h_lo:
                 raise SpecError(
                     "camera_jitter['height_m'] must satisfy lo <= hi; "
@@ -1232,10 +1283,8 @@ class ExperimentSpec:
         pixel-only actor does not — the very pattern the repo is built on), so a
         per-build warning about it would flag correct experiments as suspect.
         That advisory stays available in ``check_learnability`` for opt-in use.
-
-        Note:
-            Coarse per-key routing (K.3 not required): ``state`` -> all signals,
-            ``camera``/encoder -> the pixel-observable subset.
+        Coarse per-key routing applies when K.3 is not declared: ``state`` maps
+        to all signals, ``camera``/encoder to the pixel-observable subset.
         """
         from ..envs.rewards import cost_reads, deepracer, reward_reads
         from ..envs.signals import check_learnability

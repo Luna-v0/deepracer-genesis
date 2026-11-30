@@ -17,9 +17,11 @@ class SimConfig(TypedDict):
     decimation: int
     episode_length_s: float
     seed: int       # seeds the env-owned generators (actuation timing DR)
-    track: object   # str name, or list/tuple of names for multi-track
+    track: str | list[str] | tuple[str, ...]   # name(s); list/tuple = multi-track
     backend: Literal["gpu", "cpu"]   # Genesis compute backend (Part M)
     view: Literal["none", "gui", "spectator", "topdown"]   # ViewRenderer (Part M)
+    realtime_factor: float   # gui pacing: Nx real time; <=0 = uncapped
+    track_grid_spacing: float   # metres between tiles in camera multi-track mode (Part O)
 
 
 class ActionConfig(TypedDict):
@@ -96,6 +98,7 @@ class VisionConfig(TypedDict):
     pixel_noise: float
     background_color: tuple
     field_color: tuple
+    look: str | None       # opt-in Madrona look (envs/look.py), None = plain render
     appearance: dict
     env_map: dict          # Part P.1 Nyx per-env sky DR ({"tint": (lo,hi), "multiplier": (lo,hi)})
 
@@ -125,6 +128,7 @@ class RandConfig(TypedDict):
     camera_pitch_jitter_deg: float
     camera_pos_jitter_m: float
     camera_mount_height_m: tuple   # (lo, hi) additive z offset, once per run; (0, 0) = off
+    track_width_scale: tuple   # per-episode scale on the rulebook track half-width; (1, 1) = off
 
 
 class EnvConfig(TypedDict):

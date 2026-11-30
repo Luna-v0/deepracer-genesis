@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import fields, replace
+from typing import TYPE_CHECKING
 
 from .authoring import Experiment
 from .spec import ExperimentSpec, SpecError
 from .stages import Pipeline
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
-def build(target, **overrides) -> ExperimentSpec:
+    from .evaluator import EvalRecord
+
+    #: every handle :func:`build` resolves into an ``ExperimentSpec``
+    BuildTarget = (type[Experiment] | Experiment | Pipeline
+                   | ExperimentSpec | Callable[[], ExperimentSpec])
+
+
+def build(target: BuildTarget, **overrides) -> ExperimentSpec:
     """Resolve an experiment handle into a validated ExperimentSpec.
 
     Args:

@@ -1,6 +1,7 @@
 """Default env + rsl-rl-lib 5.x train configs for DeepRacer-Genesis."""
 
 from dataclasses import asdict, dataclass, field
+from typing import Literal
 
 from ..physics.limits import MAX_SPEED, MAX_STEERING_DEG, MIN_SPEED
 from .schema import EnvConfig
@@ -20,9 +21,26 @@ CAMERA_LINK_TILT_DEG = 15.0
 DEFAULT_CAMERA_PITCH_DEG = 10.0
 
 
-def get_env_cfg(vision=False, track="reinvent_base", randomize=False,
-                topdown=False, backend="gpu", view="none") -> EnvConfig:
-    """Build the default nested env config, one typed section per subsystem."""
+def get_env_cfg(vision: bool = False, track: str | list[str] = "reinvent_base",
+                randomize: bool = False, topdown: bool = False,
+                backend: Literal["gpu", "cpu"] = "gpu",
+                view: Literal["none", "gui", "spectator", "topdown"] = "none",
+                ) -> EnvConfig:
+    """Build the default nested env config, one typed section per subsystem.
+
+    Args:
+        vision: Enable the camera modality (state-vector observations
+            otherwise).
+        track: Registered track name, or several for camera multi-track
+            (Part O).
+        randomize: Turn on the default physics/camera domain randomization.
+        topdown: Enable the per-env batch top-down camera (validation checks).
+        backend: Genesis compute backend (Part M).
+        view: Viewer mode (Part M): none, gui, spectator or topdown.
+
+    Returns:
+        The default env config (one :class:`EnvConfig` section per subsystem).
+    """
     return {
         "sim": {
             "dt": SIM_DT,
@@ -115,8 +133,11 @@ def get_env_cfg(vision=False, track="reinvent_base", randomize=False,
             "pixel_noise": 0.0,
             "background_color": (0.55, 0.72, 0.9),
             "field_color": (0.30, 0.48, 0.32),
+            # opt-in Madrona look (envs/look.py LOOKS, e.g. "calibrated"): fixed
+            # exposure, sky and camera response; None = the plain render
+            "look": None,
             "appearance": {},           # {"world_color": strength} for the color remap
-            "env_map": {},              # Part P.1 Nyx per-env sky DR (tint/multiplier ranges)
+            "env_map": {},              # Part P.1 Nyx sky DR (tint/multiplier; texture+background_dir = BG-20k route A)
         },
         "reward": {
             "reward": None,             # a reward callable, or None -> deepracer default
@@ -210,46 +231,53 @@ class TrainConfig:
         logger: Logging backend to use.
     """
 
-    obs_groups: dict
-    actor: dict
-    critic: dict
+    obs_groups: dict[str, list[str]]
+    actor: dict[str, object]
+    critic: dict[str, object]
     algorithm: AlgoConfig = field(default_factory=AlgoConfig)
     num_steps_per_env: int = 24
     save_interval: int = 100
     logger: str = "tensorboard"
 
 
-def get_train_cfg(vision=False) -> dict:
+def _cnn_model_spec() -> dict[str, object]:
+    """The CNNModel spec shared by the vision actor and critic networks."""
+    return {
+        "class_name": "CNNModel",
+        "hidden_dims": [512, 256, 128],
+        "activation": "elu",
+        "obs_normalization": False,
+        "cnn_cfg": {
+            "output_channels": [16, 32, 64],
+            "kernel_size": [8, 4, 3],
+            "stride": [4, 2, 1],
+            "activation": "relu",
+            "flatten": True,
+        },
+    }
+
+
+def get_train_cfg(vision: bool = False) -> dict:
+    """Build the rsl-rl runner config; ``vision`` picks CNN vs MLP networks.
+
+    The dict mirrors :class:`TrainConfig` (via ``asdict``) and, for vision,
+    adds ``algorithm.share_cnn_encoders`` so actor and critic share the CNN.
+
+    Args:
+        vision: Camera observations (shared CNN actor/critic) or the
+            state-vector MLP pair.
+
+    Returns:
+        The nested runner config ``OnPolicyRunner`` consumes; values mix
+        dicts, ints and strs, so the element type stays documented here
+        rather than in the signature.
+    """
     if vision:
         obs_groups = {"actor": ["camera"], "critic": ["state", "camera"]}
-        actor = {
-            "class_name": "CNNModel",
-            "hidden_dims": [512, 256, 128],
-            "activation": "elu",
-            "obs_normalization": False,
-            "cnn_cfg": {
-                "output_channels": [16, 32, 64],
-                "kernel_size": [8, 4, 3],
-                "stride": [4, 2, 1],
-                "activation": "relu",
-                "flatten": True,
-            },
-            "distribution_cfg": {"class_name": "GaussianDistribution", "init_std": 1.0},
-        }
-        critic = {
-            "class_name": "CNNModel",
-            "hidden_dims": [512, 256, 128],
-            "activation": "elu",
-            "obs_normalization": False,
-            "cnn_cfg": {
-                "output_channels": [16, 32, 64],
-                "kernel_size": [8, 4, 3],
-                "stride": [4, 2, 1],
-                "activation": "relu",
-                "flatten": True,
-            },
-        }
-        share_cnn = True
+        actor = {**_cnn_model_spec(),
+                 "distribution_cfg": {"class_name": "GaussianDistribution",
+                                      "init_std": 1.0}}
+        critic = _cnn_model_spec()
     else:
         obs_groups = {"actor": ["state"], "critic": ["state"]}
         actor = {
@@ -265,9 +293,8 @@ def get_train_cfg(vision=False) -> dict:
             "activation": "elu",
             "obs_normalization": True,
         }
-        share_cnn = False
 
     cfg = asdict(TrainConfig(obs_groups=obs_groups, actor=actor, critic=critic))
-    if share_cnn:
+    if vision:
         cfg["algorithm"]["share_cnn_encoders"] = True
     return cfg
