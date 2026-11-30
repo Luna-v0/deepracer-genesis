@@ -636,16 +636,6 @@
         </instance_geometry>
       </node>
       
-      <node id="wall" name="wall" type="NODE">
-        <matrix sid="transform">1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>
-        <instance_geometry url="#wallShape-mesh-mesh" name="wall">
-          <bind_material>
-            <technique_common>
-              <instance_material symbol="wall_materialref-material" target="#wall_materialref-material"/>
-            </technique_common>
-          </bind_material>
-        </instance_geometry>
-      </node>
     </visual_scene>
   </library_visual_scenes>
   <scene>
