@@ -4,6 +4,7 @@ The declaration layer imports no torch/genesis; heavy imports load lazily via `r
 """
 
 from .authoring import Experiment
+from .cv import HPOSearch, KFoldExperiment, build_folds, run_ablation
 from .run import build, run
 from .spec import (
     ActionDRSpec,
@@ -59,6 +60,8 @@ __all__ = [
     "ExperimentSpec",
     "FeatureEnvironment",
     "FrozenCNNToFeatureVector",
+    "HPOSearch",
+    "KFoldExperiment",
     "ObsDRSpec",
     "PPOLagrangian",
     "Pipeline",
@@ -70,7 +73,9 @@ __all__ = [
     "Stage",
     "VectorPolicy",
     "build",
+    "build_folds",
     "rollout_video",
     "run",
+    "run_ablation",
     "view_zoo",
 ]
