@@ -17,13 +17,21 @@ reset — the cause of the sporadic CUDA_ERROR_ILLEGAL_ADDRESS and NaN'd physics
 import torch
 
 
-def _u(lo, hi, shape, device):
+def _u(lo: float, hi: float, shape: tuple[int, ...],
+       device: torch.device) -> torch.Tensor:
     """Sample a uniform tensor of `shape` in `[lo, hi)` on `device`."""
     return lo + (hi - lo) * torch.rand(shape, device=device)
 
 
 def randomize_physics(env, env_ids):
-    """Draw fresh per-env friction / mass / COM / controller gains for `env_ids`."""
+    """Draw fresh per-env friction / mass / COM / controller gains for `env_ids`.
+
+    Args:
+        env: Batched genesis env exposing ``cfg["rand"]``, ``car`` and
+            ``device`` (left unannotated: the genesis env type would drag the
+            whole envs package into this module's imports).
+        env_ids: Indices of the envs being reset.
+    """
     cfg = env.cfg["rand"]
     n = len(env_ids)
     car = env.car
@@ -71,6 +79,10 @@ def randomize_armature(env, env_ids):
 
     ``set_dofs_armature`` triggers a full mass-matrix recompute per call, so it
     is applied once for the whole run rather than at every episode reset.
+
+    Args:
+        env: Batched genesis env (same surface as ``randomize_physics``).
+        env_ids: Indices of the envs the armature is applied to.
     """
     lo, hi = env.cfg["rand"].get("armature_range", (0.0, 0.0))
     if hi > 0:

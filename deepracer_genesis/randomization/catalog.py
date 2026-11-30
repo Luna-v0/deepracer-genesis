@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .spaces import FloatRange, IntRange, Space, SymRange
+from .spaces import Choice, FloatRange, IntRange, Space, SymRange
 
 Layer = Literal["physics", "visual", "actuation", "image", "geometry"]
 #: the thesis grouping of the sim2real gap a knob closes (DISSERTATION.md):
@@ -137,6 +137,14 @@ CATALOG: list[Knob] = [
     Knob("env_map_multiplier", FloatRange(0.5, 2.0), "visual", "vision.env_map.multiplier",
          ("camera",), "per-env sky exposure multiplier (Nyx; per-run)",
          modalities=_CAMERA, renderers=_NYX_ONLY, group="observation"),
+    # Background DR route A (2026-11-16): a textured sky env-map per env, drawn
+    # from a directory of background photos (BG-20k, MIT). Scene-level, baked at
+    # build like tint/multiplier; Nyx-only (Madrona has no per-env env map).
+    Knob("env_map_texture", FloatRange(0.0, 1.0), "visual", "vision.env_map.texture",
+         ("camera",), "per-env probability of a textured sky env-map drawn from "
+         "vision.env_map.background_dir (a random BG-20k photo as a LongLat map; "
+         "Nyx, baked at build -> per-env-fixed). 0 = off (uniform-radiance sky)",
+         modalities=_CAMERA, renderers=_NYX_ONLY, group="observation"),
     # ---- actuation (env-side action DR in the sim step) ----
     # The noise and the steering asymmetry act on the actuated command only
     # (env.applied_actions); env.actions keeps the policy's chosen command,
@@ -220,6 +228,23 @@ CATALOG: list[Knob] = [
          "coin picks which envs get the blurred frame)", modalities=_CAMERA, group="observation"),
     Knob("cutout", FloatRange(0.0, 0.5), "image", "obs_dr.image_aug.cutout",
          ("camera",), "per-env probability of one random occlusion patch",
+         modalities=_CAMERA, group="observation"),
+    # Background DR route B (2026-11-16): replace the sky with a random background
+    # photo (BG-20k, MIT) post-render. Renderer-agnostic (works on Madrona, the
+    # training path), unlike route A. The sky region is detected from the top-edge
+    # colour, so it adapts to world_color DR; needs obs_dr.image_aug.background_dir.
+    Knob("background", FloatRange(0.0, 1.0), "image", "obs_dr.image_aug.background",
+         ("camera",), "per-env probability of replacing the sky with a random "
+         "background photo from obs_dr.image_aug.background_dir (post-render "
+         "composite, renderer-agnostic; BG-20k). 0 = off",
+         modalities=_CAMERA, group="observation"),
+    # The bank path the background knob composites from. A per-run setting,
+    # not a per-env draw: Choice is HPO-only by design (a path cannot be a
+    # batched DR tensor). Declared so the spec validator accepts the key the
+    # runtime already reads (image_aug.apply_image_aug).
+    Knob("background_dir", Choice(("",)), "image", "obs_dr.image_aug.background_dir",
+         ("camera",), "directory of background photos for the background knob "
+         "(BG-20k bank); empty = off",
          modalities=_CAMERA, group="observation"),
     Knob("noise", FloatRange(0.0, 0.05), "image", "obs_dr.image_aug.noise",
          ("camera",), "additive gaussian pixel sigma (intensity-independent; "

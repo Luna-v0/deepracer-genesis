@@ -140,5 +140,12 @@ via `deepracer_genesis.seeding.seed_everything`) *before* the sim is built, so
 spawn draws, DR draws, and network init all flow from it. On the CPU backend
 this makes a run bit-reproducible (pinned by `tests/test_seeding.py`); on the
 GPU, kernel nondeterminism still adds variance — set `DR_DETERMINISTIC=1` to
-also request deterministic torch algorithms (`warn_only`) when investigating.
+pin the kernel stack: cuDNN deterministic (`benchmark=False`), TF32 off for
+matmul and convolutions, deterministic cuBLAS workspace, and
+`torch.use_deterministic_algorithms(warn_only=True)` so ops without a
+deterministic variant warn instead of killing a long run. `0/false/off` means
+off; anything else set is on. Whatever the switch state, every
+`eval_record.json` records the effective flags (env value, each boolean,
+torch/CUDA/cuDNN versions) in its `determinism` block — old records lack the
+block and read as "state unknown" (E34 follow-up, tests/test_determinism.py).
 The seed names the run dir and is recorded in `eval_record.json`.

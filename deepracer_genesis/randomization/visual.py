@@ -23,7 +23,8 @@ YIQ2RGB = torch.tensor([[1.0, 0.956, 0.621],
                         [1.0, -1.106, 1.703]])
 
 
-def uniform(lo, hi, shape, device) -> torch.Tensor:
+def uniform(lo: float, hi: float, shape: tuple[int, ...],
+            device: torch.device | str) -> torch.Tensor:
     """Draw a uniform sample on ``[lo, hi)`` of ``shape`` on ``device``."""
     return lo + (hi - lo) * torch.rand(shape, device=device)
 
@@ -66,7 +67,8 @@ def sample_world_color(n: int, strength: float, device) -> tuple[torch.Tensor, t
 
 def sample_env_map(n: int, tint_range: tuple[float, float] = (0.35, 0.75),
                    mult_range: tuple[float, float] = (0.5, 2.0), *,
-                   device, generator: torch.Generator | None = None
+                   device: torch.device | str,
+                   generator: torch.Generator | None = None
                    ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample per-env Nyx environment-map (sky) DR: RGB tint + exposure (Part P.1).
 
@@ -84,12 +86,10 @@ def sample_env_map(n: int, tint_range: tuple[float, float] = (0.35, 0.75),
         generator: Optional ``torch.Generator`` for reproducible draws.
 
     Returns:
-        ``(tint, multiplier)`` of shapes ``(n, 3)`` and ``(n,)``.
-
-    Note:
-        Nyx bakes env maps at ``scene.build()``, so these are per-ENV-FIXED
-        (per run), NOT per-episode — sample ONCE at build with ``n`` draws; do
-        not wire this into the per-episode reset path.
+        ``(tint, multiplier)`` of shapes ``(n, 3)`` and ``(n,)``. Nyx bakes
+        env maps at ``scene.build()``, so these are per-ENV-FIXED (per run),
+        NOT per-episode — sample ONCE at build with ``n`` draws; do not wire
+        this into the per-episode reset path.
     """
     tlo, thi = tint_range
     mlo, mhi = mult_range
@@ -162,7 +162,8 @@ def apply_fov_zoom(img: torch.Tensor, zoom: torch.Tensor) -> torch.Tensor:
         img, grid, mode="bilinear", padding_mode="border", align_corners=False)
 
 
-def sample_mount_height(lo: float, hi: float, n: int, device) -> torch.Tensor:
+def sample_mount_height(lo: float, hi: float, n: int,
+                        device: torch.device | str) -> torch.Tensor:
     """Draw a per-env additive camera-mount height offset, once per run.
 
     Args:
@@ -181,7 +182,8 @@ def sample_mount_height(lo: float, hi: float, n: int, device) -> torch.Tensor:
 
 
 def sample_mount_transforms(base_T: torch.Tensor, jitter_deg: float,
-                            jitter_pos: float, n: int, device) -> torch.Tensor:
+                            jitter_pos: float, n: int,
+                            device: torch.device | str) -> torch.Tensor:
     """Jitter the camera-mount transform per env.
 
     Applies a uniform pitch rotation (``+/- jitter_deg``) and position offset

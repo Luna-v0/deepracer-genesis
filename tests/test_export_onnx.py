@@ -34,6 +34,7 @@ out = sys.argv[1]
 frame_stack = int(sys.argv[2])
 env_kwargs = json.loads(sys.argv[3])        # extra CameraEnvironment kwargs
 camera_jitter = json.loads(sys.argv[4])     # camera geometry DR ({} = none)
+save_key = sys.argv[5] if len(sys.argv) > 5 else "actor_state_dict"
 
 pipe = (CameraEnvironment(render="madrona", resolution=(160, 120),
                           frame_stack=frame_stack, **env_kwargs)
@@ -54,8 +55,13 @@ obs = TensorDict({"camera": torch.zeros(1, channels, h, w)}, batch_size=[1])
 torch.manual_seed(0)
 model = CNNModel(obs, cfg["obs_groups"], "actor", NUM_ACTIONS, **actor_cfg)
 ckpt = os.path.join(out, "model.pt")
-torch.save({"actor_state_dict": model.state_dict(), "critic_state_dict": {},
-            "optimizer_state_dict": {}, "iter": 0, "infos": None}, ckpt)
+payload = {save_key: model.state_dict(), "critic_state_dict": {},
+           "optimizer_state_dict": {}, "iter": 0, "infos": None}
+if save_key == "student_state_dict":
+    # A DistillationRunner save also carries the frozen teacher; the exporter
+    # must deploy the STUDENT and ignore the teacher.
+    payload["teacher_state_dict"] = {}
+torch.save(payload, ckpt)
 
 export_dir = export_policy(pipe, ckpt=ckpt, out=out, bundle_name="testbundle")
 
@@ -164,10 +170,11 @@ print("REPORT:" + json.dumps({
 """
 
 
-def _run_driver(tmp_path_factory, frame_stack, env_kwargs=None, camera_jitter=None):
+def _run_driver(tmp_path_factory, frame_stack, env_kwargs=None, camera_jitter=None,
+                save_key="actor_state_dict"):
     out = tmp_path_factory.mktemp(f"export_k{frame_stack}")
     argv = [sys.executable, "-c", _DRIVER, str(out), str(frame_stack),
-            json.dumps(env_kwargs or {}), json.dumps(camera_jitter or {})]
+            json.dumps(env_kwargs or {}), json.dumps(camera_jitter or {}), save_key]
     proc = subprocess.run(
         argv, capture_output=True, text=True, check=False,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -212,6 +219,23 @@ def test_stacked_model_io_and_card(report_stacked):
     assert cam["frame_interval_s"] == 0.02
     assert cam["frame_stride"] == 1
     assert cam["stack_source"] == "policy_decisions"
+
+
+@pytest.fixture(scope="module")
+def report_distill(tmp_path_factory):
+    # DistillationRunner saves the deployable actor under 'student_state_dict'
+    # (fs2 camera student, the car contract); export must accept it directly.
+    return _run_driver(tmp_path_factory, frame_stack=2,
+                       save_key="student_state_dict")
+
+
+def test_distillation_checkpoint_exports_the_student(report_distill):
+    assert report_distill["input_name"] == "FRONT_FACING_CAMERA"
+    assert report_distill["input_shape"] == [1, 6, 120, 160]
+    assert report_distill["output_shape"] == [1, 2]
+    assert report_distill["verified"] is True
+    assert report_distill["max_diff"] < 1e-5
+    assert report_distill["bundle_exists"]
 
 
 @pytest.fixture(scope="module")

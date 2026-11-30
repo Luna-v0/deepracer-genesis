@@ -34,7 +34,7 @@ class ActuationTiming:
 
     def __init__(self, num_envs: int, *, latency_ms: tuple[float, float] | float,
                  jitter_ms: float = 0.0, drop: float = 0.0, sim_dt: float,
-                 decimation: int, device, seed: int = 0) -> None:
+                 decimation: int, device: torch.device | str, seed: int = 0) -> None:
         """Size the queue for the latency range and seed the generator.
 
         Args:
@@ -53,9 +53,10 @@ class ActuationTiming:
             ValueError: On a negative or inverted latency range, a negative
                 jitter, or a drop probability outside ``[0, 1]``.
         """
-        lo, hi = ((float(latency_ms), float(latency_ms))
-                  if isinstance(latency_ms, (int, float))
-                  else (float(latency_ms[0]), float(latency_ms[1])))
+        if isinstance(latency_ms, (int, float)):
+            lo = hi = float(latency_ms)
+        else:
+            lo, hi = float(latency_ms[0]), float(latency_ms[1])
         if lo < 0 or hi < lo:
             raise ValueError(f"latency_ms must be 0 <= lo <= hi; got {(lo, hi)}")
         if jitter_ms < 0:

@@ -8,8 +8,12 @@ import hashlib
 import json
 import os
 import re
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:  # PIL is a runtime-only, function-local import below
+    from PIL import Image
 
 _CACHE = os.path.join(os.path.expanduser("~"), ".cache", "deepracer_genesis",
                       "appearance")
@@ -18,7 +22,7 @@ _LINE_RE = re.compile(r"line", re.IGNORECASE)
 _ALT_SURFACE_RE = re.compile(r"_DIFF\.(png|jpe?g)$", re.IGNORECASE)
 
 
-def _tint_image(img, rgb):
+def _tint_image(img: Image.Image, rgb: np.ndarray) -> Image.Image:
     """Multiply an image's RGB channels by an (r, g, b) factor triple,
     preserving the source's alpha-ness."""
     from PIL import Image
@@ -30,10 +34,19 @@ def _tint_image(img, rgb):
 
 
 def generate_track_variants(mesh_path: str, n: int, *, seed: int = 0,
-                            tint: tuple = (0.6, 1.4),
-                            line_tint: tuple = (0.9, 1.1),
+                            tint: tuple[float, float] = (0.6, 1.4),
+                            line_tint: tuple[float, float] = (0.9, 1.1),
                             swap_road_materials: bool = True) -> list[str]:
     """Bake `n` appearance variants of the composite mesh at `mesh_path`.
+
+    Args:
+        mesh_path: Composite-mesh .dae with a ``textures/`` directory beside it.
+        n: Number of variants to bake.
+        seed: Seed of the per-variant colour/swap draws (reproducible).
+        tint: ``(lo, hi)`` RGB multiplier range for body textures.
+        line_tint: ``(lo, hi)`` RGB multiplier range for line textures.
+        swap_road_materials: Whether the road may recolour to an alternate
+            surface material's mean palette.
 
     Returns:
         The list of variant .dae paths (cached and reproducible in the
@@ -61,7 +74,8 @@ def generate_track_variants(mesh_path: str, n: int, *, seed: int = 0,
     textures = sorted(os.listdir(tex_dir))
     alternates = [t for t in textures if _ALT_SURFACE_RE.search(t)]
 
-    dae_text = open(mesh_path, encoding="utf-8").read()
+    with open(mesh_path, encoding="utf-8") as f:
+        dae_text = f.read()
     for i, var_dae in enumerate(paths):
         var_dir = os.path.dirname(var_dae)
         var_tex = os.path.join(var_dir, "textures")
@@ -112,11 +126,19 @@ def generate_track_variants(mesh_path: str, n: int, *, seed: int = 0,
 
 
 def generate_field_planes(n: int, *, seed: int = 0, size_m: float = 60.0,
-                          base_color: tuple = (0.30, 0.48, 0.32),
-                          tint: tuple = (0.5, 1.5)) -> list[str]:
+                          base_color: tuple[float, float, float] = (0.30, 0.48, 0.32),
+                          tint: tuple[float, float] = (0.5, 1.5)) -> list[str]:
     """Bake `n` ground-plane OBJ quads with per-variant MTL diffuse colors.
 
-    Returns the list of variant .obj paths (cached).
+    Args:
+        n: Number of planes to bake.
+        seed: Seed of the per-variant diffuse draws.
+        size_m: Side length of each square plane, in metres.
+        base_color: Base diffuse RGB (in ``[0, 1]``) before the tint draw.
+        tint: ``(lo, hi)`` multiplier range applied per channel.
+
+    Returns:
+        The list of variant .obj paths (cached).
     """
     rng = np.random.default_rng(seed ^ 0x5EED)
     key = hashlib.sha1(json.dumps([n, seed, size_m, base_color, tint],

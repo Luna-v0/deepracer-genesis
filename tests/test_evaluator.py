@@ -91,3 +91,83 @@ def test_multi_lap_lap_time_and_per_env_track_length():
     assert m["completion_rate"] == 1.0
     # lap times: env0 10s/2laps = 5s; env1 10s/1lap = 10s -> mean 7.5
     assert math.isclose(m["lap_time_s"], 7.5, rel_tol=1e-6)
+
+
+# ------------------------------------------- clean completion (proposal :1418)
+# A CLEAN completion is lap_counts >= 1 AND no halt (off-track or flip) at the
+# done step — the halt vector aggregate_episodes already records for `halts`.
+# completion_rate stays halt-agnostic for backward compat, so a post-lap halt
+# lowers only the clean rate, and clean <= completion always.
+
+def test_clean_lap_counts_in_both_rates():
+    s = _streams(10, 2)
+    s["progress_delta"][:, :] = 2.0            # 5 steps x 2 m = exactly 1 lap
+    s["done"][4, :] = True                     # both end on their own, no halt
+    m = aggregate_episodes(control_dt=0.02, track_length=L, **s)
+    assert m["halts"] == 0
+    assert m["completion_rate"] == 1.0
+    assert m["clean_completion_rate"] == 1.0   # clean laps count in both
+
+
+def test_post_lap_halt_lowers_clean_not_regular():
+    s = _streams(10, 2)
+    s["progress_delta"][:, :] = 2.0            # 7 steps x 2 m = 14 m > 1 lap
+    s["done"][6, :] = True
+    s["offtrack"][6, 1] = True                 # env 1: lap done, THEN halts
+    m = aggregate_episodes(control_dt=0.02, track_length=L, **s)
+    assert m["completion_rate"] == 1.0         # halt-agnostic: unchanged
+    assert m["clean_completion_rate"] == 0.5   # only the halt-free lap is clean
+    assert m["clean_completion_rate"] <= m["completion_rate"]
+
+
+def test_flip_after_lap_lowers_clean_too():
+    # a flip end is a halt under the scorer's (offtrack | flipped) rule
+    s = _streams(10, 1)
+    s["progress_delta"][:, 0] = 2.0            # 5 steps x 2 m = 1 lap
+    s["done"][4, 0] = True
+    flip = torch.zeros(10, 1, dtype=torch.bool)
+    flip[4, 0] = True
+    s["offtrack"] = s["offtrack"] | flip       # pre-ORed, as evaluate_policy feeds
+    m = aggregate_episodes(control_dt=0.02, track_length=L, **s, flipped=flip)
+    assert m["completion_rate"] == 1.0
+    assert m["clean_completion_rate"] == 0.0
+
+
+def test_clean_completion_mixed_episodes():
+    # 4 finished episodes: clean lap / lap then halt / short lap then halt /
+    # short lap no halt -> completion 2/4, clean 1/4
+    s = _streams(12, 4)
+    s["progress_delta"][:, 0] = 2.5            # 4 steps x 2.5 m = 1 lap, clean
+    s["done"][3, 0] = True
+    s["progress_delta"][:, 1] = 2.5            # 1 lap but the end is a halt
+    s["done"][3, 1] = True
+    s["offtrack"][3, 1] = True
+    s["progress_delta"][:, 2] = 0.9            # 3.6 m short lap, halt
+    s["done"][3, 2] = True
+    s["offtrack"][3, 2] = True
+    s["progress_delta"][:, 3] = 0.9            # 3.6 m short lap, no halt
+    s["done"][3, 3] = True
+    m = aggregate_episodes(control_dt=0.02, track_length=L, **s)
+    assert m["episodes"] == 4
+    assert m["halts"] == 2
+    assert m["completion_rate"] == 0.5
+    assert m["clean_completion_rate"] == 0.25
+
+
+def test_clean_leq_completion_on_random_streams():
+    # the rate is a subset mean by construction: sweep seeded random streams
+    # and assert the inequality plus its stored-record position (trails the
+    # pre-existing keys, additive only)
+    for trial in range(25):
+        torch.manual_seed(trial)
+        T, N = 30, 5
+        done = torch.rand(T, N) < 0.1
+        if not bool(done.any()):
+            done[T - 1, 0] = True
+        s = _streams(T, N)
+        s.update(done=done, progress_delta=torch.rand(T, N) * 3.0,
+                 offtrack=torch.rand(T, N) < 0.3)
+        m = aggregate_episodes(control_dt=0.02, track_length=L, **s)
+        assert "clean_completion_rate" in m
+        assert m["clean_completion_rate"] <= m["completion_rate"] + 1e-9
+        assert list(m)[-1] == "clean_completion_rate"

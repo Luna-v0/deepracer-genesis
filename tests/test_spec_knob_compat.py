@@ -258,3 +258,30 @@ def test_run_identity_locked():
     # cap), so they belong in the identity — existing run dirs do not carry
     # over. Updated consciously, per the note above.
     assert spec.id() == "115343e98fa5"
+
+
+# ------------------------------------- background bank path (route B wiring)
+
+def test_background_pair_passes_validation():
+    """The runtime reads obs_dr.image_aug.background_dir (image_aug.py);
+    the catalog declares it so validation accepts the background pair.
+    """
+    base = _base_camera_spec()
+    spec = dataclasses.replace(
+        base, obs_dr=dataclasses.replace(
+            base.obs_dr, image_aug={"background": 0.5,
+                                    "background_dir": "/tmp/bg_bank"}))
+    spec.validate()                              # must not raise
+
+
+def test_empty_background_dir_is_not_active():
+    """An empty bank path is off: validation passes and the knob is not
+    active. Unset keys stay absent from image_aug (stages emit only truthy
+    fields), so DR-free run ids are untouched — see test_run_identity_locked.
+    """
+    base = _base_camera_spec()
+    off = dataclasses.replace(
+        base, obs_dr=dataclasses.replace(base.obs_dr,
+                                         image_aug={"background_dir": ""}))
+    off.validate()
+    assert all(k.name != "background_dir" for k, _ in _active_knobs(off))

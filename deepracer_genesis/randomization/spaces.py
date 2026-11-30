@@ -61,6 +61,9 @@ class FloatRange:
         lo: Lower bound (inclusive).
         hi: Upper bound (inclusive).
         log: Sample on a log scale; requires ``lo > 0``.
+
+    Raises:
+        ValueError: If ``hi < lo``, or ``log=True`` with ``lo <= 0``.
     """
 
     lo: float
@@ -68,7 +71,7 @@ class FloatRange:
     log: bool = False
     kind: str = "range"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.hi < self.lo:
             raise ValueError(f"FloatRange hi < lo: ({self.lo}, {self.hi})")
         if self.log and self.lo <= 0:
@@ -96,13 +99,16 @@ class IntRange:
     Attributes:
         lo: Lower bound (inclusive).
         hi: Upper bound (inclusive).
+
+    Raises:
+        ValueError: If ``hi < lo``.
     """
 
     lo: int
     hi: int
     kind: str = "range"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.hi < self.lo:
             raise ValueError(f"IntRange hi < lo: ({self.lo}, {self.hi})")
 
@@ -126,12 +132,17 @@ class SymRange:
 
     Attributes:
         m: Non-negative magnitude; ``m == 0`` disables the knob.
+
+    Raises:
+        ValueError: If ``m < 0``.
+        NotImplementedError: From ``suggest`` (DR-native space, nothing to
+            freeze into an HPO trial).
     """
 
     m: float
     kind: str = "sym"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.m < 0:
             raise ValueError(f"SymRange magnitude must be >= 0; got {self.m}")
 
@@ -158,12 +169,16 @@ class Choice:
 
     Attributes:
         values: The candidate values HPO chooses among.
+
+    Raises:
+        ValueError: If ``values`` is empty.
+        NotImplementedError: From ``sample``/``to_cfg`` (HPO-only space).
     """
 
     values: Sequence[Any]
     kind: str = "choice"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if len(self.values) == 0:
             raise ValueError("Choice needs at least one value")
 

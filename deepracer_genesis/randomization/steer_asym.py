@@ -46,7 +46,8 @@ def gains_from_ratio(r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return g_l, g_r
 
 
-def sample_steer_asym(n: int, device, *, ratio_lo: float, ratio_hi: float,
+def sample_steer_asym(n: int, device: torch.device | str, *,
+                      ratio_lo: float, ratio_hi: float,
                       trim: float, symmetric_frac: float,
                       generator: torch.Generator | None = None,
                       ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -66,15 +67,13 @@ def sample_steer_asym(n: int, device, *, ratio_lo: float, ratio_hi: float,
     Returns:
         ``(g_l, g_r, b)``, each an ``(n,)`` tensor.
     """
-    kw = {"device": device}
-    if generator is not None:
-        kw["generator"] = generator
     log_lo, log_hi = math.log(ratio_lo), math.log(ratio_hi)
-    r = torch.exp(log_lo + (log_hi - log_lo) * torch.rand(n, **kw))
+    r = torch.exp(log_lo + (log_hi - log_lo)
+                  * torch.rand(n, device=device, generator=generator))
     g_l, g_r = gains_from_ratio(r)
-    b = (torch.rand(n, **kw) * 2.0 - 1.0) * trim
+    b = (torch.rand(n, device=device, generator=generator) * 2.0 - 1.0) * trim
     if symmetric_frac > 0:
-        symmetric = torch.rand(n, **kw) < symmetric_frac
+        symmetric = torch.rand(n, device=device, generator=generator) < symmetric_frac
         one = torch.ones_like(g_l)
         zero = torch.zeros_like(b)
         g_l = torch.where(symmetric, one, g_l)

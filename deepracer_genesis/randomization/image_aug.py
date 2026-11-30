@@ -16,14 +16,21 @@ no-op, so old configs behave identically. Temporal effects (observation latency
 
 from __future__ import annotations
 
+import glob
 import math
+import os
+from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from .visual import RGB2YIQ, YIQ2RGB
 
+if TYPE_CHECKING:  # PIL stays a lazy import: only the background knob needs it
+    from PIL import Image
 
-def _u(lo, hi, n, device):
+
+def _u(lo: float, hi: float, n: int, device: torch.device) -> torch.Tensor:
     """Sample n image-broadcastable uniforms in [lo, hi)."""
     return lo + (hi - lo) * torch.rand(n, 1, 1, 1, device=device)
 
@@ -106,7 +113,7 @@ def _crop_resize(x: torch.Tensor, frac: float) -> torch.Tensor:
     Returns:
         The cropped-and-resized batch, same shape as ``x``.
     """
-    n, _, h, w = x.shape
+    n = x.shape[0]
     dev = x.device
     scale = 1.0 - torch.rand(n, device=dev) * frac      # remaining window (<=1)
     max_t = 1.0 - scale                                  # keep the window on-frame
@@ -120,13 +127,104 @@ def _crop_resize(x: torch.Tensor, frac: float) -> torch.Tensor:
         x, grid, mode="bilinear", padding_mode="border", align_corners=False)
 
 
+_BG_BANK: dict[tuple[str, int, int, str, int], torch.Tensor] = {}
+
+
+def _resize_cover(im: Image.Image, w: int, h: int) -> Image.Image:
+    """Resize-and-center-crop an image to fill (w, h) exactly, without stretching.
+
+    Args:
+        im: A PIL image.
+        w: Target width in pixels.
+        h: Target height in pixels.
+
+    Returns:
+        A PIL image of size (w, h) with aspect ratio preserved (cover, not contain).
+    """
+    iw, ih = im.size
+    scale = max(w / iw, h / ih)
+    nw, nh = max(w, round(iw * scale)), max(h, round(ih * scale))
+    im = im.resize((nw, nh))
+    left, top = (nw - w) // 2, (nh - h) // 2
+    return im.crop((left, top, left + w, top + h))
+
+
+def _load_bg_bank(bg_dir: str, h: int, w: int, device: torch.device,
+                  limit: int = 256) -> torch.Tensor:
+    """Load and cache a bank of background photos resized to the frame size.
+
+    Args:
+        bg_dir: Directory of background images (BG-20k); jpg/jpeg/png are read.
+        h: Target frame height in pixels.
+        w: Target frame width in pixels.
+        device: Torch device the bank tensor lives on.
+        limit: Max images to load, keeping the bank small for per-episode DR.
+
+    Returns:
+        A ``(m, 3, h, w)`` float tensor in [0, 1]; empty when no images exist.
+    """
+    key = (bg_dir, h, w, str(device), limit)
+    if key in _BG_BANK:
+        return _BG_BANK[key]
+    from PIL import Image  # lazy: only the background knob pays for it
+    paths = sorted(glob.glob(os.path.join(bg_dir, "*.jpg"))
+                   + glob.glob(os.path.join(bg_dir, "*.jpeg"))
+                   + glob.glob(os.path.join(bg_dir, "*.png")))[:limit]
+    imgs = [torch.from_numpy(np.asarray(_resize_cover(Image.open(p).convert("RGB"), w, h)).copy())
+            .permute(2, 0, 1) for p in paths]
+    bank = ((torch.stack(imgs).float() / 255.0).to(device) if imgs
+            else torch.empty(0, 3, h, w, device=device))
+    _BG_BANK[key] = bank
+    return bank
+
+
+def _sky_mask(x: torch.Tensor, tol: float = 0.16) -> torch.Tensor:
+    """Detect the uniform sky region from each frame's top-edge colour.
+
+    Args:
+        x: Image batch ``(n, 3, h, w)`` in [0, 1].
+        tol: Max RGB distance to the sky reference colour counted as sky.
+
+    Returns:
+        A ``(n, 1, h, w)`` bool mask, dilated 1 px to cover the horizon fringe.
+    """
+    h = x.shape[-2]
+    top = x[:, :, :max(1, h // 20), :]
+    ref = top.median(dim=2).values.median(dim=2).values[:, :, None, None]  # (n,3,1,1)
+    dist = (x - ref).pow(2).sum(dim=1, keepdim=True).sqrt()                 # (n,1,h,w)
+    mask = (dist < tol).float()
+    mask = torch.nn.functional.max_pool2d(mask, 3, stride=1, padding=1)     # dilate 1 px
+    return mask > 0.5
+
+
+def _background_composite(x: torch.Tensor, active: torch.Tensor, bg_dir: str) -> torch.Tensor:
+    """Replace the sky of each active sub-env with a random background photo.
+
+    Args:
+        x: Image batch ``(n, 3, h, w)`` in [0, 1].
+        active: ``(n,)`` bool selecting which envs receive a new background.
+        bg_dir: Directory of background photos (BG-20k).
+
+    Returns:
+        The batch with active envs' sky replaced; track and car left untouched.
+    """
+    n, _, h, w = x.shape
+    bank = _load_bg_bank(bg_dir, h, w, x.device)
+    if bank.shape[0] == 0:
+        return x
+    bg = bank[torch.randint(0, bank.shape[0], (n,), device=x.device)]   # (n,3,h,w)
+    sky = _sky_mask(x) & active[:, None, None, None]                    # (n,1,h,w)
+    return torch.where(sky, bg, x)
+
+
 def apply_image_aug(img: torch.Tensor, aug: dict) -> torch.Tensor:
     """Return img with the sampled augmentations applied, clamped to [0, 1].
 
-    Effects are applied geometric-first, then photometric, then sensor noise:
-    distortion, crop, brightness, contrast, gamma, saturation, hue, white
-    balance, vignette, blur, cutout, shot noise, additive noise. Each is skipped
-    when its key is absent from ``aug``.
+    Effects are applied background-first (so later effects act on the new
+    scenery), then geometric, then photometric, then sensor noise:
+    background, distortion, crop, brightness, contrast, gamma, saturation,
+    hue, white balance, vignette, blur, cutout, shot noise, additive noise.
+    Each is skipped when its key is absent from ``aug``.
 
     Args:
         img: Float image tensor ``(*B, C, H, W)`` in [0, 1].
@@ -134,7 +232,9 @@ def apply_image_aug(img: torch.Tensor, aug: dict) -> torch.Tensor:
             Ranges (``(lo, hi)`` tuples): ``brightness``, ``contrast``,
             ``saturation``, ``gamma``. Scalar magnitudes: ``hue``, ``blur``,
             ``cutout``, ``noise``, ``distortion``, ``crop``, ``white_balance``,
-            ``vignette``, ``shot_noise``.
+            ``vignette``, ``shot_noise``. Background DR (route B):
+            ``background`` (per-env sky-replace probability) together with
+            ``background_dir`` (directory of background photos).
 
     Returns:
         The augmented image, same shape as ``img``.
@@ -146,6 +246,12 @@ def apply_image_aug(img: torch.Tensor, aug: dict) -> torch.Tensor:
     x = img.reshape(-1, c, h, w).clone()
     n, dev = x.shape[0], x.device
 
+    # Background DR (route B) first, so the new scenery is part of the scene that
+    # the later geometric/photometric effects act on consistently.
+    if aug.get("background") and aug.get("background_dir"):
+        active = torch.rand(n, device=dev) < aug["background"]
+        if active.any():
+            x = _background_composite(x, active, aug["background_dir"])
     if aug.get("distortion"):
         k = (torch.rand(n, device=dev) * 2 - 1) * aug["distortion"]
         x = _barrel_distort(x, k)

@@ -50,6 +50,7 @@ nav:
   - Quick start: quickstart.md
   - Tutorial: tutorial.md
   - Setup:
+      - Install on any host: install.md
       - Local install: usage/local.md
       - Google Colab (CLI): usage/google_colab_cli.md
       - Google Colab (UI): usage/google_colab_ui.md

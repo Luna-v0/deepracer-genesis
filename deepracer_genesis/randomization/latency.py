@@ -34,7 +34,8 @@ class FrameLatency:
         drop: Per-env probability of repeating the previous emitted frame.
     """
 
-    def __init__(self, num_envs: int, latency: int, drop: float, device) -> None:
+    def __init__(self, num_envs: int, latency: int, drop: float,
+                 device: torch.device | str) -> None:
         """Configure the buffer.
 
         Args:
@@ -46,7 +47,6 @@ class FrameLatency:
         self.num_envs = int(num_envs)
         self.latency = max(0, int(latency))
         self.drop = float(drop)
-        self._device = device
         self._initialized = False
         self._hist: torch.Tensor | None = None   # (N, latency, C, H, W)
         self._last: torch.Tensor | None = None    # (N, C, H, W) last emitted
@@ -154,7 +154,7 @@ class CameraStall:
     """
 
     def __init__(self, num_envs: int, p_per_s: float, dur_lo: float,
-                dur_hi: float, dt: float, device) -> None:
+                dur_hi: float, dt: float, device: torch.device | str) -> None:
         """Configure the buffer.
 
         Args:
@@ -178,7 +178,6 @@ class CameraStall:
         self.dur_lo = float(dur_lo)
         self.dur_hi = float(dur_hi)
         self.dt = float(dt)
-        self._device = device
         # per-step probability of STARTING a stall, from the per-second rate
         self._p_step = 1.0 - math.exp(-self.p_per_s * self.dt)
         self._remaining = torch.zeros(self.num_envs, device=device)

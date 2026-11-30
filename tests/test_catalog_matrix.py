@@ -97,7 +97,10 @@ def test_image_leaves_match_camera_stage_fields():
     # pixel_noise/camera_jitter/camera_mount_height_m ride the same stage but
     # land in other cfg locations (vision.pixel_noise, rand.camera_*)
     fields -= {"pixel_noise", "camera_jitter", "camera_mount_height_m"}
-    assert _leaves("obs_dr.image_aug.") == fields
+    # background/background_dir ride the studies-side BackgroundDR stage
+    # (KIND obs_dr_background), not DomainRandomizationCamera
+    leaves = _leaves("obs_dr.image_aug.") - {"background", "background_dir"}
+    assert leaves == fields
 
 
 def test_image_leaves_are_consumed_by_the_runtime_source():
