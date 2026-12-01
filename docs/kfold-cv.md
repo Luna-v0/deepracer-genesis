@@ -94,6 +94,7 @@ sequence of categorical choices.
 
 ```python
 from deepracer_genesis.experiment import KFoldExperiment, HPOSearch, run
+from deepracer_genesis.randomization.spaces import FloatRange
 
 exp = KFoldExperiment(
     pool=usable_tracks,                      # reserved tracks already excluded

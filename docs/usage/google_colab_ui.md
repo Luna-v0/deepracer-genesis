@@ -32,7 +32,7 @@ re-plot. See [Tracks](../concepts/tracks.md) for the underlying geometry.
 
 ## HPO notebook
 
-`hpo_cnn.ipynb` mirrors `experiments/hpo_optuna.py` but searches CNN architecture
+`hpo_cnn.ipynb` mirrors `examples/hpo.py` but searches CNN architecture
 (channels, kernels, activation) for a camera policy, then visualizes parameter
 importances and the optimization history with matplotlib. See the
 [HPO guide](../guides/hpo.md) for the study/search-space mechanics.

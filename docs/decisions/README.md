@@ -1,8 +1,8 @@
 # Architecture decision records
 
 One numbered file per decision: `NNNN-short-title.md`. Write an ADR when choosing a
-pattern, adding a public interface, or picking a library. Link it from
-`PROJECT_MEMORY.md` under "Key decisions".
+pattern, adding a public interface, or picking a library. Link it from the pull
+request that lands it and from `docs/decisions/README.md`'s index (the nav).
 
 Each ADR has four sections:
 

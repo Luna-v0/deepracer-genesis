@@ -21,7 +21,8 @@ speed = min_speed + (actions[:, 1] + 1) * 0.5 * (max_speed - min_speed) # 0.1–
 
 Throttle is **unidirectional** (no reverse): `-1 → min_speed`, `+1 → max_speed`. A
 discrete `action_table` of `(steer, speed)` pairs is supported — a scalar action
-indexes it before mapping.
+indexes it before mapping. Building, validating, training and exporting a
+discrete table is covered in [Action space](action-space.md).
 
 ### Optional: the car's stock throttle curve
 

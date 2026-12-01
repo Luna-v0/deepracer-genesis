@@ -2,7 +2,7 @@
 
 HPO searches training hyperparameters with [Optuna](https://optuna.org/), reusing
 the same `Space` types that [domain randomization](../concepts/domain-randomization.md)
-uses. The reference study is `experiments/hpo_optuna.py`.
+uses. The working reference study is `examples/hpo.py`.
 
 > Mental model in one sentence: declare a `{name: Space}` search space, have each
 > trial `suggest()` a value into the `>>` chain, train from scratch in-process, and
@@ -77,7 +77,7 @@ underperforming trials mid-training via the `on_eval` callback.
 ```bash
 uv sync --extra hpo
 HPO_STEPS=5_000_000 HPO_EVAL_EVERY=500_000 HPO_TRIALS=20 \
-    uv run experiments/hpo_optuna.py
+    uv run examples/hpo.py
 ```
 
 The SQLite storage makes the study resumable and inspectable with Optuna's

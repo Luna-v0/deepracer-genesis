@@ -262,3 +262,37 @@ the car needs a `k0 ≈ 0.25` bias — see `train_night.bias_distortion` in the
 downstream studies repo for the in-process monkeypatch used so far, not
 wired into this library), and the steering lock/bias themselves (open:
 `car-radius`/`car-straight` runs).
+
+## Common random numbers: replaying the same episodes across arms
+
+Every per-episode draw above (spawn pose and direction, track-width scale,
+steering-asymmetry gains, actuation latency) normally comes from the shared
+global RNG. That makes an A/B "paired by seed" pair a *label*: the two arms
+diverge on the first policy draw and evaluate different episodes.
+
+`spec.crn = True` (or `run(..., crn=True)`) splits the streams instead:
+
+* `deepracer_genesis.crn` materializes, for a given seed, a **scenario bank** —
+  one entry per episode index holding `(track, waypoint, world pose, direction,
+  DR vector)`, drawn from `SeedSequence([version, seed, episode])`;
+* the env consumes its next entry on every reset (`env.attach_scenarios`), so
+  the n-th episode of an env is the same episode in every arm;
+* the bank is persisted beside the run as `scenarios_<seed>.json` and its
+  SHA-256 is recorded in `eval_record.json`'s `scenario_bank` block, so a past
+  comparison can be replayed and audited;
+* the policy keeps its own stream (rsl-rl: the global torch RNG; the categorical
+  trainer: `seeding.policy_generator`).
+
+Off by default, which leaves every existing run bit-identical.
+
+`scripts/crn_proof.py` measures the payoff on a real checkpoint: identical
+replay under one bank is bit-for-bit reproducible; 264 matched episodes of two
+controller arms replayed the identical bank entry 100% of the time; and for a
+comparable arm (`pid-soft`) the variance of the paired difference fell to
+**0.33×** the unpaired `Var(A)+Var(B)` (correlation 0.75), with the halt-episode
+overlap (Jaccard) doubling from 0.24 to 0.50. The limit is worth knowing: for
+the `none` vs `pid-both` contrast the arms fail on *different* scenarios
+(only one arm ever halts at 3 of 5 seeds, both arms on the same episodes at
+one, neither at one), so pairing removes nothing
+(variance ratio 0.94) — common random numbers remove scenario variance, not an
+arm × scenario interaction.

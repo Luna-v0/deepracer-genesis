@@ -30,3 +30,4 @@ stages  ──>>──▶  Pipeline.build()  ──▶  ExperimentSpec  ──�
 | [overrides](overrides.md) | `override()` for building spec variants. |
 | [report](report.md) | Aggregate runs into comparison tables (`load_records`, `spec_axes`, `grouped_rows`, `build_report`). |
 | [visualize](visualize.md) | `rollout_video`, `dr_preview_video`. |
+| [cv + HPO](../../kfold-cv.md) | `KFoldExperiment`, `HPOSearch`, `run_ablation` — K-fold CV over units plus Optuna selection, with a holdout read once after the config is frozen. |

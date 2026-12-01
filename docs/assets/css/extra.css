@@ -1,0 +1,250 @@
+/* DeepRacer-Genesis docs — theme overrides on top of Material for MkDocs.
+   Two jobs only: load the typefaces locally (no Google Fonts round-trip) and
+   give the reading column a usable scale for tables, code and long prose. */
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/inter.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/jetbrains-mono.woff2") format("woff2");
+}
+
+:root {
+  --md-text-font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    Helvetica, Arial, sans-serif;
+  --md-code-font: "JetBrains Mono", SFMono-Regular, Consolas, Menlo, monospace;
+  /* Slugbar/permalink glyphs are decorative: keep them quiet but not invisible. */
+  --dr-rule: var(--md-default-fg-color--lightest);
+}
+
+/* Slightly wider shell: the DR catalog and reward tables carry six columns. */
+.md-grid {
+  max-width: 64rem;
+}
+
+/* ── Type scale ─────────────────────────────────────────────────────────── */
+
+.md-typeset {
+  font-size: 0.85rem;
+  line-height: 1.65;
+}
+
+.md-typeset h1 {
+  font-size: 2.1em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--md-default-fg-color);
+  margin: 0 0 0.6em;
+}
+
+.md-typeset h2 {
+  font-size: 1.5em;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 1.8em 0 0.6em;
+  padding-bottom: 0.25em;
+  border-bottom: 0.05rem solid var(--dr-rule);
+}
+
+.md-typeset h3 {
+  font-size: 1.15em;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  margin: 1.5em 0 0.5em;
+}
+
+.md-typeset h4 {
+  font-size: 0.95em;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  margin: 1.3em 0 0.4em;
+}
+
+/* Headings sit tight against the previous block; prose gets the breathing room. */
+.md-typeset h2 + h3,
+.md-typeset h2 + p,
+.md-typeset h3 + p {
+  margin-top: 0.4em;
+}
+
+.md-typeset p,
+.md-typeset li {
+  line-height: 1.65;
+}
+
+.md-typeset ul,
+.md-typeset ol {
+  margin-left: 1.2em;
+}
+
+.md-typeset a {
+  text-decoration-thickness: 0.05em;
+  text-underline-offset: 0.15em;
+}
+
+/* ── Code ───────────────────────────────────────────────────────────────── */
+
+.md-typeset code {
+  font-size: 0.85em;
+  padding: 0.1em 0.3em;
+  border-radius: 0.15rem;
+  overflow-wrap: anywhere;
+}
+
+.md-typeset pre > code {
+  font-size: 0.82em;
+  line-height: 1.6;
+  padding: 0.7rem 0.9rem;
+  overflow-wrap: normal;
+}
+
+.md-typeset .highlight {
+  border-radius: 0.2rem;
+}
+
+.md-clipboard {
+  border-radius: 0.15rem;
+}
+
+/* ── Tables ─────────────────────────────────────────────────────────────── */
+
+/* Material bleeds tables ±0.8rem out of the measure; that clips the right
+   edge of wide tables against the TOC rail. Keep them in the column instead. */
+.md-typeset .md-typeset__scrollwrap {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.md-typeset table:not([class]) {
+  font-size: 0.78em;
+  border: 0.05rem solid var(--dr-rule);
+  border-radius: 0.2rem;
+  overflow: hidden;
+}
+
+.md-typeset table:not([class]) th {
+  background-color: var(--md-default-fg-color--lightest);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 0.5em 0.7em;
+  border-bottom: 0.05rem solid var(--dr-rule);
+  white-space: nowrap;
+}
+
+.md-typeset table:not([class]) td {
+  padding: 0.45em 0.7em;
+  border-top: 0.05rem solid var(--dr-rule);
+  vertical-align: top;
+}
+
+.md-typeset table:not([class]) tbody tr:nth-child(2n) {
+  background-color: var(--md-default-fg-color--lightest);
+}
+
+.md-typeset table:not([class]) tbody tr:hover {
+  background-color: var(--md-accent-fg-color--transparent);
+}
+
+.md-typeset table:not([class]) code {
+  font-size: 0.92em;
+  white-space: nowrap;
+}
+
+/* ── Admonitions ────────────────────────────────────────────────────────── */
+
+.md-typeset .admonition,
+.md-typeset details {
+  font-size: 0.78rem;
+  border-radius: 0.2rem;
+  border-width: 0;
+  border-left-width: 0.2rem;
+  box-shadow: none;
+}
+
+.md-typeset .admonition-title,
+.md-typeset summary {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+/* ── Figures ────────────────────────────────────────────────────────────── */
+
+.md-typeset img {
+  border-radius: 0.2rem;
+}
+
+.md-typeset p > img,
+.md-typeset figure img {
+  box-shadow: 0 0.1rem 0.4rem rgba(0, 0, 0, 0.25);
+}
+
+.md-typeset table:not([class]) img {
+  box-shadow: none;
+  border-radius: 0.1rem;
+}
+
+/* ── Navigation ─────────────────────────────────────────────────────────── */
+
+/* Collapsible groups read as headings, not as links, until hovered. */
+.md-nav__item--nested > .md-nav__link,
+.md-nav__item--section > .md-nav__link {
+  font-weight: 600;
+  color: var(--md-default-fg-color);
+}
+
+.md-nav__item--nested > .md-nav__link:is(:hover, :focus),
+.md-nav__item--section > .md-nav__link:is(:hover, :focus) {
+  color: var(--md-accent-fg-color);
+}
+
+.md-nav--primary .md-nav__item:not(.md-nav__item--nested) > .md-nav__link {
+  font-weight: 400;
+}
+
+.md-nav--primary .md-nav__link--active {
+  font-weight: 600;
+}
+
+.md-nav__title {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+/* TOC: quieter than the page, with a rail that shows where you are. */
+.md-nav--secondary .md-nav__link {
+  font-size: 0.68rem;
+  line-height: 1.4;
+}
+
+.md-nav--secondary > .md-nav__list {
+  border-left: 0.05rem solid var(--dr-rule);
+}
+
+.md-nav--secondary .md-nav__link--active {
+  color: var(--md-accent-fg-color);
+  font-weight: 600;
+}
+
+.md-nav--secondary .md-nav__item > .md-nav__link {
+  padding-left: 0.6rem;
+}
+
+/* ── Header / footer ────────────────────────────────────────────────────── */
+
+.md-header__topic:first-child {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.md-footer-meta {
+  font-size: 0.65rem;
+}

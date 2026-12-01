@@ -28,6 +28,11 @@ its exact layout. That is what makes the comparison possible: swap where the
 seven numbers come from (and so the error channels derived from them), change
 nothing else.
 
+The `FrozenCNNToFeatureVector` encoder stage is **not on the rsl-rl backend**:
+a spec that uses it validates, but `run()` raises a `SpecError` instead of
+silently training without the frozen CNN. The perception loop above is the
+supported path.
+
 ## Where the code lives
 
 Library code, importable and tested, in `deepracer_genesis.perception` (see the

@@ -23,7 +23,7 @@ experiment before the next one makes it harder:
 
 1. **[Quick start](quickstart.md)** — install, train a state-vector policy
    in ~90 seconds, watch it drive. This is the "everything works" baseline:
-   feature-vector PPO completes 100% of laps.
+   feature-vector PPO completes ~99% of laps (one baseline record: 98.7%).
 2. **[Tutorial](tutorial.md)** — the experiment idiom in full: stages, the
    `>>` DSL, specs, run directories, evaluation records.
 3. **See before you train** — cameras change everything:

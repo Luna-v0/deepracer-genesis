@@ -48,7 +48,7 @@ tensorboard --logdir runs/
 from deepracer_genesis.experiment.visualize import rollout_video
 from experiments.my_first import MyFirst
 rollout_video(MyFirst)                          # bird's-eye mp4 in the run dir
-rollout_video(MyFirst, tracks=("Monaco",))      # same policy, unseen track
+rollout_video(MyFirst, track="Monaco")          # same policy, unseen track
 ```
 
 ## 4. Get more tracks / draw your own
@@ -110,7 +110,7 @@ of one env with the same `episode` id.
 
 ```python
 from deepracer_genesis.experiment import run, build
-from deepracer_genesis.experiment.ablation import override
+from deepracer_genesis.experiment.overrides import override
 from experiments.my_first import MyFirst
 
 base = build(MyFirst)                            # a frozen ExperimentSpec
@@ -124,9 +124,11 @@ build_report("runs")                            # runs/report.md aggregate table
 Variants are plain comprehensions over `override(spec, "dotted.path", value)`
 (automatic `sweep`/`grid`/`seeds` generators were removed — build the list yourself).
 
-Hyperparameter optimization with pruning: `uv run experiments/hpo_optuna.py`
+Hyperparameter optimization with pruning: `uv run examples/hpo.py`
 (TPE + Hyperband over lr/entropy/epochs/clip; trials run in-process; the
-trainer's periodic evals are the pruning signal). For the CNN-architecture
+trainer's periodic evals are the pruning signal). For a K-fold study whose
+folds split tracks and whose holdout is read once, after the config is frozen,
+see [`kfold-cv.md`](kfold-cv.md). For the CNN-architecture
 search (kernels/channels/head + lr/entropy), open `notebooks/hpo_cnn.ipynb`.
 
 ## 8. Experiment tracking

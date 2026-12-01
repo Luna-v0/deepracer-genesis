@@ -1,10 +1,18 @@
 site_name: DeepRacer-Genesis
 site_description: AWS DeepRacer RL on Genesis — GPU-batched physics, rsl-rl, config-as-code experiments
+site_url: https://luna-v0.github.io/deepracer-genesis/
 repo_url: https://github.com/Luna-v0/deepracer-genesis
 repo_name: Luna-v0/deepracer-genesis
+copyright: DeepRacer-Genesis is an independent project — not affiliated with, or endorsed by, Amazon Web Services.
 
 theme:
   name: material
+  language: en
+  logo: assets/brand/logo.svg
+  favicon: assets/brand/favicon.svg
+  # Typefaces are self-hosted in docs/assets/fonts (see docs/assets/css/extra.css),
+  # so the build and the offline reading experience need no Google Fonts round-trip.
+  font: false
   palette:
     - scheme: slate
       primary: deep purple
@@ -19,20 +27,48 @@ theme:
         icon: material/weather-sunny
         name: Dark mode
   features:
-    - navigation.sections
+    # navigation.sections is deliberately NOT used: with ~60 pages it renders every
+    # group permanently expanded (a 1400px sidebar scroll). Collapsible groups keep
+    # the tree at one screen and open only the branch you are reading.
+    - navigation.instant
+    - navigation.tracking
+    - navigation.indexes
     - navigation.top
+    - navigation.footer
+    - toc.follow
+    - search.suggest
+    - search.highlight
     - content.code.copy
     - content.code.annotate
+    - content.code.select
+    - content.tabs.link
+
+extra_css:
+  - assets/css/extra.css
 
 markdown_extensions:
   - admonition
+  - attr_list
+  - md_in_html
+  - def_list
+  - footnotes
+  - tables
   - pymdownx.details
   - pymdownx.superfences
-  - pymdownx.highlight
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+  - pymdownx.inlinehilite
   - pymdownx.snippets
-  - tables
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
   - toc:
       permalink: true
+      permalink_title: Link to this section
+      toc_depth: 3
+      title: On this page
 
 plugins:
   - search
@@ -44,6 +80,12 @@ plugins:
             docstring_style: google
             show_source: true
             members_order: source
+            # This repo documents Args/Returns as "name: meaning" (see
+            # .cursor/rules/python-config-and-docstrings.mdc), so griffe's
+            # missing-type lint fires on every unannotated hook parameter.
+            # Keep the other docstring checks (unknown params etc.) enabled.
+            docstring_options:
+              warn_missing_types: false
 
 nav:
   - Home: index.md
@@ -54,10 +96,6 @@ nav:
       - Local install: usage/local.md
       - Google Colab (CLI): usage/google_colab_cli.md
       - Google Colab (UI): usage/google_colab_ui.md
-  - Reference:
-      - Reward parameters: reference/reward-parameters.md
-      - DR catalog: reference/dr-catalog.md
-      - Car calibration: reference/calibration.md
   - Concepts:
       - Architecture (how it's wired): concepts/architecture.md
       - Experiments & the >> DSL: concepts/experiments.md
@@ -68,13 +106,21 @@ nav:
       - Perception (camera-driven state): concepts/perception.md
       - Tracks: concepts/tracks.md
       - Rewards & actions: concepts/rewards-actions.md
+      - Action space (continuous vs discrete): concepts/action-space.md
   - Guides:
       - Custom algorithms: guides/custom-algorithms.md
       - Dataset collection: guides/datasets.md
       - DR editor: guides/dr-editor.md
       - Track zoo: guides/track-zoo.md
       - HPO: guides/hpo.md
+      - K-fold CV + HPO: kfold-cv.md
       - Deployment (ONNX): guides/deployment.md
+      - Sim-to-sim and onto the car: guides/sim-to-sim.md
+  - Reference:
+      - Reward parameters: reference/reward-parameters.md
+      - DR catalog: reference/dr-catalog.md
+      - Car calibration: reference/calibration.md
+      - Output control: reference/control.md
   - API:
       - experiment:
           - Overview: api/experiment/index.md
@@ -87,6 +133,12 @@ nav:
           - overrides: api/experiment/overrides.md
           - report: api/experiment/report.md
           - visualize: api/experiment/visualize.md
+      - analysis:
+          - Overview: api/analysis/index.md
+          - stats (rliable): api/analysis/stats.md
+          - anchors (versioned): api/analysis/anchors.md
+          - tbdash (TensorBoard): api/analysis/tbdash.md
+      - dash (Gradio): api/dash.md
       - algorithms: api/algorithms.md
       - agents: api/agents.md
       - datasets: api/datasets.md
@@ -94,3 +146,11 @@ nav:
       - envs: api/envs.md
       - perception: api/perception.md
       - tools: api/tools.md
+  - Decisions:
+      - Overview: decisions/README.md
+      - 0001 Perception split: decisions/0001-perception-library-in-package-drivers-in-experiments.md
+      - 0002 Monolithic rewards: decisions/0002-first-class-monolithic-rewards.md
+      - 0003 Arclength lookahead: decisions/0003-arclength-lookahead.md
+      - 0004 Run artifact retention: decisions/0004-run-artifact-retention.md
+      - 0005 Control timing and latency: decisions/0005-control-timing-and-actuation-latency.md
+  - Ecosystem: ecosystem.md
