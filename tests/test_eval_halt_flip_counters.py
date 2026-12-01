@@ -297,3 +297,99 @@ def test_evaluate_policy_forwards_the_flipped_stream():
     # both episodes finished their lap and ended by a halt: the post-lap
     # halts lower the clean rate to 0.0 while completion_rate stays 1.0
     assert m["clean_completion_rate"] == 0.0
+
+
+# ------------------------------------------- visualize.rollout_video wiring
+
+def test_rollout_video_forwards_the_flipped_stream(monkeypatch, tmp_path,
+                                                   capsys):
+    """rollout_video must hand sim.step_info["flipped"] to aggregate_episodes.
+
+    A fake nominal sim (no genesis, CPU) ends env 0 by a flip and env 1 by
+    an off-track halt on the first step only. With the flipped stream
+    omitted the printed counters stay at zero; threaded through, the same
+    rollout reports halts=2 and flips=1.
+    """
+    from deepracer_genesis.experiment import builder, evaluator, visualize
+
+    class _Spec:
+        class env:
+            tracks = ("fake",)
+
+        def run_dir(self, root):
+            return str(tmp_path)
+
+        def validate(self):
+            pass
+
+    class _Track:
+        total_len_env = torch.tensor([L, L])
+
+    class _Sim:
+        num_envs = 2
+        device = torch.device("cpu")
+        dt = 0.02
+        vision = False
+        track = _Track()
+
+        def __init__(self):
+            self.t = 0
+
+        def reset_idx(self, ids):
+            pass
+
+        def _post_physics(self, ids=None):
+            pass
+
+        def get_observations(self):
+            return torch.zeros(2)
+
+        def step(self, action):
+            self.t += 1
+            end = self.t == 1
+            self.step_info = {
+                "progress_delta": torch.tensor([L, L]) if end else torch.zeros(2),
+                "offtrack": torch.tensor([False, end]),
+                "flipped": torch.tensor([end, False]),
+            }
+            return (torch.zeros(2), torch.zeros(2),
+                    torch.tensor([end, end]), {})
+
+        def render_spectator(self):
+            return torch.zeros(2, 2, 3, dtype=torch.uint8)
+
+    class _Builder:
+        def __init__(self, spec):
+            self.spec = spec
+
+        def sim(self, extra_cfg=None):
+            return _Sim()
+
+    captured: dict = {}
+    real_aggregate = evaluator.aggregate_episodes
+
+    def _spy(**kwargs):
+        metric = real_aggregate(**kwargs)
+        captured.update(metric)
+        captured["kwargs"] = sorted(kwargs)
+        return metric
+
+    ckpt = tmp_path / "model.pt"
+    ckpt.write_bytes(b"")
+    monkeypatch.setattr(visualize, "build", lambda target, **kw: _Spec())
+    monkeypatch.setattr(visualize, "replace", lambda spec, **kw: spec)
+    monkeypatch.setattr(visualize, "_rsl_actor",
+                        lambda spec, path, sim: (lambda td: {"action": td}))
+    monkeypatch.setattr(builder, "Builder", _Builder)
+    monkeypatch.setattr(evaluator, "aggregate_episodes", _spy)
+
+    import imageio.v2 as imageio
+    monkeypatch.setattr(imageio, "mimsave", lambda *a, **k: None)
+
+    visualize.rollout_video("fake", root=str(tmp_path), ckpt=str(ckpt),
+                            steps=2)
+    printed = capsys.readouterr().out
+    assert "flips=1" in printed and "flip_rate=0.5" in printed
+    assert "flipped" in captured["kwargs"]     # the stream reached the counters
+    assert captured["halts"] == 2              # flip OR halt at done
+    assert captured["flips"] == 1
