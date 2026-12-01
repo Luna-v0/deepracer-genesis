@@ -1,7 +1,7 @@
 # Playbook: Debug (fix a defect / crash / unexpected behavior)
 
-Use when something is broken, crashing, or behaving unexpectedly. Layers on top of the
-universal standards and loop in the workspace `CLAUDE.md` (the repo's parent folder).
+Use when something is broken, crashing, or behaving unexpectedly. Follow the repo
+conventions in `CLAUDE.md`.
 
 ## Standard defect
 - **Reproduce first.** Write a FAILING test that captures the bug before fixing. That
@@ -43,6 +43,7 @@ the whole question. Run a real SOAK run and check health at and beyond the mark.
   - memory climbing steadily → leak.
   - NaN/inf in metrics → numerical blowup.
 - **Turn it into a fix.** Write the failure mode, the exit code/traceback, the memory
-  trend, and the step/time of last progress into the run status and `PROJECT_MEMORY.md`.
+  trend, and the step/time of last progress into the run status, the PR description
+  and an ADR if the diagnosis changes direction.
   Then reproduce it as small and fast as you can (a shorter run, a tighter seed, or a
   targeted test that forces the same condition) and proceed as a standard defect above.

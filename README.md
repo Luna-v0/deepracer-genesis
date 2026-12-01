@@ -1,10 +1,34 @@
 # deepracer-genesis
 
-**New here? Start with [TUTORIAL.md](TUTORIAL.md).** The full manual (concepts,
-guides, API reference) is the mkdocs site under [`docs/`](docs/) — `uv run mkdocs serve`.
+![Madrona renderer looks next to Nyx and real onboard frames](docs/assets/renderers/madrona_looks_sheet.png)
 
-AWS DeepRacer RL environment ported from ROS/Gazebo to [Genesis](https://github.com/Genesis-Embodied-AI/Genesis) —
-ROS-free, GPU-batched, vision-based, trained with rsl-rl-lib PPO.
+**AWS DeepRacer's reinforcement-learning environment, rebuilt on
+[Genesis](https://github.com/Genesis-Embodied-AI/Genesis): ROS-free,
+GPU-batched physics, camera or state-vector observations, rsl-rl PPO, and an
+ONNX path back onto the physical car.**
+
+It is for RL researchers and engineers who want to train and evaluate many
+DeepRacer-style policies in parallel on one GPU, and for DeepRacer owners who
+want a policy they can export and drive.
+
+**One command to start** (fresh Linux host, Colab, or rented GPU):
+
+```bash
+sh scripts/host_bootstrap.sh --python 3.12 --extras vision
+```
+
+**Five-line quickstart** (after the bootstrap above):
+
+```bash
+. .host-venv/bin/activate                                              # 1. use the bootstrapped venv
+python -m deepracer_genesis.experiment examples.feature_vector:FeatureCpu --steps 200000  # 2. train
+tensorboard --logdir runs                                              # 3. watch it learn
+python -m deepracer_genesis.experiment --report                        # 4. compare runs
+python -m deepracer_genesis.experiment examples.feature_vector:FeatureCpu --set seed=1    # 5. second seed
+```
+
+The full manual (concepts, guides, API reference) is the mkdocs site under
+[`docs/`](docs/) — `uv run --extra docs mkdocs serve`.
 
 - Car URDF + track meshes + waypoint routes reused from the original
   [aws-deepracer-community/deepracer-simapp](https://github.com/aws-deepracer-community/deepracer-simapp)
@@ -76,6 +100,29 @@ and the CPU rasterizer path run without one. Madrona's device heap is
 pre-sized to 1 GiB on init so a shared GPU (e.g. with an LLM resident)
 doesn't kill the process; override via `MADRONA_MWGPU_DEVICE_HEAP_SIZE`.
 (Historical CUDA-13 / gs-madrona 0.0.7 linking fix: `scripts/fix_madrona_cuda13.sh`.)
+
+## What this is not
+
+The honest ledger behind the pitch — the failure modes are part of the result:
+
+- **Not a car-ready camera policy.** On the physical car, **0 of 79 scored lap
+  attempts completed a lap**. The ONNX pipeline exists and is tested; driving
+  the car reliably is unsolved.
+- **Not reliable camera-PPO training.** Camera PPO learned to drive in **2 of
+  69 trainings**; most runs stalled at low or zero completion. Feature-vector
+  PPO is the dependable path (the baseline records complete ~98.7% of laps),
+  which is exactly the privileged modality the car cannot observe.
+- **Not a complete deployment backend.** Only continuous Gaussian policies
+  train on the rsl-rl backend. The **frozen-CNN export path is not on it**, and
+  neither are discrete action tables or PPO-Lagrangian / cost specs —
+  `run()` raises a clear `SpecError` for each instead of pretending.
+- **Not a measured Gazebo comparison.** The Gazebo baseline in the throughput
+  table is **cited, not measured** (ROS-mediated, ~15–60 steps/s from the
+  literature). The Madrona, Nyx and rasterizer rows are measured on this
+  stack; the Gazebo row is context only.
+
+If those limits matter for your use, the repo's run records under `runs/` are
+the evidence, not this paragraph.
 
 ## Google Colab
 

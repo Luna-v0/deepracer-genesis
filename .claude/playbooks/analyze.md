@@ -1,9 +1,8 @@
 # Playbook: Analyze (investigate / measure / analyze)
 
 Use for investigation and measurement — RL results, simulator behavior, profiling,
-data analysis. Often not "RL code" per se, but still a coding-and-testing task. Layers
-on top of the universal standards and loop in the workspace `CLAUDE.md` (the repo's
-parent folder).
+data analysis. Often not "RL code" per se, but still a coding-and-testing task.
+Follow the repo conventions in `CLAUDE.md`.
 
 - **Frame the question first.** State what you're trying to learn and what output
   answers it (a number, a plot, a table, a decision) before you start.
@@ -17,5 +16,5 @@ parent folder).
   develop task.
 - **Report honestly.** State findings in your own words with the numbers that support
   them; note assumptions, sample sizes, and uncertainty; don't overclaim.
-- **Record outcomes.** Write conclusions and any resulting decisions into
-  `PROJECT_MEMORY.md`, and an ADR if the analysis changes direction.
+- **Record outcomes.** Write conclusions and any resulting decisions into the PR
+  description and an ADR under `docs/decisions/` if the analysis changes direction.

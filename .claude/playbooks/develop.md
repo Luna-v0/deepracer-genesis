@@ -1,8 +1,7 @@
 # Playbook: Develop (build something new)
 
 Use when adding new functionality — orchestrator features, simulator capabilities,
-analysis tooling, or shared utilities. Layers on top of the universal standards and
-loop in the workspace `CLAUDE.md` (the repo's parent folder).
+analysis tooling, or shared utilities. Follow the repo conventions in `CLAUDE.md`.
 
 - **Nail the contract first.** Confirm the requirement and the interface before coding.
   If the shape isn't obvious, define the port/`Protocol` first and put it in the plan;
