@@ -395,7 +395,8 @@ def _log_eval_figures(runner, parquet_path: str, frames: int,
 
 
 def _eval(sim: DeepRacerEnv, policy: Callable[[TensorDict], torch.Tensor],
-          telemetry: str | None = None, telemetry_envs: int | None = None) -> dict:
+          telemetry: str | None = None, telemetry_envs: int | None = None,
+          scenarios=None) -> dict:
     """Run the eval rollout under inference_mode (rsl-rl taints sim buffers).
 
     Args:
@@ -404,6 +405,8 @@ def _eval(sim: DeepRacerEnv, policy: Callable[[TensorDict], torch.Tensor],
         telemetry: Optional parquet path for per-step trajectory telemetry
             (see ``analysis.telemetry``).
         telemetry_envs: Envs recorded in that telemetry (None = all).
+        scenarios: Optional CRN scenario bank to replay from ordinal 0; None
+            leaves the eval on the sim's own RNG path.
 
     Returns:
         The aggregated eval metrics.
@@ -412,7 +415,8 @@ def _eval(sim: DeepRacerEnv, policy: Callable[[TensorDict], torch.Tensor],
     # mutable buffers as inference tensors; eval must too, to update them in place.
     with torch.inference_mode():
         return evaluate_policy(sim, _RslActor(policy), telemetry=telemetry,
-                               telemetry_envs=telemetry_envs)
+                               telemetry_envs=telemetry_envs,
+                               scenarios=scenarios)
 
 
 #: rsl-rl's interval checkpoints (``model_<iter>.pt``); never our named ones
@@ -568,7 +572,10 @@ def _holdout_eval(spec: ExperimentSpec, policy: Callable[[TensorDict], torch.Ten
                 _RslActor(policy), spec.eval.real_tracks,
                 sim_factory=lambda t: build_single_track_sim(
                     spec, t, spec.eval.eval_num_envs, view=view),
-                telemetry_dir=os.path.join(run_dir, "telemetry"))
+                telemetry_dir=os.path.join(run_dir, "telemetry"),
+                scenarios_seed=(spec.seed if spec.crn else None),
+                scenario_episodes=spec.crn_episodes,
+                scenario_dir=run_dir)
         for track in spec.eval.real_tracks:
             _log_eval_figures(
                 runner, _telemetry_path(run_dir, f"holdout_{track}.parquet"),
@@ -678,6 +685,21 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     device = str(sim.device)
     run_dir = spec.run_dir(root)
     os.makedirs(run_dir, exist_ok=True)
+    # CRN: build and persist the scenario bank BEFORE training, then attach it
+    # so training resets and every eval replay the same episode list. Empty
+    # (None) on the default path, which leaves the RNG draws untouched.
+    crn_bank = None
+    crn_meta: dict = {}
+    if spec.crn:
+        from ..crn import BANK_FILENAME, SCHEMA_VERSION, build_scenario_bank
+        crn_bank = build_scenario_bank(
+            spec.seed, max(int(spec.crn_episodes), int(spec.env.num_envs)), sim)
+        path = os.path.join(run_dir, BANK_FILENAME.format(seed=spec.seed))
+        crn_bank.save(path)
+        sim.attach_scenarios(crn_bank)
+        crn_meta = {"hash": crn_bank.digest(), "path": os.path.abspath(path),
+                    "episodes": crn_bank.episodes, "version": SCHEMA_VERSION}
+        print(f"[rsl] CRN bank {crn_bank.episodes} eps hash={crn_meta['hash'][:12]}")
     tracker = _MlflowTracker(spec, run_dir)
 
     train_cfg = spec_to_train_cfg(spec)
@@ -715,7 +737,8 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
             policy = runner.get_inference_policy(device=device)
             tel = _telemetry_path(run_dir, f"eval_{frames:010d}.parquet")
             metrics = _eval(sim, policy, telemetry=tel,
-                            telemetry_envs=spec.eval.telemetry_envs)
+                            telemetry_envs=spec.eval.telemetry_envs,
+                            scenarios=crn_bank)
             _log_eval_figures(runner, tel, frames)
             tracker.log_eval(frames, metrics)
             eval_history.append({"frames": frames, **metrics})
@@ -735,7 +758,7 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     frames = done_iters * per_iter
     policy = runner.get_inference_policy(device=device)
     tel = _telemetry_path(run_dir, "final.parquet")
-    metrics = _eval(sim, policy, telemetry=tel)
+    metrics = _eval(sim, policy, telemetry=tel, scenarios=crn_bank)
     _log_eval_figures(runner, tel, frames)
     keeper.observe(runner, frames, metrics)
     ckpt = os.path.join(run_dir, "model.pt")
@@ -898,7 +921,7 @@ def run_distill(
             PPO checkpoint (teacher only) to start from.
         early_stop: optional plateau config (see :func:`run_rsl`); breaks
             gracefully on plateau, then runs the normal final eval + holdout.
-        **distill_kwargs: Forwarded to :func:`distill_train_cfg`.
+        **distill_kwargs (Any): Forwarded to :func:`distill_train_cfg`.
 
     Returns:
         The trained run's EvalRecord (``train.backend == "rsl_rl.distill"``).
@@ -920,6 +943,8 @@ def run_distill(
     device = str(sim.device)
     run_dir = spec.run_dir(root)
     os.makedirs(run_dir, exist_ok=True)
+    # CRN is wired for the PPO path only; distillation keeps the RNG draws.
+    crn_bank = None
     tracker = _MlflowTracker(spec, run_dir)
 
     train_cfg = distill_train_cfg(spec, **distill_kwargs)
@@ -975,7 +1000,8 @@ def run_distill(
             policy = runner.get_inference_policy(device=device)
             tel = _telemetry_path(run_dir, f"eval_{frames:010d}.parquet")
             metrics = _eval(sim, policy, telemetry=tel,
-                            telemetry_envs=spec.eval.telemetry_envs)
+                            telemetry_envs=spec.eval.telemetry_envs,
+                            scenarios=crn_bank)
             _log_eval_figures(runner, tel, frames)
             tracker.log_eval(frames, metrics)
             eval_history.append({"frames": frames, **metrics})
@@ -995,7 +1021,7 @@ def run_distill(
     frames = done_iters * per_iter
     policy = runner.get_inference_policy(device=device)
     tel = _telemetry_path(run_dir, "final.parquet")
-    metrics = _eval(sim, policy, telemetry=tel)
+    metrics = _eval(sim, policy, telemetry=tel, scenarios=crn_bank)
     _log_eval_figures(runner, tel, frames)
     keeper.observe(runner, frames, metrics)
     ckpt = os.path.join(run_dir, "model.pt")

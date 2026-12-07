@@ -155,6 +155,70 @@ def test_negative_gain_is_rejected():
         _ctl(speed={"kp": -0.1})
 
 
+def test_speed_integral_modes_full_window_and_off():
+    cmd = torch.tensor([[0.0, 0.2]] * 1)
+    c_full = _ctl(speed={"kp": 0.0, "ki": 0.4, "kd": 0.0, "rate_mps2": 100.0,
+                         "integral_mode": "full"},
+                  action_dr={"throttle_scale": 1.0, "throttle_deadband": 0.0},
+                  n=1)
+    c_win = _ctl(speed={"kp": 0.0, "ki": 0.4, "kd": 0.0, "rate_mps2": 100.0,
+                        "integral_mode": "window", "integral_tau_s": 0.267},
+                 action_dr={"throttle_scale": 1.0, "throttle_deadband": 0.0},
+                 n=1)
+    c_off = _ctl(speed={"kp": 0.0, "ki": 0.4, "kd": 0.0, "rate_mps2": 100.0,
+                        "integral_mode": "off"},
+                 action_dr={"throttle_scale": 1.0, "throttle_deadband": 0.0},
+                 n=1)
+    # Apply constant positive error for 20 steps, then zero error for 20 steps
+    for _ in range(20):
+        c_full(cmd, _state(n=1, v=0.5))
+        c_win(cmd, _state(n=1, v=0.5))
+        c_off(cmd, _state(n=1, v=0.5))
+    assert float(c_off.i_speed[0]) == 0.0
+    assert 0.0 < float(c_win.i_speed[0]) < float(c_full.i_speed[0])
+    i_win_peak = float(c_win.i_speed[0])
+    i_full_peak = float(c_full.i_speed[0])
+    v_ref = float(c_full.v_ref[0])
+    # Zero error: full holds its integral; window decays exponentially
+    for _ in range(20):
+        c_full(cmd, _state(n=1, v=v_ref))
+        c_win(cmd, _state(n=1, v=v_ref))
+        c_off(cmd, _state(n=1, v=v_ref))
+    assert float(c_off.i_speed[0]) == 0.0
+    assert float(c_full.i_speed[0]) == pytest.approx(i_full_peak, abs=1e-5)
+    alpha = 0.02 / 0.267
+    assert float(c_win.i_speed[0]) == pytest.approx(
+        i_win_peak * ((1.0 - alpha) ** 20), rel=1e-4)
+
+
+def test_steer_integral_modes_window_and_off():
+    cmd = torch.zeros(1, 2)
+    c_win = _ctl(steer={"kp": 0.0, "ki": 0.6, "kd": 0.0, "ff_gain": 0.0,
+                        "integral_mode": "window", "integral_tau_s": 0.267},
+                 n=1)
+    c_off = _ctl(steer={"kp": 0.8, "ki": 0.6, "kd": 0.2, "ff_gain": 0.0,
+                        "integral_mode": "off"},
+                 n=1)
+    for _ in range(10):
+        c_win(cmd, _state(n=1, lateral=0.1))
+        c_off(cmd, _state(n=1, lateral=0.1))
+    assert float(c_off.i_steer[0]) == 0.0
+    peak = float(c_win.i_steer[0])
+    assert peak < 0.0
+    c_win(cmd, _state(n=1, lateral=0.0))
+    alpha = 0.02 / 0.267
+    assert float(c_win.i_steer[0]) == pytest.approx(peak * (1.0 - alpha), rel=1e-4)
+
+
+def test_invalid_integral_mode_and_tau_are_rejected():
+    with pytest.raises(ValueError, match="integral_mode"):
+        _ctl(speed={"integral_mode": "leaky"})
+    with pytest.raises(ValueError, match="integral_tau_s"):
+        _ctl(speed={"integral_tau_s": 0.0})
+    with pytest.raises(ValueError, match=">= 0"):
+        _ctl(speed={"integral_tau_s": -0.5})
+
+
 def test_reset_clears_the_accumulators():
     c = _ctl(steer={}, speed={})
     cmd = torch.tensor([[0.5, 0.5]] * 3)
@@ -252,6 +316,52 @@ def test_integrators_reset_when_an_episode_ends():
     assert torch.all(sim.control.i_speed == 0)
 
 
+def test_live_throttle_scale_does_not_under_command_after_scale_change():
+    """Controller built at scale 1.0 follows env acting at scale 0.5."""
+    from deepracer_genesis.envs import mdp
+
+    pipeline = (
+        FeatureEnvironment(num_envs=4, backend="cpu",
+                           tracks=("reinvent_base",), random_start=False)
+        >> VectorPolicy() >> PPO()
+        >> DomainRandomizationActions(throttle_scale=1.0, throttle_deadband=0.0)
+        >> OutputControl(speed={"kp": 0.6, "ki": 0.4, "kd": 0.0, "rate_mps2": 100.0})
+    )
+    torch.manual_seed(0)
+    sim = Builder(pipeline.build(seed=0)).sim()
+    assert sim.control.throttle_scale == pytest.approx(1.0)
+
+    # Env now acts at scale 0.5 (live action_dr mutation after __init__)
+    sim.action_dr["throttle_scale"] = 0.5
+    assert sim.control.throttle_scale == pytest.approx(0.5)
+
+    cmd = torch.tensor([[0.0, 0.0]] * 4)
+    errs = []
+    for _ in range(5):
+        sim.step(cmd)
+        _, applied_speed = mdp.map_command(sim, sim.applied_actions)
+        errs.append((applied_speed.reshape(-1) - sim.control.u_speed).abs().max().item())
+    # Applied speed from mdp.map_command matches controller's target u_speed
+    assert max(errs) < 1e-4
+
+
+def test_controller_accepts_scalar_action_dr_and_tensor_scale():
+    c_scalar = OutputController(
+        {"speed": {}}, action_cfg=CAPS, action_dr=0.45,
+        num_envs=2, dt=0.02, device=torch.device("cpu"))
+    assert c_scalar.throttle_scale == pytest.approx(0.45)
+
+    live_dr = {"throttle_scale": torch.tensor([1.0, 0.5]), "throttle_deadband": 0.0}
+    c_tensor = OutputController(
+        {"speed": {"kp": 0.0, "ki": 0.0, "rate_mps2": 100.0}},
+        action_cfg=CAPS, action_dr=live_dr,
+        num_envs=2, dt=0.02, device=torch.device("cpu"))
+    cmd = torch.tensor([[0.0, 0.0], [0.0, 0.0]])
+    out = c_tensor(cmd, _state(n=2, v=1.0))
+    # Identity feedforward should invert back to the same action on both scales
+    assert torch.allclose(out[:, 1], cmd[:, 1], atol=1e-5)
+
+
 def test_telemetry_records_the_divergence_only_with_a_controller():
     a = torch.tensor([[0.3, 0.4]] * 4)
     out = {}
@@ -271,3 +381,33 @@ def test_telemetry_records_the_divergence_only_with_a_controller():
     assert list(off.columns) == list(COLUMNS)
     assert (on["cmd_steer"] - on["steer"]).abs().max() > 1e-4
     assert on["pid_u_speed"].notna().all()
+    for col in ("pid_v_ref", "pid_d_speed", "pid_d_steer", "pid_ff_steer"):
+        assert col in on.columns
+        assert on[col].notna().all()
+
+
+def test_observe_state_appends_controller_channels_and_preserves_default():
+    base_spec = (_pipeline() >> OutputControl(speed={})).build(seed=0)
+    obs_spec = (_pipeline() >> OutputControl(speed={}, observe_state=True)).build(seed=0)
+    assert base_spec.id() != obs_spec.id()
+    assert "observe_state" not in Builder(base_spec).sim_cfg()["control"]
+    assert Builder(obs_spec).sim_cfg()["control"]["observe_state"] is True
+
+    sim_base = Builder(base_spec).sim()
+    sim_obs = Builder(obs_spec).sim()
+    assert sim_obs.num_state_obs == sim_base.num_state_obs + 3
+
+    a = torch.tensor([[0.0, 0.5]] * 4)
+    obs, _, _, _ = sim_obs.step(a)
+    state = obs["state"]
+    assert state.shape == (4, sim_base.num_state_obs + 3)
+    tail = state[:, -3:]
+    expected = sim_obs.control.obs_state(sim_obs.v_forward)
+    assert torch.allclose(tail, expected, atol=1e-6)
+    assert torch.any(tail[:, 2] > 0.0)   # v_ref / max_speed is positive
+
+    with pytest.raises(ValueError, match="observe_state"):
+        OutputController(
+            {"speed": {}, "observe_state": "yes"},
+            action_cfg=CAPS, action_dr={}, num_envs=2, dt=0.02,
+            device=torch.device("cpu"))

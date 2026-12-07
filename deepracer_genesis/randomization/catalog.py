@@ -86,7 +86,7 @@ CATALOG: list[Knob] = [
          ("v_forward",), group="dynamics"),
     Knob("armature", FloatRange(0.0, 0.01), "physics", "rand.armature_range",
          ("v_forward", "yaw_rate"), group="dynamics"),
-    # ---- geometry (applied in the rulebook, feature mode only) ----
+    # ---- geometry (applied in the rulebook / spawn per episode) ----
     Knob("track_width_scale", FloatRange(0.9, 1.15), "geometry", "rand.track_width_scale",
          ("off_track", "lateral", "half_width"),
          "per-episode scale on rulebook half-width; feature mode only (the "
@@ -94,6 +94,25 @@ CATALOG: list[Knob] = [
          "contradicts the rules). Visible width under camera = width-variant "
          "tracks: tools.track_builder.width_variants()",
          modalities=_FEATURE, group="task"),
+    Knob("direction", FloatRange(0.0, 0.5), "geometry", "spawn.random_direction",
+         ("heading_err", "lateral", "d_progress", "camera"),
+         "per-episode probability of reversing driving direction (CW vs CCW); "
+         "0.0 / False = nominal (+1 only), 0.5 / True = 50/50 coin flip; "
+         "stripped to nominal (+1) during holdout/nominal evaluation",
+         modalities=_BOTH, group="task"),
+    # ---- observation noise (feature mode only, resampled per episode) ----
+    # The feature-vector analogue of pixel noise: a per-episode Gaussian std
+    # drawn on reset_idx and added to the actor's state vector at obs assembly
+    # (base_env._post_physics). Listed under the actuation layer because Layer
+    # has no separate feature-observation bucket; group="observation" is the
+    # real thesis grouping.
+    Knob("obs_noise", FloatRange(0.0, 0.05), "actuation", "obs.obs_noise",
+         ("v_forward", "v_lateral", "yaw_rate", "lateral", "half_width",
+          "heading_err", "actions"),
+         "per-episode gaussian std (scalar or (lo, hi) range) added to the "
+         "actor's feature vector (feature mode only; the critic keeps the "
+         "clean vector), 0 / (0, 0) = off",
+         modalities=_FEATURE, group="observation"),
     # ---- visual (applied in the renderer) ----
     Knob("world_color", FloatRange(0.0, 0.6), "visual", "vision.appearance.world_color",
          ("camera",), "per-episode YIQ remap strength",

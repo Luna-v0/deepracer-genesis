@@ -95,18 +95,25 @@ class ActuationTiming:
         return self._len.clone()
 
     # --------------------------------------------------------------- reset
-    def reset(self, env_ids: torch.Tensor) -> None:
+    def reset(self, env_ids: torch.Tensor,
+              latency_ms: torch.Tensor | None = None) -> None:
         """Clear the given envs' queues and resample their base latency.
 
         Args:
             env_ids: Indices of the envs that were just respawned.
+            latency_ms: Optional ``(len(env_ids),)`` per-episode base latency in
+                milliseconds, used verbatim instead of a draw. This is the CRN
+                seam: a scenario bank hands the same latency to every arm.
         """
         n = len(env_ids)
         if n == 0:
             return
         lo, hi = self.latency_ms
-        draw = torch.rand(n, generator=self._gen, device=self._device)
-        latency = (lo + (hi - lo) * draw) / 1000.0
+        if latency_ms is not None:
+            latency = latency_ms.to(self._device, dtype=torch.float32) / 1000.0
+        else:
+            draw = torch.rand(n, generator=self._gen, device=self._device)
+            latency = (lo + (hi - lo) * draw) / 1000.0
         # clone-then-write: the state may be an inference tensor (rsl-rl runs
         # collection under inference_mode) and a reset may run outside it
         self.latency_s = self.latency_s.clone()

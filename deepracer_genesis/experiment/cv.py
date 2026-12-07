@@ -33,12 +33,15 @@ if TYPE_CHECKING:  # optuna is an extra ("hpo"); tune() imports it lazily
 
 __all__ = [
     "BUDGET_KEYS",
+    "DEFAULT_MLP_KEYS",
     "HPOSearch",
     "KFoldExperiment",
     "SpecLike",
     "assert_no_reserved_units",
     "build_folds",
     "default_finished_record",
+    "default_hyperspace",
+    "hp_to_kwargs",
     "run_ablation",
     "suggest_value",
 ]
@@ -50,6 +53,192 @@ U = TypeVar("U", bound=Hashable)
 #: Budget fields, never hyper-parameters: they are fixed across every arm so
 #: comparisons happen at equal budget, and HPOSearch rejects them in a space.
 BUDGET_KEYS = frozenset({"steps", "eval_every"})
+
+#: Default MLP architecture keys produced by :func:`default_hyperspace` and
+#: split out by :func:`hp_to_kwargs`.
+DEFAULT_MLP_KEYS: tuple[str, ...] = ("mlp_width", "mlp_depth", "mlp_activation")
+
+_KNOWN_ARCH_KEYS = frozenset({"mlp", "mlp_hidden", *DEFAULT_MLP_KEYS})
+
+_PPO_AXES: dict[str, Any] = {
+    "lr": {"type": "float", "low": 5e-5, "high": 1e-3, "log": True},
+    "entropy_coef": {"type": "float", "low": 1e-3, "high": 1e-2, "log": True},
+    "epochs": {"type": "int", "low": 3, "high": 8},
+    "minibatches": {"type": "int", "low": 2, "high": 8},
+}
+
+_MLP_AXES: dict[str, Any] = {
+    "mlp_width": (64, 128, 256, 512),
+    "mlp_depth": {"type": "int", "low": 1, "high": 3},
+    "mlp_activation": ("relu", "elu", "tanh"),
+}
+
+_DISTILL_AXES: dict[str, Any] = {
+    "lr": {"type": "float", "low": 5e-5, "high": 1e-3, "log": True},
+    "init_std": {"type": "float", "low": 0.1, "high": 0.6},
+    "epochs": {"type": "int", "low": 1, "high": 5},
+}
+
+_ARCH_HYPERSPACES: dict[str, dict[str, Any]] = {
+    "feature": {**_PPO_AXES, **_MLP_AXES},
+    "e2e": {**_PPO_AXES, **_MLP_AXES},
+    "camera": {**_PPO_AXES, **_MLP_AXES},
+    "frozen_cnn": {**_PPO_AXES, **_MLP_AXES},
+    "distill": {**_DISTILL_AXES, **_MLP_AXES},
+}
+
+
+def default_hyperspace(
+    arch: str,
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the default HPO search space for an experiment architecture.
+
+    Includes the pipeline's PPO (or distillation) axes consumed by
+    ``stages.py`` plus the MLP axes (``mlp_width``, ``mlp_depth``,
+    ``mlp_activation``).
+
+    Args:
+        arch: Pipeline architecture name (``"feature"``, ``"e2e"``,
+            ``"camera"``, ``"frozen_cnn"``, or ``"distill"``).
+        overrides: Optional mapping merged over the defaults; a ``None`` value
+            drops that axis, and any non-``None`` entry is validated as an
+            ``HPOSearch`` space.
+
+    Returns:
+        A fresh ``{name: space}`` dict accepted by :func:`suggest_value` and
+        :class:`HPOSearch`.
+
+    Raises:
+        ValueError: Unknown ``arch``, a budget key in ``overrides``, or an
+            invalid override space entry.
+    """
+    if arch not in _ARCH_HYPERSPACES:
+        raise ValueError(
+            f"unknown arch {arch!r}; expected one of {sorted(_ARCH_HYPERSPACES)}"
+        )
+    space = {
+        k: dict(v) if isinstance(v, Mapping) else v
+        for k, v in _ARCH_HYPERSPACES[arch].items()
+    }
+    if overrides is not None:
+        if not isinstance(overrides, Mapping):
+            raise ValueError(
+                f"overrides must be a mapping or None; got {type(overrides).__name__}"
+            )
+        bad_budget = BUDGET_KEYS & set(overrides)
+        if bad_budget:
+            raise ValueError(
+                f"budget keys cannot be hyper-parameters: {sorted(bad_budget)}"
+            )
+        for name, entry in overrides.items():
+            if entry is None:
+                space.pop(name, None)
+            else:
+                space[name] = _check_space(name, entry)
+    return space
+
+
+def _positive_int(value: Any, name: str) -> int:
+    """Validate and return a positive integer parameter."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer >= 1; got {value!r}")  # noqa: TRY004
+    out = int(value)
+    if out < 1:
+        raise ValueError(f"{name} must be >= 1; got {out!r}")
+    return out
+
+
+def hp_to_kwargs(
+    trial_params: Mapping[str, Any],
+    arch_keys: Iterable[str] = DEFAULT_MLP_KEYS,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split sampled trial parameters into stage kwargs and an MLP config dict.
+
+    Separates the architecture keys consumed by policy stages from the
+    remaining algorithm/stage kwargs without mutating ``trial_params``.
+
+    Args:
+        trial_params: Trial hyperparameter mapping (e.g. ``trial.params`` or
+            merged ``base_hp`` + sampled params).
+        arch_keys: Parameter names to extract into the MLP dict; must be a
+            subset of ``("mlp_width", "mlp_depth", "mlp_activation",
+            "mlp_hidden", "mlp")``.
+
+    Returns:
+        ``(stage_kwargs, mlp_dict)`` where ``stage_kwargs`` omits ``arch_keys``
+        and ``mlp_dict`` has ``{"hidden": tuple[int, ...], "activation": str}``.
+
+    Raises:
+        ValueError: Unknown key in ``arch_keys``, non-mapping ``trial_params``,
+            or an invalid MLP width, depth, hidden tuple, or activation.
+    """
+    from .stages import DEFAULT_MLP
+
+    if not isinstance(trial_params, Mapping):
+        raise ValueError(  # noqa: TRY004
+            f"trial_params must be a mapping; got {type(trial_params).__name__}"
+        )
+    arch_set = frozenset(arch_keys)
+    unknown = sorted(arch_set - _KNOWN_ARCH_KEYS)
+    if unknown:
+        raise ValueError(
+            f"unknown arch_keys {unknown}; expected a subset of "
+            f"{sorted(_KNOWN_ARCH_KEYS)}"
+        )
+
+    stage_kwargs = {k: v for k, v in trial_params.items() if k not in arch_set}
+    mlp_dict: dict[str, Any] = {
+        "hidden": tuple(DEFAULT_MLP["hidden"]),
+        "activation": str(DEFAULT_MLP["activation"]),
+    }
+
+    if "mlp" in arch_set and "mlp" in trial_params:
+        base_mlp = trial_params["mlp"]
+        if not isinstance(base_mlp, Mapping):
+            raise ValueError(f"mlp must be a mapping; got {base_mlp!r}")
+        if "hidden" in base_mlp:
+            mlp_dict["hidden"] = tuple(
+                _positive_int(w, "mlp.hidden") for w in base_mlp["hidden"]
+            )
+            if not mlp_dict["hidden"]:
+                raise ValueError("mlp.hidden must be non-empty")
+        if "activation" in base_mlp:
+            mlp_dict["activation"] = base_mlp["activation"]
+
+    if "mlp_hidden" in arch_set and "mlp_hidden" in trial_params:
+        raw_hidden = trial_params["mlp_hidden"]
+        if isinstance(raw_hidden, (str, bytes)) or not isinstance(raw_hidden, Sequence):
+            raise ValueError(
+                f"mlp_hidden must be a non-empty sequence of ints; got {raw_hidden!r}"
+            )
+        hidden = tuple(_positive_int(w, "mlp_hidden") for w in raw_hidden)
+        if not hidden:
+            raise ValueError("mlp_hidden must be non-empty")
+        mlp_dict["hidden"] = hidden
+    elif ("mlp_width" in arch_set and "mlp_width" in trial_params) or (
+        "mlp_depth" in arch_set and "mlp_depth" in trial_params
+    ):
+        width = (
+            _positive_int(trial_params["mlp_width"], "mlp_width")
+            if ("mlp_width" in arch_set and "mlp_width" in trial_params)
+            else int(mlp_dict["hidden"][0])
+        )
+        depth = (
+            _positive_int(trial_params["mlp_depth"], "mlp_depth")
+            if ("mlp_depth" in arch_set and "mlp_depth" in trial_params)
+            else len(mlp_dict["hidden"])
+        )
+        mlp_dict["hidden"] = (width,) * depth
+
+    if "mlp_activation" in arch_set and "mlp_activation" in trial_params:
+        mlp_dict["activation"] = trial_params["mlp_activation"]
+
+    act = mlp_dict["activation"]
+    if not isinstance(act, str) or not act.strip():
+        raise ValueError(f"mlp_activation must be a non-empty string; got {act!r}")
+    mlp_dict["activation"] = act.strip()
+    return stage_kwargs, mlp_dict
 
 
 class SpecLike(Protocol):

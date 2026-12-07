@@ -18,6 +18,77 @@ from .scene import build_scene
 from .track import MultiTrack
 
 
+def _asym_gains(dr: dict) -> tuple[float, float]:
+    """``(g_L, g_R)`` from a scenario entry's steering-asymmetry ratio.
+
+    Args:
+        dr: A bank entry's DR vector; ``steer_ratio`` is ``g_L / g_R``.
+
+    Returns:
+        The ``(sqrt(r), 1/sqrt(r))`` pair the live sampler produces, so a
+        banked episode pulls exactly like a drawn one.
+    """
+    r = float(dr.get("steer_ratio") or 1.0)
+    g_l = math.sqrt(r)
+    return g_l, 1.0 / g_l
+
+
+def _obs_noise_range(raw) -> tuple[float, float]:
+    """Resolve ``cfg['obs']['obs_noise']`` (scalar or range) to ``(lo, hi)``.
+
+    Args:
+        raw: Scalar Gaussian std, ``(lo, hi)`` range, or ``None``.
+
+    Returns:
+        Validated ``(lo, hi)`` std bounds with ``0 <= lo <= hi``.
+
+    Raises:
+        ValueError: On a negative, non-finite, or inverted value/range.
+    """
+    if raw is None:
+        return (0.0, 0.0)
+    if isinstance(raw, (list, tuple)):
+        if len(raw) != 2:
+            raise ValueError(f"obs_noise range must have 2 elements; got {raw!r}")
+        lo, hi = float(raw[0]), float(raw[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0.0 or hi < lo:
+            raise ValueError(
+                f"obs_noise range must satisfy 0 <= lo <= hi; got {raw!r}"
+            )
+        return (lo, hi)
+    if isinstance(raw, bool):
+        raise ValueError(  # noqa: TRY004
+            f"obs_noise must be a float or (lo, hi) range; got {raw!r}"
+        )
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"obs_noise must be finite and >= 0; got {raw!r}")
+    return (val, val)
+
+
+def _direction_flip_prob(raw) -> float:
+    """Resolve ``cfg['spawn']['random_direction']`` to a flip probability.
+
+    Args:
+        raw: ``bool`` (``True`` -> ``0.5``, ``False`` -> ``0.0``) or a float
+            in ``[0, 1]``.
+
+    Returns:
+        Per-episode probability of reversing driving direction (``dir_sign=-1``).
+
+    Raises:
+        ValueError: If ``raw`` is outside ``[0, 1]`` or non-finite.
+    """
+    if isinstance(raw, bool):
+        return 0.5 if raw else 0.0
+    p = float(raw)
+    if not math.isfinite(p) or not 0.0 <= p <= 1.0:
+        raise ValueError(
+            f"random_direction must be a bool or probability in [0, 1]; got {raw!r}"
+        )
+    return p
+
+
 class DeepRacerEnv:
     """Batched DeepRacer sim owning the control/observation loop, and factory
     returning a vision or vector subclass per ``env_cfg["vision"]``.
@@ -104,7 +175,7 @@ class DeepRacerEnv:
             env_cfg: Environment config dict; ``env_cfg["vision"]`` selects the
                 concrete subclass.
             show_viewer: Whether to open the interactive Genesis viewer.
-            device: Torch device for the sim; defaults to the Genesis device.
+            device (str | torch.device | None): Torch device for the sim; defaults to the Genesis device.
 
         Returns:
             An uninitialized instance of the vision or vector subclass when
@@ -130,7 +201,7 @@ class DeepRacerEnv:
                 camera/lookahead/reward settings, optional ``action_table``,
                 domain-randomization flags, and so on).
             show_viewer: Whether to open the interactive Genesis viewer.
-            device: Torch device for the sim; defaults to the Genesis device.
+            device (str | torch.device | None): Torch device for the sim; defaults to the Genesis device.
         """
         self.device = torch.device(device) if device is not None else gs.device
         self.cfg = env_cfg
@@ -171,6 +242,10 @@ class DeepRacerEnv:
         self.action_table = (torch.tensor(table, dtype=torch.float32,
                                           device=self.device)
                              if table else None)
+        # Discrete policies choose a table INDEX; expose K so a trainer can
+        # size its categorical head from the env alone.
+        self.num_actions = (int(self.action_table.shape[0])
+                            if self.action_table is not None else 2)
 
         sim = env_cfg["sim"]
         self.dt = sim["dt"] * sim["decimation"]  # control dt
@@ -197,15 +272,16 @@ class DeepRacerEnv:
         self.wheel_radius = self.car.wheel_radius
         self.steering_model = self.car.steering_model
         self.renderer.finalize(self, env_cfg["vision"])   # attach cameras, appearance/obs state
-        self._init_buffers(env_cfg)
         # Opt-in output-space controller (control.pid): corrects the command on
         # its way to the actuator from the measured state. Empty config -> None,
         # and the step below stays bit-identical to the no-controller path.
+        # Built BEFORE _init_buffers, which respawns every env through reset_idx.
         from ..control import build_controller
         self.control = build_controller(
             env_cfg.get("control") or {},
             action_cfg=env_cfg["action"], action_dr=self.action_dr,
             num_envs=self.num_envs, dt=self.dt, device=self.device)
+        self._init_buffers(env_cfg)
 
     # ------------------------------------------------------------------ hooks
     def _init_obs_buffers(self, env_cfg: dict) -> None:
@@ -290,6 +366,48 @@ class DeepRacerEnv:
             return torch.zeros(self.num_envs, device=self.device)
         return self._timing.latency_s / self.dt
 
+    def attach_scenarios(self, bank, *, offset: int = 0) -> None:
+        """Replay ``bank``'s entries from reset onwards (CRN), or detach with None.
+
+        Args:
+            bank: A :class:`~deepracer_genesis.crn.ScenarioBank`, or None to
+                return every env to the global-RNG draw path.
+            offset: Ordinal every env starts from, so a resumed run can skip
+                the entries it already consumed.
+        """
+        self.scenarios = bank
+        if bank is not None:
+            assert len(bank.tracks) == len(self.track.tracks), (
+                f"scenario bank covers tracks {list(bank.tracks)} but this env "
+                f"has {list(self.track.names)}")
+        self.scenario_ordinal.fill_(int(offset))
+
+    def reset_scenarios(self) -> None:
+        """Rewind every env's scenario ordinal to zero (a fresh replay).
+
+        Called before an evaluation so every arm sees entries 0..N in the same
+        order no matter how much training (and how many resets) preceded it.
+        """
+        self.scenario_ordinal.zero_()
+
+    def _scenario_batch(self, env_ids: torch.Tensor):
+        """Bank entries for these envs' next episodes, or None without a bank.
+
+        Args:
+            env_ids: Envs about to respawn.
+
+        Returns:
+            One :class:`~deepracer_genesis.crn.Scenario` per env id, or None
+            when no bank is attached. Advances each env's ordinal, so the
+            n-th reset of an env always replays entry n.
+        """
+        if self.scenarios is None:
+            return None
+        ordinals = self.scenario_ordinal[env_ids].tolist()
+        batch = [self.scenarios.entry(o) for o in ordinals]
+        self.scenario_ordinal[env_ids] += 1
+        return batch
+
     def enable_step_snapshot(self) -> None:
         """Publish the step's own pose/speed/command in ``step_info`` (telemetry).
 
@@ -344,6 +462,10 @@ class DeepRacerEnv:
         # (off_track / lateral norm / centered reward) without touching the mesh;
         # redrawn each reset. 1.0 = nominal. Torch-only, so no genesis-setter cost.
         self.track_width_factor = torch.ones(N, device=self.device)
+        # per-env observation-noise std (feature mode): drawn per episode on
+        # reset_idx from cfg["obs"]["obs_noise"] (scalar or (lo, hi) range);
+        # 0.0 = clean obs. Applied to actor buffer only when routed.
+        self.obs_noise_std = torch.zeros(N, device=self.device)
         self.offtrack_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
         self.flipped_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
         self.nonfinite_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
@@ -356,6 +478,12 @@ class DeepRacerEnv:
             self.cost_buf = torch.zeros(N, device=self.device)
             self.cost_episode_sum = torch.zeros(N, device=self.device)
         self.extras = {"log": {}}
+        # Common random numbers (crn.ScenarioBank): when attached, each reset
+        # takes the env's next bank entry instead of drawing from the global
+        # RNG, so every arm replays the same poses and per-episode DR. None
+        # (the default) leaves the RNG path byte-identical.
+        self.scenarios = None
+        self.scenario_ordinal = torch.zeros(N, dtype=torch.long, device=self.device)
 
         from .features import resolve_feature_set
         obs_cfg = env_cfg["obs"]
@@ -365,19 +493,21 @@ class DeepRacerEnv:
         # vector (byte-identical default path).
         routing = obs_cfg.get("obs_routing")
         self._routed = routing is not None
+        ctl_obs_dim = (self.control.obs_dim
+                       if self.control is not None else 0)
         if self._routed:
             from .features import RoutedFeatures
             self.feature_set = RoutedFeatures(self, dict(routing))
-            self.num_state_obs = self.feature_set.dim          # critic superset
+            self.num_state_obs = self.feature_set.dim + ctl_obs_dim
             self.obs_actor_buf = torch.zeros(
-                N, self.feature_set.actor_dim, device=self.device)
+                N, self.feature_set.actor_dim + ctl_obs_dim, device=self.device)
             self.obs_critic_buf = torch.zeros(
-                N, self.feature_set.critic_dim, device=self.device)
+                N, self.feature_set.critic_dim + ctl_obs_dim, device=self.device)
             self.state_buf = self.obs_critic_buf               # NaN guard/snapshot
         else:
             self.feature_set = resolve_feature_set(obs_cfg["feature_set"])(
                 self, dict(obs_cfg["feature_params"]))
-            self.num_state_obs = self.feature_set.dim
+            self.num_state_obs = self.feature_set.dim + ctl_obs_dim
             self.state_buf = torch.zeros(N, self.num_state_obs, device=self.device)
         self._init_obs_buffers(env_cfg)
 
@@ -552,9 +682,11 @@ class DeepRacerEnv:
         if self.action_dr:
             if self._act_delay > 0:
                 # legacy delay_steps keeps feeding the features the delayed
-                # command (ADR 0005), bit-identical for existing specs
-                self.actions = self._delay_action(self.actions)
-            command = self._actuation_dr(self.actions)
+                # command (ADR 0005), bit-identical for existing specs; the
+                # controller's command, when present, is what gets delayed
+                command = self._delay_action(command)
+                self.actions = command
+            command = self._actuation_dr(command)
         decimation = self.cfg["sim"]["decimation"]
         if self._timing is None:
             self.applied_actions = command
@@ -701,21 +833,35 @@ class DeepRacerEnv:
         self._observe_camera(env_ids)
 
         # ---- state obs (assembled by the selected feature set) ----
-        obs_noise = self.cfg["obs"]["obs_noise"]
+        _, obs_noise_hi = _obs_noise_range(self.cfg["obs"].get("obs_noise", 0.0))
+        has_obs_noise = (obs_noise_hi > 0.0) and not self.vision
+        ctl_obs = (self.control.obs_state(self.v_forward)
+                   if self.control is not None and self.control.observe_state
+                   else None)
         if self._routed:
             # Part K.3: assemble both vectors; the critic superset backs the NaN
             # guard + terminal snapshot (state_buf), obs_noise perturbs the ACTOR
             # copy only (privileged clean critic — the value-of-asymmetry point).
             self.obs_actor_buf = self.feature_set.compute_actor()
             self.obs_critic_buf = self.feature_set.compute_critic()
+            if ctl_obs is not None:
+                self.obs_actor_buf = torch.cat([self.obs_actor_buf, ctl_obs], dim=1)
+                self.obs_critic_buf = torch.cat([self.obs_critic_buf, ctl_obs], dim=1)
             self.state_buf = self.obs_critic_buf
-            if obs_noise > 0:
-                self.obs_actor_buf = (self.obs_actor_buf
-                                      + torch.randn_like(self.obs_actor_buf) * obs_noise)
+            if has_obs_noise:
+                self.obs_actor_buf = (
+                    self.obs_actor_buf
+                    + torch.randn_like(self.obs_actor_buf) * self.obs_noise_std[:, None]
+                )
         else:
             self.state_buf = self.feature_set.compute()
-            if obs_noise > 0:
-                self.state_buf += torch.randn_like(self.state_buf) * obs_noise
+            if ctl_obs is not None:
+                self.state_buf = torch.cat([self.state_buf, ctl_obs], dim=1)
+            if has_obs_noise:
+                self.state_buf = (
+                    self.state_buf
+                    + torch.randn_like(self.state_buf) * self.obs_noise_std[:, None]
+                )
 
     # ------------------------------------------------------------------ reset
     def reset_idx(self, env_ids: torch.Tensor) -> None:
@@ -730,24 +876,60 @@ class DeepRacerEnv:
         if n == 0:
             return
         spawn = self.cfg["spawn"]
-        pos_xy, yaw = self.track.spawn_pose(
-            env_ids, spawn["random_start"],
-            lateral_noise=spawn["spawn_lateral_noise"], yaw_noise=spawn["spawn_yaw_noise"])
-        if spawn["random_direction"]:
-            # coin-flip the driving direction each episode; the spawn faces the
-            # chosen direction and all track-frame quantities follow it
-            flip = torch.rand(n, device=self.device) < 0.5
-            self.dir_sign[env_ids] = torch.where(flip, -1.0, 1.0)
-            yaw = yaw + flip.float() * math.pi
+        # CRN: with a scenario bank attached, the episode's pose/direction and
+        # per-episode DR come from its next entry (identical in every arm);
+        # without one, the legacy global-RNG draws run unchanged.
+        scen = self._scenario_batch(env_ids)
+        if scen is None:
+            pos_xy, yaw = self.track.spawn_pose(
+                env_ids, spawn["random_start"],
+                lateral_noise=spawn["spawn_lateral_noise"], yaw_noise=spawn["spawn_yaw_noise"])
+            flip_p = _direction_flip_prob(spawn["random_direction"])
+            if flip_p > 0.0:
+                # draw driving direction per episode; the spawn faces the chosen
+                # direction and all track-frame quantities follow it
+                flip = torch.rand(n, device=self.device) < flip_p
+                self.dir_sign[env_ids] = torch.where(flip, -1.0, 1.0)
+                yaw = yaw + flip.float() * math.pi
+            else:
+                self.dir_sign[env_ids] = 1.0
+        else:
+            pos_xy = torch.tensor([[s.pos_x, s.pos_y] for s in scen],
+                                  dtype=torch.float32, device=self.device)
+            yaw = torch.tensor([s.yaw for s in scen],
+                               dtype=torch.float32, device=self.device)
+            self.dir_sign[env_ids] = torch.tensor(
+                [float(s.direction) for s in scen], device=self.device)
 
         # track-width DR (feature mode only): the rendered mesh width is fixed,
         # so scaling only the rulebook width would desync the camera view — scope
         # it to feature envs (torch-only; no crash-prone genesis setter).
         if self.cfg["rand"]["randomize"] and not self.vision:
-            lo, hi = self.cfg["rand"].get("track_width_scale", (1.0, 1.0))
-            if (lo, hi) != (1.0, 1.0):
-                self.track_width_factor[env_ids] = (
-                    lo + (hi - lo) * torch.rand(n, device=self.device))
+            if scen is not None:
+                self.track_width_factor[env_ids] = torch.tensor(
+                    [s.dr["track_width_scale"] for s in scen],
+                    dtype=torch.float32, device=self.device)
+            else:
+                lo, hi = self.cfg["rand"].get("track_width_scale", (1.0, 1.0))
+                if (lo, hi) != (1.0, 1.0):
+                    self.track_width_factor[env_ids] = (
+                        lo + (hi - lo) * torch.rand(n, device=self.device))
+
+        # per-episode observation-noise std (feature mode only): scalar fixes
+        # the std, a (lo, hi) range draws U(lo, hi) per episode. Off consumes
+        # no RNG draws so existing runs stay bit-identical.
+        if not self.vision:
+            if scen is not None and scen[0].dr.get("obs_noise") is not None:
+                self.obs_noise_std[env_ids] = torch.tensor(
+                    [float(s.dr["obs_noise"]) for s in scen],
+                    dtype=torch.float32, device=self.device)
+            else:
+                n_lo, n_hi = _obs_noise_range(self.cfg["obs"].get("obs_noise", 0.0))
+                if n_hi > n_lo:
+                    self.obs_noise_std[env_ids] = (
+                        n_lo + (n_hi - n_lo) * torch.rand(n, device=self.device))
+                else:
+                    self.obs_noise_std[env_ids] = n_lo
 
         self.renderer.resample_appearance(env_ids)   # world-color DR (vision only)
 
@@ -784,15 +966,30 @@ class DeepRacerEnv:
         if self._act_delay > 0:              # clear delayed commands on reset
             self._act_buf[env_ids] = 0.0
         if self._steer_asym_active:          # resample the per-episode gain/trim
-            from ..randomization.steer_asym import sample_steer_asym
-            g_l, g_r, b = sample_steer_asym(
-                n, self.device, ratio_lo=self._asym_ratio_lo, ratio_hi=self._asym_ratio_hi,
-                trim=self._asym_trim, symmetric_frac=self._asym_symmetric_frac)
-            self._asym_g_l[env_ids] = g_l
-            self._asym_g_r[env_ids] = g_r
-            self._asym_b[env_ids] = b
+            if scen is not None:
+                self._asym_g_l[env_ids] = torch.tensor(
+                    [_asym_gains(s.dr)[0] for s in scen],
+                    dtype=torch.float32, device=self.device)
+                self._asym_g_r[env_ids] = torch.tensor(
+                    [_asym_gains(s.dr)[1] for s in scen],
+                    dtype=torch.float32, device=self.device)
+                self._asym_b[env_ids] = torch.tensor(
+                    [s.dr["steer_trim"] or 0.0 for s in scen],
+                    dtype=torch.float32, device=self.device)
+            else:
+                from ..randomization.steer_asym import sample_steer_asym
+                g_l, g_r, b = sample_steer_asym(
+                    n, self.device, ratio_lo=self._asym_ratio_lo, ratio_hi=self._asym_ratio_hi,
+                    trim=self._asym_trim, symmetric_frac=self._asym_symmetric_frac)
+                self._asym_g_l[env_ids] = g_l
+                self._asym_g_r[env_ids] = g_r
+                self._asym_b[env_ids] = b
         if self._timing is not None:         # drop queued commands, redraw latency
-            self._timing.reset(env_ids)
+            lat = (torch.tensor([s.dr["latency_ms"] for s in scen],
+                                dtype=torch.float32, device=self.device)
+                   if scen is not None and scen[0].dr.get("latency_ms") is not None
+                   else None)
+            self._timing.reset(env_ids, latency_ms=lat)
             self.applied_actions = self._timing.applied
         if self.control is not None:         # clear the loops' integrators/history
             self.control.reset(env_ids)

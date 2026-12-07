@@ -66,10 +66,22 @@ class Builder:
         cfg["obs"]["lookahead_k"] = env.lookahead_k
         cfg["obs"]["feature_set"] = env.feature_set
         cfg["obs"]["feature_params"] = dict(env.feature_params)
+        if env.obs_noise is not None:
+            # base_env resamples per-episode std from this (scalar or (lo, hi));
+            # unset keeps the cfg default (0.0), so pre-existing specs match.
+            if isinstance(env.obs_noise, (list, tuple)):
+                cfg["obs"]["obs_noise"] = (float(env.obs_noise[0]),
+                                           float(env.obs_noise[1]))
+            else:
+                cfg["obs"]["obs_noise"] = float(env.obs_noise)
         cfg["obs"]["obs_routing"] = (dict(env.obs_routing)
                                      if env.obs_routing is not None else None)
         cfg["spawn"]["random_start"] = env.random_start
-        cfg["spawn"]["random_direction"] = env.random_direction
+        cfg["spawn"]["random_direction"] = (
+            env.random_direction
+            if isinstance(env.random_direction, bool)
+            else float(env.random_direction)
+        )
         cfg["sim"]["realtime_factor"] = env.realtime_factor
         cfg["reward"]["reward"] = env.reward   # a callable (or None -> deepracer default)
         cfg["reward"]["reward_scale_overrides"] = dict(env.reward_scales)
@@ -153,6 +165,11 @@ class Builder:
                     "throttle_deadband": ad.throttle_deadband})
         if obs_dr.image_aug:
             extra_dr["image_aug"] = dict(obs_dr.image_aug)
+        # Opt-in output controller: emitted as the top-level ``control`` key the
+        # env reads (same shape as action_dr), absent when no loop is set so
+        # every existing spec builds byte-identically.
+        if self.spec.control.active:
+            extra_dr["control"] = self.spec.control.to_cfg()
         return {**cfg, **extra_dr}
 
     def sim(self, extra_cfg: dict | None = None) -> DeepRacerEnv:

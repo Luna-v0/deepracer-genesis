@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import warnings
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from ..configs.cfgs import (
@@ -42,6 +42,40 @@ NEUTRAL_PHYSICS = {
     "armature_range": (0.0, 0.0),
     "track_width_scale": (1.0, 1.0),
 }
+
+
+def _obs_noise_active(value) -> bool:
+    """Return True when ``EnvSpec.obs_noise`` enables non-zero noise."""
+    if value is None:
+        return False
+    if isinstance(value, (list, tuple)):
+        return len(value) == 2 and float(value[1]) > 0.0
+    return float(value) > 0.0
+
+
+def _direction_active(value) -> bool:
+    """Return True when ``EnvSpec.random_direction`` enables direction flips."""
+    if isinstance(value, bool):
+        return value
+    return isinstance(value, (int, float)) and float(value) > 0.0
+
+
+def strip_dr(spec: ExperimentSpec) -> ExperimentSpec:
+    """Return a copy of ``spec`` with all domain randomization stripped.
+
+    Clears ``obs_dr``, ``action_dr``, and env-level DR knobs (``obs_noise``,
+    ``random_direction``) so nominal evaluation runs with zero noise and the
+    fixed nominal driving direction.
+
+    Args:
+        spec: The experiment spec to strip.
+
+    Returns:
+        A nominal-conditions copy of ``spec``.
+    """
+    env = (replace(spec.env, obs_noise=None, random_direction=False)
+           if spec.env is not None else None)
+    return replace(spec, env=env, obs_dr=ObsDRSpec(), action_dr=ActionDRSpec())
 
 
 def _is_neutral(leaf: str, value) -> bool:
@@ -113,6 +147,10 @@ def _active_knobs(spec: ExperimentSpec) -> list[tuple]:
              "multiplier": BY_NAME["env_map_multiplier"]}, "obs_dr.env_map")
     if spec.obs_dr.pixel_noise:
         active.append((BY_NAME["pixel_noise"], spec.obs_dr.pixel_noise))
+    if spec.env is not None and _obs_noise_active(spec.env.obs_noise):
+        active.append((BY_NAME["obs_noise"], spec.env.obs_noise))
+    if spec.env is not None and _direction_active(spec.env.random_direction):
+        active.append((BY_NAME["direction"], spec.env.random_direction))
     for leaf, knob in action.items():
         value = getattr(spec.action_dr, leaf)
         if value:
@@ -283,7 +321,7 @@ _OUTPUT_ONLY_EVAL = ("telemetry_envs", "keep_checkpoints", "best_metric")
 #: pre-existing hashes and run dirs stay valid (absent == the old default)
 HASH_EXEMPT_ENV_WHEN_NONE = ("crash_penalty", "episode_length_s", "max_laps",
                              "control_dt_s", "frame_interval_s",
-                             "camera_tilt_deg", "look")
+                             "camera_tilt_deg", "look", "obs_noise")
 #: ``ActionDRSpec`` timing fields: absent from ``id()`` while unset (falsy)
 HASH_EXEMPT_ACTION_DR_WHEN_UNSET = (
     "latency_ms", "latency_jitter_ms", "decision_drop",
@@ -310,11 +348,17 @@ class EnvSpec:
         lookahead_k: number of upcoming waypoints exposed to the policy.
         feature_set: FeatureSet subclass to assemble the state, or None for the default.
         feature_params: tuning knobs (horizons, history lengths) for the feature set.
+        obs_routing: per-signal actor/critic routing (Part K.3), or None for the
+            single ``state`` vector.
+        obs_noise: Per-episode Gaussian std (scalar or ``(lo, hi)`` range)
+            added to the actor's state vector, or None for off.
         tracks: track names the env trains across.
         num_envs: parallel environment count.
         max_speed: action-cap speed in m/s, or None for the physics default.
         random_start: randomize spawn waypoint and lateral/yaw offset per episode.
-        random_direction: flip driving direction (CW/CCW) per episode.
+        random_direction: flip driving direction (CW/CCW) per episode;
+            ``False``/``0.0`` = nominal (+1), ``True``/``0.5`` = 50/50 flip,
+            or a probability in ``[0, 1]``.
         reward: reward callable, or None for the built-in default.
         reward_scales: per-term scale overrides for the reward.
         reward_params: constants the reward fn reads via ``env.reward_params``.
@@ -368,15 +412,20 @@ class EnvSpec:
     # camera env they ride beside "camera" (a camera policy's proprioception;
     # training only — the exporter takes camera-only actors).
     obs_routing: dict | None = None
+    # Per-episode Gaussian std (scalar or (lo, hi) range) added to the actor's
+    # state vector at obs assembly (base_env._post_physics). None = off;
+    # hash-exempt at that default so pre-existing spec ids and run dirs stay valid.
+    obs_noise: float | tuple[float, float] | None = None
     tracks: tuple[str, ...] = ("reinvent_base",)
     num_envs: int = 512
     # spawn randomization: every episode starts at a random waypoint with
     # lateral/yaw noise; laps are measured by cumulative progress from the
     # spawn, so a "completed lap" ends back at that same random location
     random_start: bool = True
-    # coin-flip the driving direction (CW vs CCW) each episode; heading /
+    # per-episode driving direction DR (CW vs CCW): False/0.0 = nominal (+1),
+    # True/0.5 = 50/50 flip, or any flip probability in [0, 1]; heading /
     # progress / lookahead observations follow the chosen direction
-    random_direction: bool = False
+    random_direction: bool | float = False
     # reward: a reward CALLABLE (envs/rewards.py: env -> {term: (N,) tensor},
     # or -> a bare (N,) reward tensor) + scale overrides. None keeps the
     # built-in `deepracer` default. The fn's NAME is recorded in the run-dir
@@ -575,6 +624,57 @@ class ActionDRSpec:
 
 
 @dataclass(frozen=True)
+class ControlSpec:
+    """Opt-in output-space controller between the policy and the actuators.
+
+    Sits in the command seam (policy action -> shaft), ahead of the action-DR
+    chain: the noise, asymmetry and timing perturbations are the hardware the
+    controller drives, the loops correct for what it does. Both loops are off
+    by default, and an inactive control block is absent from the content hash,
+    so pre-existing run dirs stay valid.
+
+    Attributes:
+        steer: Steering-loop dict (``kp``/``ki``/``kd``/``i_clamp``/``ff_gain``
+            in physical units: rad per m, rad per (m*s), rad per (m/s), rad),
+            or None for no steering correction.
+        speed: Speed-loop dict (``kp``/``ki``/``kd`` in m/s, ``i_clamp`` m/s,
+            ``rate_mps2``, ``deadband`` (None = inherit the action-DR
+            deadband) plus ``deadband_margin``/``engage_frac``/``release_frac``),
+            or None for no speed correction.
+        observe_state: When True, append ``[i_speed, v_meas, v_ref]`` to the
+            state observation vector so the policy observes the loop's state.
+    """
+
+    steer: dict | None = None
+    speed: dict | None = None
+    observe_state: bool = False
+
+    @property
+    def active(self) -> bool:
+        """Whether either loop is configured (an empty dict = on, defaults)."""
+        return self.steer is not None or self.speed is not None
+
+    def to_cfg(self) -> dict:
+        """The ``control`` dict the env reads (only the loops that are set).
+
+        An empty per-loop dict is kept as ``{}``: it means "this loop on, at its
+        documented defaults", which is distinct from the loop being absent.
+
+        Returns:
+            ``{"steer": {...}}``, ``{"speed": {...}}``, both, or ``{}`` (plus
+            ``"observe_state": True`` when enabled).
+        """
+        out: dict = {}
+        if self.steer is not None:
+            out["steer"] = dict(self.steer)
+        if self.speed is not None:
+            out["speed"] = dict(self.speed)
+        if self.observe_state:
+            out["observe_state"] = True
+        return out
+
+
+@dataclass(frozen=True)
 class AlgorithmSpec:
     """Training-algorithm slice; `cls` is a custom algorithm class or None.
 
@@ -670,6 +770,10 @@ class ExperimentSpec:
         seed: random seed.
         group: run-grouping tag — names the runs/<group>/ folder.
         variant: bookkeeping tag naming this run within its group.
+        crn: common random numbers — replay a persisted scenario bank
+            (``crn.ScenarioBank``) for spawn/DR draws instead of the shared
+            global RNG. Off by default, which leaves existing runs bit-identical.
+        crn_episodes: length of that bank (entries wrap by episode ordinal).
     """
 
     env: EnvSpec | None = None
@@ -677,6 +781,7 @@ class ExperimentSpec:
     encoder: EncoderSpec = field(default_factory=EncoderSpec)
     policy: PolicySpec | None = None
     action_dr: ActionDRSpec = field(default_factory=ActionDRSpec)
+    control: ControlSpec = field(default_factory=ControlSpec)
     algorithm: AlgorithmSpec | None = None
     eval: EvalConfig = field(default_factory=EvalConfig)
     resume: str | None = None         # checkpoint to start from (fine-tuning)
@@ -685,6 +790,8 @@ class ExperimentSpec:
     seed: int = 0
     group: str | None = None
     variant: str | None = None
+    crn: bool = False
+    crn_episodes: int = 64
 
     # ------------------------------------------------------------------
     def to_dict(self) -> dict:
@@ -722,8 +829,21 @@ class ExperimentSpec:
             for late in HASH_EXEMPT_ACTION_DR_WHEN_UNSET:
                 if not action_p.get(late):
                     action_p.pop(late, None)
+        control_p = payload.get("control")
+        if control_p is not None:
+            if not control_p.get("observe_state"):
+                control_p.pop("observe_state", None)
+            if control_p.get("steer") is None and control_p.get("speed") is None:
+                # inactive controller: absent from identity, so every pre-existing
+                # spec keeps its hash and run dir
+                payload.pop("control", None)
         for key in _OUTPUT_ONLY_EVAL:        # retention knobs: never identity
             payload.get("eval", {}).pop(key, None)
+        if not payload.get("crn"):
+            # CRN is off in every pre-existing spec: absent from identity so
+            # those configs keep their hashes and run directories
+            payload.pop("crn", None)
+            payload.pop("crn_episodes", None)
         return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
     def run_dir(self, root: str = "runs") -> str:
@@ -779,9 +899,12 @@ class ExperimentSpec:
         self._validate_encoder()
         self._validate_obs_dr()
         self._validate_action_dr()
+        self._validate_control()
         self._validate_knob_compat()
         self._validate_algorithm()
         self._validate_learnability()
+        if self.crn_episodes < 1:
+            raise SpecError(f"crn_episodes must be >= 1; got {self.crn_episodes}")
         return self
 
     def _validate_environment(self) -> None:
@@ -848,6 +971,34 @@ class ExperimentSpec:
                                 "(camera env, render='madrona', backend='gpu'); got "
                                 f"modality={env.modality!r} render={env.render!r} "
                                 f"backend={env.backend!r}")
+        if env.obs_noise is not None:
+            value = env.obs_noise
+            if isinstance(value, (list, tuple)):
+                if len(value) != 2:
+                    raise SpecError(
+                        "obs_noise range must be a (lo, hi) pair of finite "
+                        f"numbers with 0 <= lo <= hi; got {value!r}")
+                lo, hi = value
+                if (isinstance(lo, bool) or isinstance(hi, bool)
+                        or not isinstance(lo, (int, float))
+                        or not isinstance(hi, (int, float))
+                        or not math.isfinite(lo) or not math.isfinite(hi)
+                        or lo < 0.0 or hi < lo):
+                    raise SpecError(
+                        "obs_noise range must be a (lo, hi) pair of finite "
+                        f"numbers with 0 <= lo <= hi; got {value!r}")
+            elif (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0.0):
+                raise SpecError(
+                    "obs_noise must be a finite Gaussian std >= 0, a (lo, hi) "
+                    f"range, or None; got {value!r}")
+        rd = env.random_direction
+        if not isinstance(rd, bool):
+            if (not isinstance(rd, (int, float))
+                    or not math.isfinite(rd) or not 0.0 <= float(rd) <= 1.0):
+                raise SpecError(
+                    "random_direction must be a bool or a flip probability in "
+                    f"[0, 1]; got {rd!r}")
         if env.frame_interval_s is not None:
             # a knob either acts or refuses to build: the interval only shapes
             # a camera stack of >= 2 frames
@@ -1060,6 +1211,42 @@ class ExperimentSpec:
                 raise SpecError(
                     "camera_jitter['height_m'] must satisfy lo <= hi; "
                     f"got {height_range!r}")
+
+    def _validate_control(self) -> None:
+        """Check the optional output-controller config.
+
+        Raises:
+            SpecError: On an unknown loop/key, a negative gain, a non-positive
+                integral clamp, a deadband outside [0, 1), or a speed loop
+                asked for on a discrete action space.
+        """
+        from ..control.schema import check_control_cfg
+
+        ctl = self.control
+        if not ctl.active:
+            return
+        if self.policy is not None and self.policy.actions is not None:
+            raise SpecError("the output controller (control.pid) corrects a "
+                            "continuous command; not compatible with a discrete "
+                            "action table")
+        cfg = ctl.to_cfg()
+        try:
+            check_control_cfg(cfg)
+        except ValueError as exc:
+            raise SpecError(str(exc)) from None
+        deadband = (cfg.get("speed") or {}).get("deadband")
+        ad = self.action_dr
+        if deadband is not None:
+            if not 0.0 <= float(deadband) < 1.0:
+                raise SpecError("control.speed.deadband is a throttle fraction "
+                                f"in [0, 1); got {deadband!r}")
+            if ad.throttle_scale is None:
+                raise SpecError(
+                    "control.speed.deadband needs the stock throttle curve "
+                    "(action DR throttle_scale): with the legacy linear map the "
+                    "actuator has no static-friction threshold to compensate")
+        elif ad.throttle_deadband and ad.throttle_scale is None:
+            raise SpecError("throttle_deadband needs throttle_scale set")
 
     def _validate_action_dr(self) -> None:
         """Check action-DR magnitudes, the timing ranges, and their exclusions.

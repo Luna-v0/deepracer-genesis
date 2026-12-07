@@ -4,11 +4,20 @@ The declaration layer imports no torch/genesis; heavy imports load lazily via `r
 """
 
 from .authoring import Experiment
-from .cv import HPOSearch, KFoldExperiment, build_folds, run_ablation
+from .cv import (
+    DEFAULT_MLP_KEYS,
+    HPOSearch,
+    KFoldExperiment,
+    build_folds,
+    default_hyperspace,
+    hp_to_kwargs,
+    run_ablation,
+)
 from .run import build, run
 from .spec import (
     ActionDRSpec,
     AlgorithmSpec,
+    ControlSpec,
     EncoderSpec,
     EnvSpec,
     EvalConfig,
@@ -16,6 +25,7 @@ from .spec import (
     ObsDRSpec,
     PolicySpec,
     SpecError,
+    strip_dr,
 )
 from .stages import (
     PPO,
@@ -30,6 +40,7 @@ from .stages import (
     Evaluation,
     FeatureEnvironment,
     FrozenCNNToFeatureVector,
+    OutputControl,
     Pipeline,
     PPOLagrangian,
     RewardShaping,
@@ -41,6 +52,7 @@ from .stages import (
 from .visualize import rollout_video, view_zoo
 
 __all__ = [
+    "DEFAULT_MLP_KEYS",
     "PPO",
     "ActionDRSpec",
     "Algo",
@@ -48,6 +60,7 @@ __all__ = [
     "AsymmetricCameraPolicy",
     "AsymmetricVectorPolicy",
     "CameraEnvironment",
+    "ControlSpec",
     "DomainRandomizationActions",
     "DomainRandomizationCamera",
     "DomainRandomizationPhysics",
@@ -63,6 +76,7 @@ __all__ = [
     "HPOSearch",
     "KFoldExperiment",
     "ObsDRSpec",
+    "OutputControl",
     "PPOLagrangian",
     "Pipeline",
     "PolicySpec",
@@ -74,8 +88,11 @@ __all__ = [
     "VectorPolicy",
     "build",
     "build_folds",
+    "default_hyperspace",
+    "hp_to_kwargs",
     "rollout_video",
     "run",
     "run_ablation",
+    "strip_dr",
     "view_zoo",
 ]

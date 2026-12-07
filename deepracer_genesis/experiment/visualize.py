@@ -14,7 +14,7 @@ import torch
 from ..agents import CenterlineFollower
 from .overrides import override
 from .run import build
-from .spec import ActionDRSpec, ExperimentSpec, ObsDRSpec
+from .spec import ExperimentSpec, strip_dr
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -54,7 +54,7 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
     """Record a deterministic rollout of a trained experiment under nominal conditions.
 
     Args:
-        target: Any experiment handle (registered name / function / class /
+        target (Any): Any experiment handle (registered name / function / class /
             spec).
         root: Runs directory the run dir resolves under.
         ckpt: Checkpoint path; defaults to model.pt in the experiment's own
@@ -65,7 +65,7 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
         num_envs: Override the number of parallel cars.
         out: Output directory; defaults to <run_dir>/videos.
         spectator_res: Spectator camera resolution (width, height).
-        **overrides: Keyword overrides forwarded to build(target).
+        **overrides (Any): Keyword overrides forwarded to build(target).
 
     Returns:
         Path of the spectator MP4 (bird's-eye, every parallel car in one
@@ -90,8 +90,8 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
             f"(run({target!r}))")
 
     # evaluate under NOMINAL conditions: no image aug, no action noise/delay,
-    # no physics randomization — the footage shows the policy, not the DR
-    eval_spec = replace(spec, obs_dr=ObsDRSpec(), action_dr=ActionDRSpec())
+    # no physics randomization, zero obs noise, nominal direction
+    eval_spec = strip_dr(spec)
     if track:
         eval_spec = override(eval_spec, "env.tracks", (track,))
     if num_envs:
@@ -112,7 +112,8 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
     sim._post_physics(torch.arange(n, device=sim.device))
 
     spectator_frames, onboard_frames = [], []
-    streams = {k: [] for k in ("reward", "done", "progress_delta", "offtrack")}
+    streams = {k: [] for k in ("reward", "done", "progress_delta", "offtrack",
+                               "flipped")}
     with torch.no_grad():
         for _ in range(steps):
             td = sim.get_observations().clone()
@@ -123,6 +124,7 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
             streams["done"].append(dones.clone())
             streams["progress_delta"].append(info["progress_delta"])
             streams["offtrack"].append(info["offtrack"] | info["flipped"])
+            streams["flipped"].append(info["flipped"])
             spectator_frames.append(sim.render_spectator())
             if sim.vision:
                 onboard_frames.append(
@@ -149,12 +151,12 @@ def dr_preview_video(target="cam_baseline", *, steps: int = 300,
     """Show the domain randomization in action, no trained policy needed.
 
     Args:
-        target: Experiment handle; must be a camera experiment with
+        target (Any): Experiment handle; must be a camera experiment with
             DomainRandomizationCamera (e.g. cam_baseline).
         steps: Number of control steps to record.
         num_envs: Number of parallel cars.
         out: Output directory for the two MP4s.
-        **overrides: Keyword overrides forwarded to build(target).
+        **overrides (Any): Keyword overrides forwarded to build(target).
 
     Returns:
         Path of the raw-vs-augmented onboard MP4.
@@ -212,7 +214,7 @@ def view_zoo(target, *, root: str = "runs", num_envs: int | None = None,
     use ``tools.zoo.view_zoo`` — this is the onboard counterpart.)
 
     Args:
-        target: Any experiment handle accepted by ``run.build`` (an
+        target (Any): Any experiment handle accepted by ``run.build`` (an
             Experiment class, a pipeline, a spec, ...). Must be a camera
             modality.
         root: Runs directory (only used to resolve the spec, not written).
@@ -224,7 +226,7 @@ def view_zoo(target, *, root: str = "runs", num_envs: int | None = None,
             (1 = the camera's native resolution).
         save: Optional path for a track-labelled contact-sheet PNG of all
             views.
-        **overrides: Keyword overrides forwarded to ``build(target)``.
+        **overrides (Any): Keyword overrides forwarded to ``build(target)``.
 
     Returns:
         One ``PIL.Image`` per env, in env order (track order for the

@@ -18,7 +18,7 @@ def override(spec: ExperimentSpec, path: str, value) -> ExperimentSpec:
         spec: The frozen ExperimentSpec to derive from.
         path: Dotted path to the field, e.g. 'env.num_envs' or
             'algorithm.lagrangian.budget'.
-        value: New value for the addressed field.
+        value (Any): New value for the addressed field.
 
     Returns:
         A new ExperimentSpec with the field (and any coupled field) replaced.

@@ -47,6 +47,9 @@ class EvalRecord:
             use_deterministic_algorithms + warn_only, torch/CUDA/cuDNN
             versions). Empty for records written before the field existed —
             read as "switch state unknown" when auditing old runs.
+        scenario_bank: The CRN scenario bank this run replayed when
+            ``spec.crn`` was on: ``{hash, path, episodes, version}`` (empty
+            otherwise — "no bank", not "bank with an unknown hash").
         created_at: Timestamp string set when the record is saved.
     """
 
@@ -61,6 +64,7 @@ class EvalRecord:
     holdout: dict[str, dict] = field(default_factory=dict)  # out-of-loop per-track eval: {track: {metrics}}
     onboard_feature_caps: dict = field(default_factory=dict)  # see docstring
     determinism: dict = field(default_factory=dict)  # see docstring
+    scenario_bank: dict = field(default_factory=dict)  # {hash, path, episodes, version}
     created_at: str = ""
 
     def save(self, run_dir: str) -> str:
@@ -108,7 +112,9 @@ def evaluate_policy(sim: DeepRacerEnv,
                     telemetry: str | None = None,
                     telemetry_envs: int | None = None,
                     teacher_fn: Callable[[TensorDict], torch.Tensor] | None = None,
-                    state_key: str = "state") -> dict:
+                    state_key: str = "state",
+                    scenarios=None,
+                    episode_log: list | None = None) -> dict:
     """Run a deterministic eval rollout on the raw sim, reading exact
     terminal stats from sim.step_info (no collector/autoreset).
 
@@ -136,13 +142,27 @@ def evaluate_policy(sim: DeepRacerEnv,
             observation are captured into the v2 telemetry columns.
         state_key: Observation group the teacher reads (default ``"state"``);
             recorded as the ``state28`` list column when ``teacher_fn`` runs.
+        scenarios: Optional :class:`~deepracer_genesis.crn.ScenarioBank`. When
+            given, the sim replays its entries from ordinal 0, so every arm
+            evaluates the identical episode list; when None but the sim already
+            carries a bank (the runner attaches one), the ordinal is still
+            rewound so an eval never depends on how much training preceded it.
+        episode_log: Optional list that receives one dict per finished episode
+            (env, ordinal, step, return, progress_m, term) — the paired unit an
+            A/B compares. Left untouched when None.
 
     Returns:
-        Scalar metrics dict from aggregate_episodes().
+        Scalar metrics dict from aggregate_episodes(), plus ``scenario_hash``
+        when a bank drove the rollout.
     """
     steps = steps or sim.max_episode_length + 300
     n = sim.num_envs
     device = sim.device
+    if scenarios is not None:
+        sim.attach_scenarios(scenarios)
+    if getattr(sim, "scenarios", None) is not None:
+        sim.reset_scenarios()
+    bank = getattr(sim, "scenarios", None)
     sim.reset_idx(torch.arange(n, device=device))
     sim._post_physics(torch.arange(n, device=device))
 
@@ -164,9 +184,15 @@ def evaluate_policy(sim: DeepRacerEnv,
     # with .get() because a sim double predating them records neither.
     term = {k: [] for k in ("off_track_raw", "flipped", "nonfinite", "timeout")}
     costs = [] if use_cost else None
+    ep_return = torch.zeros(n, device=device)
+    ep_progress = torch.zeros(n, device=device)
+    # The bank entry each env's CURRENT episode started from: reset_idx
+    # increments the ordinal, so the entry consumed is (ordinal - 1).
+    start_ord = (sim.scenario_ordinal.clone() - 1) if bank is not None else None
+    n_bank = int(bank.episodes) if bank is not None else 0
 
     with torch.no_grad():
-        for _ in range(steps):
+        for t in range(steps):
             td = sim.get_observations().clone()
             # The teacher label and proprio state are read on the UNTRANSFORMED
             # obs (the raw state the DAgger teacher consumed at training time).
@@ -179,6 +205,37 @@ def evaluate_policy(sim: DeepRacerEnv,
             td = actor(td)
             _, rew, dones, _ = sim.step(td["action"])
             info = sim.step_info
+            ep_return += rew
+            ep_progress += info["progress_delta"]
+            if episode_log is not None and bool(dones.any()):
+                for j in dones.nonzero(as_tuple=True)[0].tolist():
+                    off = bool(info["offtrack"][j])
+                    flip = bool(info["flipped"][j])
+                    to = info.get("time_out")
+                    timeout = bool(to[j]) if to is not None else False
+                    if flip:
+                        reason = "flipped"
+                    elif off:
+                        reason = "off_track"
+                    elif timeout:
+                        reason = "timeout"
+                    else:
+                        reason = "none"
+                    episode_log.append({
+                        "env": j,
+                        "ordinal": int(start_ord[j]) if start_ord is not None else -1,
+                        "scenario": (int(start_ord[j]) % n_bank
+                                     if start_ord is not None else -1),
+                        "step": t,
+                        "return": float(ep_return[j]),
+                        "progress_m": float(ep_progress[j]),
+                        "term": reason,
+                        "halt": off or flip,
+                    })
+                    ep_return[j] = 0.0
+                    ep_progress[j] = 0.0
+                    if start_ord is not None:
+                        start_ord[j] = sim.scenario_ordinal[j] - 1
             streams["reward"].append(rew.clone())
             streams["done"].append(dones.clone())
             streams["progress_delta"].append(info["progress_delta"])
@@ -202,13 +259,20 @@ def evaluate_policy(sim: DeepRacerEnv,
             print(f"[telemetry] flush failed ({e}); eval metrics unaffected")
 
     stacked = {k: torch.stack(v) for k, v in streams.items()}
-    return aggregate_episodes(
+    metrics = aggregate_episodes(
         control_dt=sim.dt,
         track_length=sim.track.total_len_env,
         cost=torch.stack(costs) if use_cost else None,
         cost_budget=cost_budget,
         term_reason=_term_reason_codes(term, device),
         **stacked)
+    if bank is not None:
+        # Identifies the exact episode list this eval replayed, so a record's
+        # numbers can be re-derived and a comparison's arms checked for the
+        # same scenarios (crn.ScenarioBank.digest).
+        metrics["scenario_hash"] = bank.digest()
+        metrics["scenario_episodes"] = int(bank.episodes)
+    return metrics
 
 
 def _term_reason_codes(term: dict[str, list], device) -> torch.Tensor | None:
@@ -278,7 +342,7 @@ def aggregate_episodes(
             a caller passing the raw off-track predicate must pass ``flipped``
             too so halts keep the same meaning.
         control_dt: Control timestep in seconds.
-        track_length: Scalar or (N,): meters per lap (per env).
+        track_length (float | np.ndarray): Scalar or (N,): meters per lap (per env).
         cost: Optional (T, N) per-step cost.
         cost_budget: Per-episode budget; adds the violation metrics when
             `cost` is given.
@@ -432,14 +496,12 @@ def build_single_track_sim(spec: ExperimentSpec, track: str, num_envs: int,
     Returns:
         A built DeepRacerEnv on the spec's backend for exactly ``track``.
     """
-    from dataclasses import replace
-
     from .._gs import ensure_init
     from ..envs import DeepRacerEnv
     from .builder import Builder
-    from .spec import ActionDRSpec, ObsDRSpec
+    from .spec import strip_dr
 
-    spec = replace(spec, obs_dr=ObsDRSpec(), action_dr=ActionDRSpec())
+    spec = strip_dr(spec)
     cfg = Builder(spec).sim_cfg()
     cfg["sim"]["track"] = track
     cfg["sim"]["view"] = view
@@ -456,7 +518,10 @@ def evaluate_on_tracks(actor: Callable[[TensorDict], TensorDict],
                        telemetry_dir: str | None = None,
                        teacher_fn: Callable[[TensorDict], torch.Tensor] | None = None,
                        state_key: str = "state",
-                       telemetry_envs: int | None = None) -> dict:
+                       telemetry_envs: int | None = None,
+                       scenarios_seed: int | None = None,
+                       scenario_episodes: int = 64,
+                       scenario_dir: str | None = None) -> dict:
     """Evaluate ``actor`` on each track INDEPENDENTLY; return {track: metrics}.
 
     Args:
@@ -474,6 +539,11 @@ def evaluate_on_tracks(actor: Callable[[TensorDict], TensorDict],
             :func:`evaluate_policy` for v2 telemetry capture.
         state_key: Observation group the teacher reads (default ``"state"``).
         telemetry_envs: Envs recorded per track (None = all).
+        scenarios_seed: When set, build a CRN scenario bank per track from this
+            seed (each track's own geometry) and persist it under
+            ``scenario_dir``; None keeps the plain RNG path.
+        scenario_episodes: Bank length for that per-track replay.
+        scenario_dir: Directory the per-track banks are written to.
 
     Returns:
         ``{track: metrics}`` — per-track metrics from :func:`evaluate_policy`,
@@ -484,8 +554,16 @@ def evaluate_on_tracks(actor: Callable[[TensorDict], TensorDict],
         sim = sim_factory(track)
         path = (os.path.join(telemetry_dir, f"holdout_{track}.parquet")
                 if telemetry_dir else None)
+        bank = None
+        if scenarios_seed is not None:
+            from ..crn import build_scenario_bank
+            bank = build_scenario_bank(scenarios_seed, scenario_episodes, sim)
+            if scenario_dir:
+                bank.save(os.path.join(scenario_dir,
+                                       f"holdout_scenarios_{track}_{scenarios_seed}.json"))
         out[track] = evaluate_policy(sim, actor, obs_transform=obs_transform,
                                      cost_budget=cost_budget, telemetry=path,
                                      telemetry_envs=telemetry_envs,
-                                     teacher_fn=teacher_fn, state_key=state_key)
+                                     teacher_fn=teacher_fn, state_key=state_key,
+                                     scenarios=bank)
     return out

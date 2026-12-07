@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import fields, replace
 from typing import TYPE_CHECKING
 
@@ -23,10 +24,10 @@ def build(target: BuildTarget, **overrides) -> ExperimentSpec:
     """Resolve an experiment handle into a validated ExperimentSpec.
 
     Args:
-        target: an ``Experiment`` class or instance, a spec-factory function,
+        target (BuildTarget): an ``Experiment`` class or instance, a spec-factory function,
             a ``Pipeline``, or an ``ExperimentSpec``. There is no name
             registry — pass the class itself (``run(MyExperiment)``).
-        **overrides: route by name — keys matching the Experiment class's
+        **overrides (Any): route by name — keys matching the Experiment class's
             config attributes go to the class
             (``run(SafeTransfer, budget=10.0)``); the rest must be
             ExperimentSpec fields (``seed``, ``variant``, ...).
@@ -75,28 +76,68 @@ def build(target: BuildTarget, **overrides) -> ExperimentSpec:
     return spec
 
 
-def run(target, *, root: str = "runs", build_only: bool = False, on_eval=None,
-        **overrides) -> EvalRecord | ExperimentSpec:
-    """Build the spec and train it (always from scratch — no result cache).
+def _validate_early_stop(early_stop: Mapping) -> dict:
+    """Validate an early-stop plateau config before forwarding to a backend.
 
     Args:
-        target: anything :func:`build` accepts.
-        root: runs directory root.
-        build_only: return the spec instead of training.
-        on_eval: ``fn(frames, metrics)`` fired at every periodic eval —
+        early_stop: Plateau config mapping with ``metric`` and ``patience``.
+
+    Returns:
+        A plain dict copy of ``early_stop``.
+
+    Raises:
+        ValueError: If ``early_stop`` is not a mapping or misses valid
+            ``metric`` / ``patience`` entries.
+    """
+    if not isinstance(early_stop, Mapping):
+        raise ValueError(  # noqa: TRY004
+            f"early_stop must be a mapping or None; got {type(early_stop).__name__}"
+        )
+    metric = early_stop.get("metric")
+    if not isinstance(metric, str) or not metric.strip():
+        raise ValueError(f"early_stop['metric'] must be a non-empty string; got {metric!r}")
+    patience = early_stop.get("patience")
+    if isinstance(patience, bool) or not isinstance(patience, int) or patience < 1:
+        raise ValueError(
+            f"early_stop['patience'] must be an int >= 1; got {patience!r}"
+        )
+    return dict(early_stop)
+
+
+def run(target, *, root: str = "runs", build_only: bool = False, on_eval=None,
+        early_stop: Mapping | None = None, **overrides) -> EvalRecord | ExperimentSpec:
+    """Build the spec and train it from scratch with no result cache.
+
+    Args:
+        target (BuildTarget): Anything :func:`build` accepts.
+        root: Runs directory root.
+        build_only: Return the spec instead of training.
+        on_eval (Callable | None): ``fn(frames, metrics)`` fired at every periodic eval —
             raise inside it to stop the run (HPO pruning).
-        **overrides: forwarded to :func:`build`.
+        early_stop: Optional plateau config ``{"metric", "patience",
+            "min_steps", "min_delta"}`` forwarded to the training backend.
+        **overrides (Any): Forwarded to :func:`build`.
 
     Returns:
         The run's EvalRecord (or the ExperimentSpec when ``build_only``).
+
+    Raises:
+        SpecError: On an invalid spec or unsupported backend.
+        ValueError: On a malformed ``early_stop`` config.
     """
+    stop_cfg = _validate_early_stop(early_stop) if early_stop is not None else None
     spec = build(target, **overrides)
     if build_only:
         return spec
+    if spec.policy is not None and spec.policy.actions:
+        # A discrete table has no rsl-rl trainer (its policies are Gaussian
+        # only); the categorical PPO owns that path and emits the same record.
+        from ..algorithms.categorical_ppo import run_categorical
+        return run_categorical(spec, root=root, on_eval=on_eval, early_stop=stop_cfg)
     from .rsl_backend import rsl_supported, run_rsl
     if not rsl_supported(spec):
         raise SpecError(_unsupported_reason(spec))
-    return run_rsl(spec, root=root, on_eval=on_eval)
+    return run_rsl(spec, root=root, on_eval=on_eval, early_stop=stop_cfg)
 
 
 def _unsupported_reason(spec: ExperimentSpec) -> str:

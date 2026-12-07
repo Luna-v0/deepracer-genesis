@@ -476,10 +476,10 @@ class MultiTrack:
         coarse segments (e.g. ``Straight_track``'s 5.7 m closing hop).
 
         Args:
-            progress_m: (N,) current arc position of each env.
-            distances: (H,) meters ahead (in each env's own driving direction)
+            progress_m (torch.Tensor): (N,) current arc position of each env.
+            distances (Sequence[float] | torch.Tensor): (H,) meters ahead (in each env's own driving direction)
                 at which to sample.
-            dir_sign: (N,) of +/-1; reversed envs sample backwards along the
+            dir_sign (torch.Tensor | None): (N,) of +/-1; reversed envs sample backwards along the
                 waypoint order.
 
         Returns:
@@ -500,10 +500,10 @@ class MultiTrack:
         """Signed track curvature sampled at fixed arclengths ahead.
 
         Args:
-            progress_m: (N,) current arc position of each env.
-            distances: (H,) meters ahead (in each env's own driving
-                direction) at which to probe.
-            dir_sign: (N,) of +/-1; reversed envs probe backwards along the
+            progress_m (torch.Tensor): (N,) current arc position of each env.
+            distances (Sequence[float] | torch.Tensor): (H,) meters ahead (in each env's own
+                driving direction) at which to probe.
+            dir_sign (torch.Tensor | None): (N,) of +/-1; reversed envs probe backwards along the
                 waypoint order and see the curvature sign flipped.
 
         Returns:

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from ..action_table import ActionTable
     from ..envs.features import FeatureSet
     from ..envs.rewards import RewardFn
     from ..randomization.spaces import Space
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 from .spec import (
     ActionDRSpec,
     AlgorithmSpec,
+    ControlSpec,
     EncoderSpec,
     EnvSpec,
     EvalConfig,
@@ -68,17 +70,40 @@ def _dr_cfg_value(x):
     return tuple(x) if isinstance(x, (list, tuple)) else x
 
 
-def _action_table(actions) -> tuple[tuple, ...] | None:
+def _action_table(actions, spec=None) -> tuple[tuple, ...] | None:
     """Normalize a policy stage's discrete ``actions`` into a tuple of pairs.
 
+    Accepts either already-normalized ``[-1, 1]`` pairs or an
+    :class:`~deepracer_genesis.action_table.ActionTable` in AWS units
+    (degrees, m/s), which is validated against the spec's action caps and
+    converted to the normalized pairs the env consumes.
+
     Args:
-        actions: ``(steer, speed)`` pairs (any iterable), or None/falsy for a
-            continuous policy.
+        actions: ``(steer, speed)`` pairs (any iterable), an ActionTable, or
+            None/falsy for a continuous policy.
+        spec: The spec as folded so far (its env caps are needed for the AWS
+            unit conversion).
 
     Returns:
         The actions as a tuple of tuples, or None when unset.
     """
-    return tuple(map(tuple, actions)) if actions else None
+    from ..action_table import ActionTable
+
+    if actions is None or (not isinstance(actions, ActionTable) and not actions):
+        return None
+    if isinstance(actions, ActionTable):
+        from .spec import action_caps
+
+        if spec is None or spec.env is None:
+            raise ValueError(
+                "an ActionTable needs the env stage first (its caps convert "
+                "degrees/m/s to the normalized action space)")
+        caps = action_caps(spec.env)
+        dr = {"throttle_scale": spec.action_dr.throttle_scale,
+              "throttle_deadband": spec.action_dr.throttle_deadband}
+        actions.validate(caps, dr)
+        return actions.normalized(caps, dr)
+    return tuple(map(tuple, actions))
 
 
 # ----------------------------------------------------------------------
@@ -136,7 +161,7 @@ class Pipeline:
             raise SpecError("pipeline must include exactly one Policy stage; got %d"
                             % counts.get("policy", 0))
         for kind, limit in (("environment", 1), ("encoder", 1),
-                            ("action_dr", 1), ("algorithm", 1),
+                            ("action_dr", 1), ("control", 1), ("algorithm", 1),
                             ("obs_dr_camera", 1), ("obs_dr_physics", 1),
                             ("eval", 1)):
             if counts.get(kind, 0) > limit:
@@ -147,7 +172,7 @@ class Pipeline:
         """Fold the stages into one spec, infer the algorithm, and validate.
 
         Args:
-            **overrides: ExperimentSpec fields replaced after folding (e.g.
+            **overrides (Any): ExperimentSpec fields replaced after folding (e.g.
                 ``seed``, ``variant`` — the Experiment-authoring attributes).
 
         Returns:
@@ -183,7 +208,10 @@ class FeatureEnvironment(Stage):
         tracks: Track names to train on; more than one trains heterogeneously.
         num_envs: Parallel simulation instances.
         random_start: Whether episodes begin at a random track position.
-        random_direction: Whether each episode randomizes CW/CCW travel.
+        random_direction: Per-episode CW/CCW flip probability (``False``/``0.0``
+            for nominal ``+1``, ``True``/``0.5`` for 50/50, or a float in ``[0, 1]``).
+        obs_noise: Per-episode Gaussian std (scalar, ``(lo, hi)`` range, or
+            :class:`Space`) added to the actor's feature vector, or None for off.
         max_speed: Top of the speed action range in m/s, or None for the
             physics default.
         episode_length_s: Episode time limit in seconds, or None for the
@@ -202,7 +230,8 @@ class FeatureEnvironment(Stage):
     tracks: tuple[str, ...] = ("reinvent_base",)   # >1 => heterogeneous per-env
     num_envs: int = 512
     random_start: bool = True
-    random_direction: bool = False     # coin-flip CW/CCW per episode
+    random_direction: bool | float = False     # per-episode CW/CCW flip prob
+    obs_noise: Space | tuple[float, float] | float | None = None
     backend: str = "gpu"               # "gpu" | "cpu" (Part M)
     view: str = "none"                 # "none" | "gui" | "spectator" | "topdown"
     realtime_factor: float = 1.0       # viewer pacing (view="gui"); <=0 = uncapped
@@ -215,11 +244,14 @@ class FeatureEnvironment(Stage):
     KIND = "environment"
 
     def apply(self, spec: ExperimentSpec) -> ExperimentSpec:
+        noise = (_dr_cfg_value(self.obs_noise)
+                 if self.obs_noise is not None else None)
         return replace(spec, env=EnvSpec(
             modality="feature", render="none",
             feature_set=self.feature_set,
             feature_params=dict(self.feature_params or {}),
             obs_routing=dict(self.obs_routing) if self.obs_routing is not None else None,
+            obs_noise=noise,
             lookahead_k=self.lookahead_k,
             tracks=tuple(self.tracks), num_envs=self.num_envs,
             random_start=self.random_start,
@@ -256,7 +288,8 @@ class CameraEnvironment(Stage):
         tracks: Track names to train on; more than one trains heterogeneously.
         num_envs: Parallel simulation instances.
         random_start: Whether episodes begin at a random track position.
-        random_direction: Whether each episode randomizes CW/CCW travel.
+        random_direction: Per-episode CW/CCW flip probability (``False``/``0.0``
+            for nominal ``+1``, ``True``/``0.5`` for 50/50, or a float in ``[0, 1]``).
         max_speed: Top of the speed action range in m/s, or None for the
             physics default.
         episode_length_s: Episode time limit in seconds, or None for the
@@ -287,7 +320,7 @@ class CameraEnvironment(Stage):
     tracks: tuple[str, ...] = ("reinvent_base",)
     num_envs: int = 128
     random_start: bool = True
-    random_direction: bool = False     # coin-flip CW/CCW per episode
+    random_direction: bool | float = False     # per-episode CW/CCW flip prob
     backend: str = "gpu"               # "gpu" | "cpu" (Part M)
     view: str = "none"                 # "none" | "gui" | "spectator" | "topdown"
     realtime_factor: float = 1.0       # viewer pacing (view="gui"); <=0 = uncapped
@@ -644,7 +677,7 @@ class AsymmetricCameraPolicy(Stage):
     critic_keys: tuple[str, ...] = ("camera", "state")
     cnn: dict | None = None
     mlp: dict | None = None
-    actions: tuple | None = None       # (steer, speed) pairs => discrete
+    actions: tuple | ActionTable | None = None   # (steer, speed) pairs => discrete
     distribution: dict | None = None   # rsl-rl distribution_cfg overrides
 
     KIND = "policy"
@@ -653,7 +686,7 @@ class AsymmetricCameraPolicy(Stage):
         return replace(spec, policy=PolicySpec(
             actor_keys=tuple(self.actor_keys), critic_keys=tuple(self.critic_keys),
             cnn=dict(self.cnn or DEFAULT_CNN), mlp=dict(self.mlp or DEFAULT_MLP),
-            actions=_action_table(self.actions),
+            actions=_action_table(self.actions, spec),
             distribution=dict(self.distribution) if self.distribution else None,
         ))
 
@@ -671,7 +704,7 @@ class VectorPolicy(Stage):
 
     keys: tuple[str, ...] = ("state",)
     mlp: dict | None = None
-    actions: tuple | None = None       # (steer, speed) pairs => discrete
+    actions: tuple | ActionTable | None = None   # (steer, speed) pairs => discrete
 
     KIND = "policy"
 
@@ -679,7 +712,7 @@ class VectorPolicy(Stage):
         return replace(spec, policy=PolicySpec(
             actor_keys=tuple(self.keys), critic_keys=tuple(self.keys),
             cnn=None, mlp=dict(self.mlp or DEFAULT_MLP),
-            actions=_action_table(self.actions),
+            actions=_action_table(self.actions, spec),
         ))
 
 
@@ -698,7 +731,7 @@ class AsymmetricVectorPolicy(Stage):
     actor_keys: tuple[str, ...] = ("state",)
     critic_keys: tuple[str, ...] = ("state",)
     mlp: dict | None = None
-    actions: tuple | None = None       # (steer, speed) pairs => discrete
+    actions: tuple | ActionTable | None = None   # (steer, speed) pairs => discrete
 
     KIND = "policy"
 
@@ -706,7 +739,7 @@ class AsymmetricVectorPolicy(Stage):
         return replace(spec, policy=PolicySpec(
             actor_keys=tuple(self.actor_keys), critic_keys=tuple(self.critic_keys),
             cnn=None, mlp=dict(self.mlp or DEFAULT_MLP),
-            actions=_action_table(self.actions),
+            actions=_action_table(self.actions, spec),
         ))
 
 
@@ -780,6 +813,41 @@ class DomainRandomizationActions(Stage):
             throttle_scale=(float(self.throttle_scale)
                             if self.throttle_scale is not None else None),
             throttle_deadband=float(self.throttle_deadband),
+        ))
+
+
+# ----------------------------------------------------------------------
+# Control stage (optional; corrects the command between policy and actuators)
+@dataclass(frozen=True)
+class OutputControl(Stage):
+    """Opt-in PID controller on the policy's command, before the actuator DR.
+
+    The loops correct the command the actuator receives from the measured
+    state, while the policy's own action (its features, its action-rate
+    penalty) stays what it chose. Both loops are off by default; the stage
+    exists so an experiment can differ from a no-controller run only in this
+    one slice. Gains and their units are documented in
+    :mod:`deepracer_genesis.control.schema`.
+
+    Attributes:
+        steer: Steering-loop config dict (``kp``/``ki``/``kd``/``i_clamp``/
+            ``ff_gain``), or None for no steering correction.
+        speed: Speed-loop config dict (``kp``/``ki``/``kd``/``i_clamp``/
+            ``rate_mps2``/``deadband``/...), or None for no speed correction.
+        KIND: Stage category tag (control).
+    """
+
+    steer: dict | None = None
+    speed: dict | None = None
+    observe_state: bool = False
+
+    KIND = "control"
+
+    def apply(self, spec: ExperimentSpec) -> ExperimentSpec:
+        return replace(spec, control=ControlSpec(
+            steer=(dict(self.steer) if self.steer is not None else None),
+            speed=(dict(self.speed) if self.speed is not None else None),
+            observe_state=bool(self.observe_state),
         ))
 
 
