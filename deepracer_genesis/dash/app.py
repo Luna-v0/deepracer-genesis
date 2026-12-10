@@ -5,8 +5,9 @@ the tracks, and what are the problems?* — over an explicit scope. A study is
 picked by name (the level the runs are organised by, discovered under the
 root; nothing is selected at start), then a subset rule (best N / worst N /
 last N evals / hand-picked), a track filter and a training-curve window. Only
-those models' best-model card, comparison table, IQM-with-CI, learning curves
-and halt map are computed. Runs are never merged across studies implicitly.
+those models' best-model card, comparison table, IQM-with-CI, learning curves,
+halt map, per-eval trajectory panel and per-track holdout panel are computed.
+Runs are never merged across studies implicitly.
 
 The remaining tabs keep the campaign tooling: CONDITIONS (runs grouped by the
 DR condition their path encodes, best-k per condition, per-condition summary),
@@ -142,6 +143,46 @@ _CURVE_COLUMNS = (
     "done",
     "off_track",
 )
+
+#: telemetry columns the trajectory panel reads (a projected read)
+_TRAJ_COLUMNS = (
+    "track",
+    "env",
+    "episode",
+    "step",
+    "x",
+    "y",
+    "speed",
+    "done",
+    "off_track",
+    "term_reason",
+)
+
+#: telemetry columns the holdout panel reads (a projected read)
+_HOLDOUT_COLUMNS = (
+    "track",
+    "env",
+    "episode",
+    "step",
+    "x",
+    "y",
+    "speed",
+    "progress_delta",
+    "track_len",
+    "dt",
+    "done",
+    "off_track",
+    "term_reason",
+)
+
+#: default episodes drawn on the trajectory panel
+DEFAULT_TRAJ_SAMPLE = 25
+
+#: trajectory slider maximum (0 keeps its "draw every episode" meaning)
+TRAJ_SAMPLE_MAX = 200
+
+#: episodes drawn per holdout track (outcome counts still cover every episode)
+HOLDOUT_DRAW_EPISODES = 12
 
 #: final checkpoint names that mean "this run produced a usable model"
 _MODEL_FILES = ("model.pt", "model_best.pt", "model_last.pt")
@@ -2176,6 +2217,542 @@ def run_thumbnails_figure(ref: RunRef) -> go.Figure:
     return fig
 
 
+def trajectory_checkpoints(ref: RunRef) -> list[dict]:
+    """The run's eval checkpoints that have telemetry on disk, in step order.
+
+    Args:
+        ref: The run whose ``telemetry/`` directory is scanned.
+
+    Returns:
+        One dict per ``eval_<frames>.parquet`` and the final ``final.parquet``
+        checkpoint: ``label`` (display name), ``path`` (absolute parquet),
+        ``step`` (eval frame count) and ``kind`` (``"eval"``/``"final"``).
+        Empty when the run kept no eval telemetry.
+    """
+    directory = ref.frames_dir
+    if not directory:
+        return []
+    out: list[dict] = []
+    for path in sorted(glob.glob(os.path.join(directory, "eval_*.parquet"))):
+        match = re.fullmatch(r"eval_(\d+)\.parquet", os.path.basename(path))
+        if match is None:
+            continue
+        step = int(match.group(1))
+        out.append(
+            {
+                "label": f"eval @ {step:,}",
+                "path": path,
+                "step": step,
+                "kind": "eval",
+            }
+        )
+    final = os.path.join(directory, "final.parquet")
+    if os.path.isfile(final):
+        data = tbdash._as_dict(ref.record)
+        step = int(
+            (ref.record.train or {}).get("total_env_steps")
+            or (data["spec"] or {}).get("total_env_steps")
+            or tbdash._eval_step(data)
+        )
+        out.append(
+            {
+                "label": f"final @ {step:,}" if step else "final",
+                "path": final,
+                "step": step,
+                "kind": "final",
+            }
+        )
+    out.sort(key=lambda c: (c["step"], c["kind"] != "eval"))
+    return out
+
+
+def checkpoint_tracks(path: str) -> list[str]:
+    """The track names one eval telemetry parquet recorded, sorted.
+
+    Args:
+        path: A telemetry ``.parquet`` file.
+
+    Returns:
+        The unique track names in the file; empty when it is unreadable or
+        carries no ``track`` column.
+    """
+    try:
+        df = telemetry.load_telemetry(path, columns=("track",))
+    except Exception as e:  # noqa: BLE001 - an unreadable file is a view state
+        print(f"[dash] checkpoint tracks unreadable {path} ({type(e).__name__}: {e})")
+        return []
+    if "track" not in df.columns:
+        return []
+    return sorted({str(t) for t in df["track"].dropna().unique()})
+
+
+def sample_episodes(
+    keys: Sequence[tuple[int, int]], k: int, seed: int = 0
+) -> list[tuple[int, int]]:
+    """A seeded, order-stable sample of ``(env, episode)`` keys.
+
+    Args:
+        keys: Episode keys in any order; duplicates are dropped.
+        k: Maximum keys returned; ``k <= 0`` or ``k >= len(keys)`` keeps all.
+        seed: RNG seed, so a redraw with the same seed draws the same paths.
+
+    Returns:
+        The sampled keys in ascending ``(env, episode)`` order.
+    """
+    unique = sorted({(int(env), int(ep)) for env, ep in keys})
+    if k <= 0 or int(k) >= len(unique):
+        return unique
+    rng = np.random.default_rng(seed)
+    picked = np.sort(rng.choice(len(unique), size=int(k), replace=False))
+    return [unique[int(i)] for i in picked]
+
+
+def _episode_keys(d: pd.DataFrame) -> list[tuple[int, int]]:
+    """Episode keys of one track with at least two non-terminal poses.
+
+    Args:
+        d: Telemetry rows filtered to one track.
+
+    Returns:
+        ``(env, episode)`` tuples in ascending order.
+    """
+    if not {"env", "episode", "done"} <= set(d.columns):
+        return []
+    live = d[~d["done"].astype(bool)]
+    sizes = live.groupby(["env", "episode"], observed=True).size()
+    return [(int(env), int(ep)) for env, ep in sizes.index[sizes >= 2]]
+
+
+def _episode_subset(d: pd.DataFrame, keys: Sequence[tuple[int, int]]) -> pd.DataFrame:
+    """Rows of the chosen ``(env, episode)`` keys, original order kept.
+
+    Args:
+        d: Telemetry rows filtered to one track.
+        keys: Episode keys to keep.
+
+    Returns:
+        The filtered DataFrame.
+    """
+    index = pd.MultiIndex.from_arrays(
+        [d["env"].astype(np.int64), d["episode"].astype(np.int64)]
+    )
+    return d[index.isin(list(keys))]
+
+
+def _polylines(d: pd.DataFrame) -> list[np.ndarray]:
+    """Per-episode pose polylines using trackplots' segment rules.
+
+    Args:
+        d: Telemetry rows of the episodes to draw.
+
+    Returns:
+        One ``(N, 2)`` pose array per drawable episode.
+    """
+    out = []
+    for segments, _ in trackplots._episode_segments(d, "speed", None):
+        out.append(np.concatenate([segments[:, 0, :], segments[-1:, 1, :]], axis=0))
+    return out
+
+
+def trajectory_payload(
+    ref: RunRef, path: str, track: str, k: int = 0, seed: int = 0
+) -> dict:
+    """Drawable trajectories of one eval checkpoint on one track.
+
+    Args:
+        ref: The run the checkpoint belongs to.
+        path: ``eval_*.parquet`` or ``final.parquet`` checkpoint.
+        track: Track to draw.
+        k: Episodes to sample (``0`` keeps every episode).
+        seed: Sampling seed.
+
+    Returns:
+        Dict with ``episodes_total``, ``episodes_drawn``, ``polylines``
+        (``(N, 2)`` pose arrays), ``exits`` (``(M, 2)`` off-track poses) and
+        ``error`` (a human-readable reason when nothing is drawable, else
+        None).
+    """
+    empty = {
+        "episodes_total": 0,
+        "episodes_drawn": 0,
+        "polylines": [],
+        "exits": np.zeros((0, 2)),
+        "error": None,
+    }
+    try:
+        df = telemetry.load_telemetry(path, columns=_TRAJ_COLUMNS)
+    except Exception as e:  # noqa: BLE001 - the panel states the failure
+        return {**empty, "error": f"telemetry unreadable ({type(e).__name__}: {e})"}
+    d = df[df["track"] == track] if "track" in df.columns else df
+    if d.empty:
+        return {**empty, "error": f"the checkpoint has no rows for {track!r}"}
+    keys = _episode_keys(d)
+    if not keys:
+        return {**empty, "error": f"the checkpoint has no drawable episodes for {track!r}"}
+    drawn = _episode_subset(d, sample_episodes(keys, k, seed))
+    try:
+        polylines = _polylines(drawn)
+        exits = trackplots._crash_positions(drawn)
+    except (KeyError, ValueError) as e:
+        return {**empty, "error": f"telemetry not drawable ({type(e).__name__}: {e})"}
+    return {
+        "episodes_total": len(keys),
+        "episodes_drawn": len(polylines),
+        "polylines": polylines,
+        "exits": exits,
+        "error": None,
+    }
+
+
+def _polyline_xy(polylines: Sequence[np.ndarray]) -> tuple[list, list]:
+    """Stitch pose arrays into x/y lists with ``None`` gaps between episodes.
+
+    Args:
+        polylines: ``(N, 2)`` pose arrays, one per episode.
+
+    Returns:
+        ``(xs, ys)`` lists for one plotly line trace.
+    """
+    xs: list = []
+    ys: list = []
+    for pts in polylines:
+        xs.extend(pts[:, 0].tolist() + [None])
+        ys.extend(pts[:, 1].tolist() + [None])
+    return xs, ys
+
+
+def _trajectory_figure(
+    ref: RunRef, payload: dict, track: str, label: str
+) -> go.Figure:
+    """Draw a sampled trajectory payload over the track outline.
+
+    Args:
+        ref: The run being drawn (named in the title).
+        payload: A :func:`trajectory_payload` result.
+        track: Track whose route draws the outline.
+        label: Checkpoint label shown in the title.
+
+    Returns:
+        The plotly figure, or the message figure when the payload is empty.
+    """
+    if payload.get("error"):
+        return _empty_fig(f"{ref.name} — {payload['error']}")
+    route = _route_or_none(track)
+    if route is None:
+        return _empty_fig(f"no route in the catalog for {track!r}")
+    fig = go.Figure()
+    for trace in _outline_traces(route):
+        fig.add_trace(trace)
+    fig.add_trace(_start_trace(route))
+    if payload["polylines"]:
+        xs, ys = _polyline_xy(payload["polylines"])
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="lines",
+                line={"color": "#1f77b4", "width": 1.2},
+                name="trajectories",
+                hoverinfo="skip",
+            )
+        )
+    exits = payload["exits"]
+    if len(exits):
+        fig.add_trace(
+            go.Scatter(
+                x=exits[:, 0],
+                y=exits[:, 1],
+                mode="markers",
+                marker={
+                    "symbol": "x",
+                    "size": 8,
+                    "color": "#d62728",
+                    "line": {"width": 1.2, "color": "#7f0000"},
+                },
+                name="off-track exit",
+                hovertemplate="exit at (%{x:.2f}, %{y:.2f})<extra></extra>",
+            )
+        )
+    note = (
+        f"showing {payload['episodes_drawn']:,} of {payload['episodes_total']:,} "
+        f"episodes (seeded sample) · {len(exits):,} off-track exits"
+    )
+    return _map_layout(
+        fig, f"{track} — {ref.name} · {label}<br><sup>{note}</sup>"
+    )
+
+
+def trajectory_figure(
+    ref: RunRef,
+    checkpoint: dict | str,
+    track: str,
+    *,
+    label: str | None = None,
+    k: int = 0,
+    seed: int = 0,
+) -> go.Figure:
+    """The per-eval trajectory panel for one checkpoint and one track.
+
+    Args:
+        ref: The run to draw.
+        checkpoint: A :func:`trajectory_checkpoints` entry, or its parquet path.
+        track: Track to draw.
+        label: Title label; defaults to the matching checkpoint entry's label.
+        k: Episodes to sample (``0`` keeps every episode).
+        seed: Sampling seed.
+
+    Returns:
+        The plotly figure (message figure when nothing is drawable).
+    """
+    if isinstance(checkpoint, str):
+        path = checkpoint
+        known = next(
+            (c for c in trajectory_checkpoints(ref) if c["path"] == path), None
+        )
+        label = label or (known["label"] if known else os.path.basename(path))
+    else:
+        path = checkpoint["path"]
+        label = label or checkpoint["label"]
+    payload = trajectory_payload(ref, path, track, k, seed)
+    return _trajectory_figure(ref, payload, track, label)
+
+
+def _holdout_counts(df: pd.DataFrame) -> dict:
+    """Evaluator-shaped outcome counts from one holdout telemetry table.
+
+    The definitions match ``experiment.evaluator.aggregate_episodes``: only
+    episodes that ended inside the window count, completion is cumulative
+    progress reaching one track length, a halt is the terminal row's
+    ``off_track`` (the recorder's ``offtrack | flipped``), clean is completed
+    and not halted, and mean speed is the mean of progress / episode time.
+
+    Args:
+        df: A ``holdout_<track>.parquet`` telemetry table.
+
+    Returns:
+        Dict with ``episodes``, ``completion``, ``clean``, ``halts`` and
+        ``mean_speed`` (NaN rates when nothing ended).
+
+    Raises:
+        ValueError: If the table lacks the columns the counts need.
+    """
+    needed = {"env", "episode", "progress_delta", "track_len", "dt", "done", "off_track"}
+    missing = needed - set(df.columns)
+    if missing:
+        raise ValueError(f"missing columns {sorted(missing)}")
+    done = df["done"].astype(bool)
+    if not done.any():
+        return {
+            "episodes": 0,
+            "completion": float("nan"),
+            "clean": float("nan"),
+            "halts": 0,
+            "mean_speed": float("nan"),
+        }
+    keys = ["env", "episode"]
+    grouped = df.groupby(keys, observed=True)
+    ended = grouped["done"].any()
+    progress = grouped["progress_delta"].sum()
+    track_len = grouped["track_len"].first()
+    steps = grouped.size()
+    dt = grouped["dt"].first()
+    terminal = df[done].groupby(keys, observed=True)["off_track"].max()
+    halt = terminal.reindex(ended.index, fill_value=False).astype(bool)
+    completed = (progress >= track_len) & ended
+    episodes = int(ended.sum())
+    return {
+        "episodes": episodes,
+        "completion": float(completed.sum() / episodes),
+        "clean": float((completed & ~halt).sum() / episodes),
+        "halts": int(halt.sum()),
+        "mean_speed": float((progress / (steps * dt))[ended].mean()),
+    }
+
+
+def holdout_payload(ref: RunRef) -> dict:
+    """Per-track holdout outcomes and drawable paths from one run.
+
+    Args:
+        ref: The run whose ``telemetry/holdout_*.parquet`` files are read.
+
+    Returns:
+        Dict with ``rows`` (one per read track: outcome counts plus sampled
+        ``polylines``/``exits``), ``files`` (track names found), ``unreadable``
+        (tracks whose file failed), ``record_only`` (record holdout tracks
+        with no parquet) and ``missing`` (True when no holdout file exists).
+    """
+    data = tbdash._as_dict(ref.record)
+    record_tracks = sorted(data["holdout"])
+    directory = ref.frames_dir
+    files = (
+        sorted(glob.glob(os.path.join(directory, "holdout_*.parquet")))
+        if directory
+        else []
+    )
+    rows: list[dict] = []
+    unreadable: list[str] = []
+    found: list[str] = []
+    for path in files:
+        track = os.path.basename(path)[len("holdout_"):-len(".parquet")]
+        found.append(track)
+        try:
+            df = telemetry.load_telemetry(path, columns=_HOLDOUT_COLUMNS)
+            counts = _holdout_counts(df)
+        except Exception as e:  # noqa: BLE001 - one bad track never hides the rest
+            print(f"[dash] holdout telemetry {track!r} unreadable ({type(e).__name__}: {e})")
+            unreadable.append(track)
+            continue
+        d = df[df["track"] == track] if "track" in df.columns else df
+        try:
+            sample = _episode_subset(
+                d, sample_episodes(_episode_keys(d), HOLDOUT_DRAW_EPISODES, 0)
+            )
+            polylines = _polylines(sample)
+            exits = trackplots._crash_positions(sample)
+        except (KeyError, ValueError) as e:
+            print(f"[dash] holdout paths {track!r} skipped ({type(e).__name__}: {e})")
+            polylines, exits = [], np.zeros((0, 2))
+        rows.append(
+            {
+                "track": track,
+                **counts,
+                "polylines": polylines,
+                "exits": exits,
+                "episodes_drawn": len(polylines),
+            }
+        )
+    return {
+        "rows": rows,
+        "files": found,
+        "unreadable": unreadable,
+        "record_only": [t for t in record_tracks if t not in found],
+        "missing": not files,
+    }
+
+
+def holdout_outcomes(ref: RunRef) -> list[dict]:
+    """Per-track outcome counts recomputed from ``telemetry/holdout_*.parquet``.
+
+    Args:
+        ref: The run to read.
+
+    Returns:
+        One dict per read track with ``track``, ``episodes``, ``completion``,
+        ``clean``, ``halts`` and ``mean_speed``; empty when the run kept no
+        holdout telemetry.
+    """
+    keys = ("track", "episodes", "completion", "clean", "halts", "mean_speed")
+    return [{k: row[k] for k in keys} for row in holdout_payload(ref)["rows"]]
+
+
+def _pct(value: float) -> str:
+    """Format a rate as a percentage, or ``n/a`` when non-finite."""
+    return "n/a" if not math.isfinite(value) else f"{value:.0%}"
+
+
+def _mps(value: float) -> str:
+    """Format a speed in m/s, or ``n/a`` when non-finite."""
+    return "n/a" if not math.isfinite(value) else f"{value:.2f} m/s"
+
+
+def _holdout_panel_title(row: dict) -> str:
+    """Subplot title carrying one holdout track's counts (trainer vocabulary)."""
+    return (
+        f"{row['track']}<br><sup>{row['episodes']:,} eps · "
+        f"{_pct(row['completion'])} completion · {_pct(row['clean'])} clean · "
+        f"{row['halts']:,} halts · {_mps(row['mean_speed'])}</sup>"
+    )
+
+
+def holdout_figure(ref: RunRef, payload: dict | None = None) -> go.Figure:
+    """One panel per holdout track: outline, driven paths, outcome counts.
+
+    Args:
+        ref: The run to draw.
+        payload: Optional cached :func:`holdout_payload` result; None reads
+            the run's holdout telemetry.
+
+    Returns:
+        The plotly figure, or a message figure naming the missing telemetry.
+    """
+    payload = holdout_payload(ref) if payload is None else payload
+    rows = payload["rows"]
+    if not rows:
+        detail = (
+            "no `telemetry/holdout_*.parquet` file"
+            if payload["missing"]
+            else "every holdout file was unreadable"
+        )
+        return _empty_fig(
+            f"{ref.name} has no holdout telemetry ({detail}) — "
+            "per-track outcomes cannot be drawn"
+        )
+    cols = min(3, len(rows))
+    nrows = math.ceil(len(rows) / cols)
+    fig = make_subplots(
+        rows=nrows,
+        cols=cols,
+        subplot_titles=[_holdout_panel_title(r) for r in rows],
+        horizontal_spacing=0.06,
+        vertical_spacing=0.10,
+    )
+    for i, row in enumerate(rows):
+        r, c = divmod(i, cols)
+        route = _route_or_none(row["track"])
+        if route is not None:
+            for trace in _outline_traces(route):
+                fig.add_trace(trace, row=r + 1, col=c + 1)
+            fig.add_trace(_start_trace(route), row=r + 1, col=c + 1)
+        if row["polylines"]:
+            xs, ys = _polyline_xy(row["polylines"])
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines",
+                    line={"color": "#1f77b4", "width": 1.0},
+                    name="trajectories",
+                    showlegend=False,
+                    hoverinfo="skip",
+                ),
+                row=r + 1,
+                col=c + 1,
+            )
+        if len(row["exits"]):
+            fig.add_trace(
+                go.Scatter(
+                    x=row["exits"][:, 0],
+                    y=row["exits"][:, 1],
+                    mode="markers",
+                    marker={
+                        "symbol": "x",
+                        "size": 6,
+                        "color": "#d62728",
+                        "line": {"width": 1.0, "color": "#7f0000"},
+                    },
+                    name="off-track exit",
+                    showlegend=False,
+                    hovertemplate="exit at (%{x:.2f}, %{y:.2f})<extra></extra>",
+                ),
+                row=r + 1,
+                col=c + 1,
+            )
+        axis = i + 1
+        anchor = "x" if axis == 1 else f"x{axis}"
+        fig.update_yaxes(scaleanchor=anchor, scaleratio=1, row=r + 1, col=c + 1)
+    fig.update_xaxes(showgrid=False, zeroline=False)
+    fig.update_yaxes(showgrid=False, zeroline=False)
+    fig.update_layout(
+        title=f"{ref.name} — per-track holdout outcomes "
+        f"({len(rows)} track{'' if len(rows) == 1 else 's'})",
+        height=340 * nrows,
+        showlegend=False,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 70, "b": 20},
+    )
+    return fig
+
+
 def iqm_figure(cmp: dict[str, Any]) -> go.Figure:
     """IQM bars with the stratified-bootstrap 95% CI per method."""
     methods = cmp["methods"]
@@ -2568,6 +3145,9 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         "map_cache": {},
         "halt_cache": {},
         "curve_cache": {},
+        "traj_cache": {},
+        "holdout_cache": {},
+        "ckpt_tracks_cache": {},
         "best_name": None,
         "top_names": [],
         "anchors_path": _discover_anchors(root, anchors_path),
@@ -2586,6 +3166,9 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         state["map_cache"] = {}
         state["halt_cache"] = {}
         state["curve_cache"] = {}
+        state["traj_cache"] = {}
+        state["holdout_cache"] = {}
+        state["ckpt_tracks_cache"] = {}
 
     def _apply_scope(study: str | None) -> None:
         """Point every tab at one study; an unknown/None study clears them."""
@@ -2849,6 +3432,179 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         value = min(int(halt_k) if halt_k else DEFAULT_HALT_SAMPLE, maximum)
         return maximum, max(value, 1), True
 
+    def _cached_trajectory(ref: RunRef, path: str, track: str, k: int) -> dict:
+        """One checkpoint's trajectory payload, cached per run/track/sample."""
+        key = (ref.name, path, track, int(k), 0)
+        cache = state["traj_cache"]
+        if key not in cache:
+            cache[key] = trajectory_payload(ref, path, track, k, 0)
+        return cache[key]
+
+    def _cached_holdout(ref: RunRef) -> dict:
+        """One run's holdout payload, cached per run."""
+        cache = state["holdout_cache"]
+        if ref.name not in cache:
+            cache[ref.name] = holdout_payload(ref)
+        return cache[ref.name]
+
+    def _cached_tracks(path: str) -> list[str]:
+        """One checkpoint's track list, cached per parquet path."""
+        cache = state["ckpt_tracks_cache"]
+        if path not in cache:
+            cache[path] = checkpoint_tracks(path)
+        return cache[path]
+
+    def _panel_caption(
+        ref: RunRef,
+        checkpoint: dict | None,
+        track: str | None,
+        trajectory: dict,
+        holdout: dict,
+    ) -> str:
+        """The two-line caption under the trajectory and holdout panels."""
+        if checkpoint is None or track is None:
+            shown = (
+                f"**No eval telemetry for `{ref.name}`** — no `eval_*.parquet` "
+                "or `final.parquet` checkpoint, so no trajectory can be drawn. "
+                "The holdout panel still reads `telemetry/holdout_*.parquet`."
+            )
+        elif trajectory.get("error"):
+            shown = (
+                f"**Trajectory — {track} at {checkpoint['label']}:** "
+                f"{trajectory['error']}."
+            )
+        else:
+            shown = (
+                f"**Trajectory — `{ref.name}` · {checkpoint['label']} · "
+                f"`{track}`:** showing {trajectory['episodes_drawn']:,} of "
+                f"{trajectory['episodes_total']:,} episodes (seeded sample) · "
+                f"{len(trajectory['exits']):,} off-track exits."
+            )
+        if holdout["rows"]:
+            n = len(holdout["rows"])
+            noted = (
+                f"**Holdout — `{ref.name}`:** {n} track{'' if n == 1 else 's'} "
+                "read from `telemetry/holdout_*.parquet`; counts cover every "
+                f"recorded episode, paths sample up to {HOLDOUT_DRAW_EPISODES} "
+                "per track (seeded)."
+            )
+            if holdout["record_only"]:
+                noted += (
+                    " No telemetry for record track(s): "
+                    + ", ".join(f"`{t}`" for t in holdout["record_only"])
+                    + "."
+                )
+            if holdout["unreadable"]:
+                noted += (
+                    " Unreadable: "
+                    + ", ".join(f"`{t}`" for t in holdout["unreadable"])
+                    + "."
+                )
+        else:
+            noted = (
+                f"**Holdout — no holdout telemetry for `{ref.name}`** "
+                "(no `telemetry/holdout_*.parquet`): per-track outcomes "
+                "cannot be drawn."
+            )
+        return f"{shown}  \n{noted}"
+
+    def _panel_values(
+        names: Sequence[str],
+        panel_run: str | None,
+        traj_track: str | None,
+        traj_ckpt: str | None,
+        traj_k: int | None,
+    ) -> dict:
+        """The run/track/checkpoint panel state and both figures for a scope.
+
+        Args:
+            names: Selected model names (the panel run choices).
+            panel_run: Chosen run, or None for the first selected model.
+            traj_track: Chosen trajectory track, or None for the first one.
+            traj_ckpt: Chosen checkpoint path, or None for the latest one.
+            traj_k: Episodes to draw (0 keeps every episode).
+
+        Returns:
+            Dict of Gradio updates and figures: ``run``, ``track``, ``ckpt``,
+            ``trajectory``, ``holdout`` and ``caption``.
+        """
+        choices = [n for n in dict.fromkeys(names or []) if n in state["by_name"]]
+        chosen = panel_run if panel_run in choices else (choices[0] if choices else None)
+        k = int(traj_k) if traj_k is not None else DEFAULT_TRAJ_SAMPLE
+        if chosen is None:
+            message = (
+                "Select a study and a subset with at least one recorded model "
+                "to draw its eval trajectories and per-track holdout."
+            )
+            return {
+                "run": gr.update(choices=[], value=None),
+                "track": gr.update(choices=[], value=None),
+                "ckpt": gr.update(choices=[], value=None),
+                "trajectory": _empty_fig(message),
+                "holdout": _empty_fig(message),
+                "caption": f"**Trajectory and holdout panels** — {message}",
+            }
+        ref = state["by_name"][chosen]
+        checkpoints = trajectory_checkpoints(ref)
+        checkpoint: dict | None = None
+        path: str | None = None
+        tracks: list[str] = []
+        track: str | None = None
+        if checkpoints:
+            paths = [c["path"] for c in checkpoints]
+            path = traj_ckpt if traj_ckpt in paths else paths[-1]
+            assert isinstance(path, str)
+            checkpoint = next(c for c in checkpoints if c["path"] == path)
+            tracks = _cached_tracks(path)
+            track = traj_track if traj_track in tracks else (tracks[0] if tracks else None)
+        if checkpoint is None or track is None or path is None:
+            trajectory = {
+                "episodes_total": 0,
+                "episodes_drawn": 0,
+                "polylines": [],
+                "exits": np.zeros((0, 2)),
+                "error": (
+                    "no eval telemetry checkpoint (eval_*.parquet / final.parquet)"
+                    if checkpoint is None
+                    else f"checkpoint {checkpoint['label']} has no tracks"
+                ),
+            }
+            traj_fig = _empty_fig(
+                f"{ref.name} — {trajectory['error']} — no trajectory to draw"
+            )
+        else:
+            trajectory = _cached_trajectory(ref, path, track, k)
+            traj_fig = _trajectory_figure(ref, trajectory, track, checkpoint["label"])
+        holdout = _cached_holdout(ref)
+        return {
+            "run": gr.update(choices=choices, value=chosen),
+            "track": gr.update(
+                choices=tracks, value=track, interactive=bool(tracks)
+            ),
+            "ckpt": gr.update(
+                choices=[(c["label"], c["path"]) for c in checkpoints],
+                value=checkpoint["path"] if checkpoint else None,
+                interactive=bool(checkpoints),
+            ),
+            "trajectory": traj_fig,
+            "holdout": holdout_figure(ref, holdout),
+            "caption": _panel_caption(ref, checkpoint, track, trajectory, holdout),
+        }
+
+    def _render_panels(panel_run, traj_track, traj_ckpt, traj_k):
+        """Run/track/checkpoint change: redraw both panels from cached reads."""
+        p = _panel_values(
+            state["top_names"], panel_run, traj_track, traj_ckpt, traj_k
+        )
+        return (
+            p["run"],
+            p["track"],
+            p["ckpt"],
+            p["trajectory"],
+            p["holdout"],
+            p["caption"],
+        )
+
     def _models_values(k, subset, picked, model_track, halt_k, window):
         """Every MODELS output, from the cached index and cached telemetry."""
         rows = state["index"]
@@ -2966,9 +3722,13 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             )
         return "\n\n".join(notes)
 
-    def _render_models(k, subset, picked, model_track, halt_k, window):
+    def _render_models(k, subset, picked, model_track, halt_k, window,
+                       panel_run=None, traj_track=None, traj_ckpt=None, traj_k=None):
         """MODELS outputs only (subset/track/window changes, no rescan)."""
         v = _models_values(k, subset, picked, model_track, halt_k, window)
+        p = _panel_values(
+            state["top_names"], panel_run, traj_track, traj_ckpt, traj_k
+        )
         return (
             v["scope"],
             v["card"],
@@ -2983,19 +3743,29 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                 interactive=v["halt_interactive"],
             ),
             gr.update(visible=False),
+            p["run"],
+            p["track"],
+            p["ckpt"],
+            p["trajectory"],
+            p["holdout"],
+            p["caption"],
         )
 
-    def _on_halt_k(halt_k, subset, picked, model_track, window, top_k):
+    def _on_halt_k(halt_k, subset, picked, model_track, window, top_k,
+                   panel_run, traj_track, traj_ckpt, traj_k):
         """Resample the halt map when its sample size changes (no reload)."""
-        return _render_models(top_k, subset, picked, model_track, halt_k, window)
+        return _render_models(top_k, subset, picked, model_track, halt_k, window,
+                              panel_run, traj_track, traj_ckpt, traj_k)
 
     def _clear_study(study, track, sort_by, sort_dir, methods, baseline,
                      conditions, seeds, names, best_k, subset, top_k, picked,
-                     model_track, halt_k, window):
+                     model_track, halt_k, window, panel_run=None,
+                     traj_track=None, traj_ckpt=None, traj_k=None):
         """Drop the study selection and re-render every tab from the scan."""
         return _scope_outputs(
             None, track, sort_by, sort_dir, methods, baseline, conditions, seeds,
             names, best_k, subset, top_k, picked, model_track, halt_k, window,
+            panel_run, traj_track, traj_ckpt, traj_k,
         )
 
     def _models_picked_choices() -> list[tuple[str, str]]:
@@ -3008,6 +3778,7 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
     def _scope_outputs(
         study, track, sort_by, sort_dir, methods, baseline, conditions, seeds, names,
         best_k, subset, top_k, picked, model_track, halt_k, window,
+        panel_run=None, traj_track=None, traj_ckpt=None, traj_k=None,
     ):
         """Every tab, after the scope (study) changed or the disk was rescanned."""
         _apply_scope(study)
@@ -3029,6 +3800,9 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         )
         best_fig, worst_fig = best_worst_figures(state["runs"])
         models = _models_values(top_k, subset, kept_picked, model_track, halt_k, window)
+        panels = _panel_values(
+            state["top_names"], panel_run, traj_track, traj_ckpt, traj_k
+        )
         scope, summary, scores_fig, bestk = _render_conditions(
             kept_conditions, kept_seeds, kept_names, best_k
         )
@@ -3091,17 +3865,25 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             summary,
             scores_fig,
             bestk,
+            panels["run"],
+            panels["track"],
+            panels["ckpt"],
+            panels["trajectory"],
+            panels["holdout"],
+            panels["caption"],
         )
 
     def _refresh(
         study, track, sort_by, sort_dir, methods, baseline, conditions, seeds, names,
         best_k, subset, top_k, picked, model_track, halt_k, window,
+        panel_run=None, traj_track=None, traj_ckpt=None, traj_k=None,
     ):
         """Re-scan the disk, keep the study in scope when it still exists."""
         _rescan()
         return _scope_outputs(
             study, track, sort_by, sort_dir, methods, baseline, conditions, seeds,
             names, best_k, subset, top_k, picked, model_track, halt_k, window,
+            panel_run, traj_track, traj_ckpt, traj_k,
         )
 
     def _status_outputs(name: str | None):
@@ -3219,6 +4001,41 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                         scale=2,
                     )
                     halt_md = gr.Markdown(initial[11], scale=3)
+                gr.Markdown(
+                    "#### Eval trajectories and per-track holdout\n"
+                    "Both panels read only the run's own records and telemetry, "
+                    "on demand — the figures the trainer no longer writes."
+                )
+                with gr.Row():
+                    panel_run_dd = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        label="Panel run (from the selected models)",
+                        scale=3,
+                    )
+                    traj_track_dd = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        label="Trajectory track",
+                        scale=2,
+                    )
+                    traj_ckpt_dd = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        label="Trajectory checkpoint (eval step)",
+                        scale=2,
+                    )
+                    traj_k_sl = gr.Slider(
+                        minimum=0,
+                        maximum=TRAJ_SAMPLE_MAX,
+                        value=DEFAULT_TRAJ_SAMPLE,
+                        step=1,
+                        label="Trajectories to draw (0 = all)",
+                        scale=1,
+                    )
+                traj_plot = gr.Plot(value=initial[42])
+                holdout_plot = gr.Plot(value=initial[43])
+                panels_md = gr.Markdown(initial[44])
             with gr.Tab("CONDITIONS"):
                 scope_md = gr.Markdown(initial[35])
                 with gr.Row():
@@ -3318,7 +4135,8 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         scope_inputs = [
             study_dd, track_dd, sort_by, sort_dir, cond_cb, base_dd, conds_cbg,
             seeds_cbg, run_dd, best_k_sl, subset_rd, top_k_sl, picked_dd,
-            model_track_dd, halt_k_sl, window_sl,
+            model_track_dd, halt_k_sl, window_sl, panel_run_dd, traj_track_dd,
+            traj_ckpt_dd, traj_k_sl,
         ]
         scope_outputs = [
             header, study_dd, models_scope, model_card, status_group, status_md,
@@ -3328,19 +4146,30 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             cond_cb, base_dd, analysis_md, iqm_fig, profile_fig, improve_fig,
             strip_fig, runs_df_ui, run_summary, thumbs, conds_cbg, seeds_cbg,
             run_dd, best_k_sl, scope_md, summary_df_ui, scores_plot, bestk_df_ui,
+            panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_plot, holdout_plot,
+            panels_md,
         ]
+        panel_outputs = [panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_plot,
+                         holdout_plot, panels_md]
         study_dd.change(_scope_outputs, scope_inputs, scope_outputs)
         clear_study.click(_clear_study, scope_inputs, scope_outputs)
-        models_inputs = [top_k_sl, subset_rd, picked_dd, model_track_dd, halt_k_sl, window_sl]
+        models_inputs = [top_k_sl, subset_rd, picked_dd, model_track_dd, halt_k_sl,
+                         window_sl, panel_run_dd, traj_track_dd, traj_ckpt_dd,
+                         traj_k_sl]
         models_outputs = [models_scope, model_card, top_df, iqm_plot, curve_plot,
-                          halt_plot, halt_md, halt_k_sl, status_group]
+                          halt_plot, halt_md, halt_k_sl, status_group,
+                          *panel_outputs]
         for control in (subset_rd, top_k_sl, picked_dd, model_track_dd, window_sl):
             control.change(_render_models, models_inputs, models_outputs)
         halt_k_sl.change(
             _on_halt_k,
-            [halt_k_sl, subset_rd, picked_dd, model_track_dd, window_sl, top_k_sl],
+            [halt_k_sl, subset_rd, picked_dd, model_track_dd, window_sl, top_k_sl,
+             panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_k_sl],
             models_outputs,
         )
+        panel_inputs = [panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_k_sl]
+        for control in panel_inputs:
+            control.change(_render_panels, panel_inputs, panel_outputs)
         status_btn.click(_show_best_status, None, [status_group, status_md, status_table])
         top_df.select(_on_top_select, None, [status_group, status_md, status_table])
         cond_inputs = [conds_cbg, seeds_cbg, run_dd, best_k_sl]

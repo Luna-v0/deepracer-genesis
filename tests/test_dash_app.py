@@ -180,6 +180,54 @@ def campaign_tree(tmp_path):
     return root
 
 
+@pytest.fixture()
+def telemetry_tree(tmp_path):
+    """One run with eval checkpoints and per-track holdout telemetry.
+
+    The record's holdout block is rewritten to the counts the telemetry
+    encodes (six complete episodes on each track, with two halts on
+    ``TRACK_A``), so the holdout panel can be checked against what the
+    trainer reported.
+    """
+    root = str(tmp_path / "runs")
+    _write_run(root, "study", "cond", 0, 0.5)
+    run_dir = os.path.join(root, "study", "cond", "seed_0")
+    _write_telemetry(
+        run_dir, TRACK_A, halts=2, episodes=4, name="eval_{frames:010d}.parquet", frames=400
+    )
+    _write_telemetry(
+        run_dir, TRACK_B, halts=1, episodes=3, name="eval_{frames:010d}.parquet", frames=800
+    )
+    _write_telemetry(run_dir, TRACK_A, halts=1, episodes=3, name="final.parquet")
+    _write_telemetry(
+        run_dir, TRACK_A, halts=2, episodes=6, name="holdout_{track}.parquet"
+    )
+    _write_telemetry(
+        run_dir, TRACK_B, halts=0, episodes=3, name="holdout_{track}.parquet"
+    )
+    record = EvalRecord.load(os.path.join(run_dir, "eval_record.json"))
+    record.holdout = {
+        TRACK_A: {
+            "episodes": 6,
+            "completion_rate": 1.0,
+            "clean_completion_rate": 4 / 6,
+            "halts": 2,
+            "halt_rate": 2 / 6,
+            "mean_speed_mps": 50.0,
+        },
+        TRACK_B: {
+            "episodes": 3,
+            "completion_rate": 1.0,
+            "clean_completion_rate": 1.0,
+            "halts": 0,
+            "halt_rate": 0.0,
+            "mean_speed_mps": 50.0,
+        },
+    }
+    record.save(run_dir)
+    return root
+
+
 def _campaign_index(root: str) -> list[app.RunRow]:
     """The cached comparison index of a campaign tree."""
     return app.run_index(app.list_runs(root))
@@ -819,6 +867,120 @@ def test_sample_halts_is_seeded_bounded_and_spread_across_runs():
     assert len(app.sample_halts(points, 100, seed=0)) == 30  # bounded by the total
     assert app.sample_halts(points, 0, seed=0) == []
     assert app.sample_halts([], 10, seed=0) == []
+
+
+def test_run_with_telemetry_yields_both_panels(telemetry_tree):
+    ref = app.list_runs(telemetry_tree)[0]
+    checkpoints = app.trajectory_checkpoints(ref)
+    assert len(checkpoints) == 3
+
+    fig = app.trajectory_figure(ref, checkpoints[0], TRACK_A, k=2, seed=3)
+    assert isinstance(fig, go.Figure)
+    assert "showing 2 of 4 episodes" in fig.layout.title.text
+    assert any(getattr(t, "name", "") == "off-track exit" for t in fig.data)
+
+    outcomes = {row["track"]: row for row in app.holdout_outcomes(ref)}
+    for track, reported in ref.record.holdout.items():
+        assert outcomes[track]["episodes"] == reported["episodes"]
+        assert outcomes[track]["completion"] == pytest.approx(
+            reported["completion_rate"]
+        )
+        assert outcomes[track]["clean"] == pytest.approx(
+            reported["clean_completion_rate"]
+        )
+        assert outcomes[track]["halts"] == reported["halts"]
+        assert outcomes[track]["mean_speed"] == pytest.approx(
+            reported["mean_speed_mps"]
+        )
+
+    hold = app.holdout_figure(ref)
+    assert isinstance(hold, go.Figure)
+    titles = " ".join(a.text for a in hold.layout.annotations)
+    assert TRACK_A in titles and "6 eps" in titles and "2 halts" in titles
+
+    demo = app.build_app(telemetry_tree)
+    _scope_out(demo, "study")
+    out = _handler(demo, "_render_panels")(
+        ref.name, TRACK_A, checkpoints[0]["path"], 2
+    )
+    assert isinstance(out[3], go.Figure) and isinstance(out[4], go.Figure)
+    assert "showing 2 of 4 episodes" in out[3].layout.title.text
+    assert TRACK_A in out[4].layout.title.text or "holdout" in out[4].layout.title.text
+    assert "showing 2 of 4 episodes" in out[5]
+    assert "Holdout" in out[5]
+
+
+def test_holdout_panel_explains_missing_telemetry(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "study", "cond", 0, 0.5)
+    ref = app.list_runs(root)[0]
+
+    fig = app.holdout_figure(ref)
+    assert isinstance(fig, go.Figure)
+    assert "no holdout telemetry" in fig.layout.annotations[0].text
+
+    demo = app.build_app(root)
+    _scope_out(demo, "study")
+    out = _handler(demo, "_render_panels")(ref.name, None, None, 25)
+    assert "no holdout telemetry" in out[4].layout.annotations[0].text
+    assert "no holdout telemetry" in out[5]
+
+
+def test_checkpoint_selector_is_bounded_by_records(telemetry_tree):
+    ref = app.list_runs(telemetry_tree)[0]
+    checkpoints = app.trajectory_checkpoints(ref)
+    assert [os.path.basename(c["path"]) for c in checkpoints] == [
+        "eval_0000000400.parquet",
+        "eval_0000000800.parquet",
+        "final.parquet",
+    ]
+    assert [c["label"] for c in checkpoints] == [
+        "eval @ 400",
+        "eval @ 800",
+        "final @ 1,000",
+    ]
+    assert app.checkpoint_tracks(checkpoints[0]["path"]) == [TRACK_A]
+    assert app.checkpoint_tracks(checkpoints[1]["path"]) == [TRACK_B]
+
+    demo = app.build_app(telemetry_tree)
+    _scope_out(demo, "study")
+    out = _handler(demo, "_render_panels")(ref.name, None, None, 25)
+    assert [os.path.basename(c[1]) for c in out[2]["choices"]] == [
+        os.path.basename(c["path"]) for c in checkpoints
+    ]
+    assert len(out[2]["choices"]) == len(checkpoints)  # nothing invented
+
+
+def test_sample_episodes_is_seeded_and_stable():
+    keys = [(i // 10, i % 10) for i in range(100)]
+    first = app.sample_episodes(keys, 12, seed=7)
+    assert len(first) == 12
+    assert first == app.sample_episodes(list(reversed(keys)), 12, seed=7)
+    assert first != app.sample_episodes(keys, 12, seed=8)
+    assert app.sample_episodes(keys, 0, seed=7) == sorted(keys)
+    assert app.sample_episodes(keys, 500, seed=7) == sorted(keys)
+    assert app.sample_episodes([], 5, seed=7) == []
+
+
+def test_panels_cache_their_telemetry_reads(telemetry_tree, monkeypatch):
+    ref = app.list_runs(telemetry_tree)[0]
+    checkpoints = app.trajectory_checkpoints(ref)
+    demo = app.build_app(telemetry_tree)
+    _scope_out(demo, "study")
+    reads: list[str] = []
+    real = app.telemetry.load_telemetry
+
+    def counting(path, *args, **kwargs):
+        reads.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(app.telemetry, "load_telemetry", counting)
+    render = _handler(demo, "_render_panels")
+    render(ref.name, TRACK_A, checkpoints[0]["path"], 2)
+    first = list(reads)
+    assert first
+    render(ref.name, TRACK_A, checkpoints[0]["path"], 2)
+    assert reads == first
 
 
 # ---------------------------------------------------------------------------

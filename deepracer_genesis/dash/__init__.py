@@ -4,7 +4,9 @@ Public surface lives in :mod:`.app`: the pure data layer (``list_runs``,
 ``load_run``, ``track_table``, ``runs_table``, ``compare_data``), the scope
 layer the MODELS tab drives (``run_study``, ``study_rows``, ``subset_rows``,
 ``selection_iqm``, ``status_payload``, ``halt_track_view``,
-``sample_halts``, ``learning_curve_series``), the condition comparison layer
+``sample_halts``, ``learning_curve_series``, ``trajectory_checkpoints``,
+``trajectory_payload``, ``trajectory_figure``, ``holdout_payload``,
+``holdout_outcomes``, ``holdout_figure``), the condition comparison layer
 (``run_index``, ``condition_summary``, ``best_k_rows``, ``select_rows``,
 ``run_choices``) and the ``build_app`` Blocks factory; launch with
 ``python -m deepracer_genesis.dash.app --root runs --port 8329``.
@@ -22,9 +24,13 @@ if TYPE_CHECKING:
         RunRow,
         best_k_rows,
         build_app,
+        checkpoint_tracks,
         compare_data,
         condition_summary,
         halt_track_view,
+        holdout_figure,
+        holdout_outcomes,
+        holdout_payload,
         learning_curve_series,
         list_runs,
         load_run,
@@ -32,6 +38,7 @@ if TYPE_CHECKING:
         run_index,
         run_study,
         runs_table,
+        sample_episodes,
         sample_halts,
         select_rows,
         selection_iqm,
@@ -39,6 +46,9 @@ if TYPE_CHECKING:
         study_rows,
         subset_rows,
         track_table,
+        trajectory_checkpoints,
+        trajectory_figure,
+        trajectory_payload,
     )
 
 __all__ = [
@@ -49,9 +59,13 @@ __all__ = [
     "RunRow",
     "best_k_rows",
     "build_app",
+    "checkpoint_tracks",
     "compare_data",
     "condition_summary",
     "halt_track_view",
+    "holdout_figure",
+    "holdout_outcomes",
+    "holdout_payload",
     "learning_curve_series",
     "list_runs",
     "load_run",
@@ -59,6 +73,7 @@ __all__ = [
     "run_index",
     "run_study",
     "runs_table",
+    "sample_episodes",
     "sample_halts",
     "select_rows",
     "selection_iqm",
@@ -66,6 +81,9 @@ __all__ = [
     "study_rows",
     "subset_rows",
     "track_table",
+    "trajectory_checkpoints",
+    "trajectory_figure",
+    "trajectory_payload",
 ]
 
 
