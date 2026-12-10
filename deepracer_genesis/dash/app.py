@@ -2477,9 +2477,12 @@ def _trajectory_figure(
         f"showing {payload['episodes_drawn']:,} of {payload['episodes_total']:,} "
         f"episodes (seeded sample) · {len(exits):,} off-track exits"
     )
-    return _map_layout(
+    fig = _map_layout(
         fig, f"{track} — {ref.name} · {label}<br><sup>{note}</sup>"
     )
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False)
+    return fig
 
 
 def trajectory_figure(
@@ -2740,8 +2743,8 @@ def holdout_figure(ref: RunRef, payload: dict | None = None) -> go.Figure:
         axis = i + 1
         anchor = "x" if axis == 1 else f"x{axis}"
         fig.update_yaxes(scaleanchor=anchor, scaleratio=1, row=r + 1, col=c + 1)
-    fig.update_xaxes(showgrid=False, zeroline=False)
-    fig.update_yaxes(showgrid=False, zeroline=False)
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False)
     fig.update_layout(
         title=f"{ref.name} — per-track holdout outcomes "
         f"({len(rows)} track{'' if len(rows) == 1 else 's'})",
