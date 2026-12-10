@@ -981,6 +981,11 @@ class Evaluation(Stage):
         telemetry_envs: envs recorded in periodic-eval telemetry (None = all).
         keep_checkpoints: ``"best_last"`` (model.pt + last + best) or ``"all"``.
         best_metric: higher-is-better eval metric that picks ``model_best.pt``.
+        keep_dr: catalog knob names kept ACTIVE in the out-of-loop holdout
+            while every other knob stays nominal (empty = today's nominal
+            holdout; ``("*",)`` = the whole training condition). A study whose
+            condition is a randomised knob must name it here, or the holdout
+            scores the policy where the treatment is absent.
         KIND: Stage category tag (eval).
     """
 
@@ -992,6 +997,7 @@ class Evaluation(Stage):
     telemetry_envs: int | None = 64
     keep_checkpoints: str = "best_last"
     best_metric: str = "mean_progress_m"
+    keep_dr: tuple[str, ...] = ()
 
     KIND = "eval"
 
@@ -1004,7 +1010,8 @@ class Evaluation(Stage):
             gui=self.gui,
             telemetry_envs=self.telemetry_envs,
             keep_checkpoints=self.keep_checkpoints,
-            best_metric=self.best_metric))
+            best_metric=self.best_metric,
+            keep_dr=tuple(self.keep_dr)))
 
 
 # ----------------------------------------------------------------------

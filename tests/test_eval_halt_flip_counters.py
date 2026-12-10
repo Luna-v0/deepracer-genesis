@@ -11,10 +11,12 @@ pre-existing metric byte-identical.
 """
 
 import math
+from dataclasses import dataclass, field
 
 import torch
 
 from deepracer_genesis.experiment.evaluator import aggregate_episodes
+from deepracer_genesis.experiment.spec import EvalConfig
 
 L = 10.0   # track length used throughout
 # additive keys trailing the 2026-11-20 legacy golden values; the clean-lap
@@ -299,6 +301,97 @@ def test_evaluate_policy_forwards_the_flipped_stream():
     assert m["clean_completion_rate"] == 0.0
 
 
+# ------------------------------------------------------ holdout wiring (N.3)
+
+class _CounterTrack:
+    """Fake track exposing the per-env lap length aggregate_episodes divides by.
+
+    Attributes:
+        total_len_env: One-lap length for each of the two envs, in meters.
+    """
+
+    total_len_env = torch.tensor([L, L])
+
+
+class _CounterSim:
+    """Two-env CPU sim double: env 0 halts by flip, env 1 by off-track.
+
+    Attributes:
+        num_envs: Two parallel fake cars.
+        device: CPU, so the test needs no GPU.
+        dt: Control timestep in seconds.
+        max_episode_length: Read by evaluate_policy's default window.
+        track: Fake track carrying the per-env lap length.
+    """
+
+    num_envs = 2
+    device = torch.device("cpu")
+    dt = 0.02
+    max_episode_length = 1
+
+    def __init__(self, track: str = "fake"):
+        """Create a fresh double positioned before its first step.
+
+        Args:
+            track: Name of the fake track this instance stands for.
+        """
+        self.track_name = track
+        self.track = _CounterTrack()
+        self.t = 0
+
+    def reset_idx(self, ids):
+        """No-op reset: the double always starts in its only state."""
+
+    def _post_physics(self, ids=None):
+        """No-op post-physics hook evaluate_policy calls after the reset."""
+
+    def get_observations(self):
+        """Return a placeholder observation the fake actor ignores."""
+        return torch.zeros(2, 2)
+
+    def step(self, action):
+        """End both episodes on step 1; env 0 flips, env 1 leaves the road.
+
+        Args:
+            action: Ignored action tensor.
+
+        Returns:
+            ``(obs, reward, done, info)`` shaped as DeepRacerEnv returns.
+        """
+        self.t += 1
+        end = self.t == 1
+        self.step_info = {
+            "progress_delta": torch.tensor([L, L]) if end else torch.zeros(2),
+            "offtrack": torch.tensor([False, end]),
+            "flipped": torch.tensor([end, False]),
+        }
+        return (torch.zeros(2, 2), torch.zeros(2),
+                torch.tensor([end, end]), {})
+
+
+def test_holdout_metrics_carry_halt_flip_counts():
+    """evaluate_on_tracks must carry halts/flips in every per-track dict.
+
+    The holdout section of an EvalRecord is what the S_HPO objective scores
+    per track, so the counters have to survive the whole per-track path
+    (sim_factory -> evaluate_policy -> aggregate_episodes), not only the
+    aggregate call the other tests pin.
+    """
+    from deepracer_genesis.experiment.evaluator import evaluate_on_tracks
+
+    tracks = ("track_a", "track_b")
+    holdout = evaluate_on_tracks(
+        lambda td: {"action": torch.zeros(2, 2)}, tracks,
+        sim_factory=lambda track: _CounterSim(track))  # pyright: ignore[reportArgumentType]
+    assert set(holdout) == set(tracks)
+    for track, m in holdout.items():
+        assert m["episodes"] == 2, track
+        assert m["halts"] == 2, track          # flip OR off-track, scorer rule
+        assert m["flips"] == 1, track
+        assert m["halt_rate"] == 1.0, track
+        assert m["flip_rate"] == 0.5, track
+
+
 # ------------------------------------------- visualize.rollout_video wiring
 
 def test_rollout_video_forwards_the_flipped_stream(monkeypatch, tmp_path,
@@ -312,9 +405,36 @@ def test_rollout_video_forwards_the_flipped_stream(monkeypatch, tmp_path,
     """
     from deepracer_genesis.experiment import builder, evaluator, visualize
 
+    @dataclass
+    class _Env:
+        """Minimal EnvSpec stand-in: the DR knobs strip_dr clears, plus tracks.
+
+        Attributes:
+            tracks: The single fake track the rollout records.
+            obs_noise: Non-zero so strip_dr has something to clear.
+            random_direction: On, for the same reason.
+        """
+
+        tracks: tuple = ("fake",)
+        obs_noise: float | None = 0.05
+        random_direction: bool = True
+
+    @dataclass
     class _Spec:
-        class env:
-            tracks = ("fake",)
+        """Minimal ExperimentSpec stand-in for rollout_video's nominal path.
+
+        Attributes:
+            env: The fake EnvSpec.
+            obs_dr: Replaced by strip_dr with the real empty ObsDRSpec.
+            action_dr: Replaced by strip_dr with the real empty ActionDRSpec.
+            eval: The real EvalConfig shape; its empty keep_dr is the nominal
+                rollout condition strip_dr reads.
+        """
+
+        env: _Env = field(default_factory=_Env)
+        obs_dr: object = None
+        action_dr: object = None
+        eval: object = field(default_factory=EvalConfig)
 
         def run_dir(self, root):
             return str(tmp_path)

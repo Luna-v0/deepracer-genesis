@@ -548,14 +548,47 @@ class _CheckpointKeeper:
                 "best_frames": self.best_frames}
 
 
+def _eval_conditions(spec: ExperimentSpec) -> dict:
+    """Describe the conditions each eval path actually runs under.
+
+    Args:
+        spec: The experiment spec the run trained with.
+
+    Returns:
+        ``{"periodic": {...}, "holdout": {...}}``: the in-loop path reuses the
+        training sim (every knob active); the holdout block states the resolved
+        policy (``nominal`` or ``condition-aware``), the kept knob names and the
+        knobs the rebuilt single-track sim actually activates.
+    """
+    from .spec import active_knobs, strip_dr
+
+    train_knobs = sorted(knob.name for knob, _ in active_knobs(spec))
+    hold_spec = strip_dr(spec, keep=spec.eval.keep_dr)
+    hold_knobs = sorted(knob.name for knob, _ in active_knobs(hold_spec))
+    holdout = {
+        "policy": "nominal" if not spec.eval.keep_dr else "condition-aware",
+        "keep_dr": list(spec.eval.keep_dr),
+        "active_knobs": hold_knobs,
+        "tracks": list(spec.eval.real_tracks),   # empty = the path never ran
+    }
+    if hold_spec.env is not None:
+        holdout["random_direction"] = hold_spec.env.random_direction
+        holdout["random_start"] = hold_spec.env.random_start
+    return {
+        "periodic": {"sim": "training sim", "active_knobs": train_knobs},
+        "holdout": holdout,
+    }
+
+
 def _holdout_eval(spec: ExperimentSpec, policy: Callable[[TensorDict], torch.Tensor],
                   runner, run_dir: str, frames: int) -> dict:
-    """Per-track no-DR holdout eval after training (Part N.3, opt-in).
+    """Per-track holdout eval after training, under the spec's eval condition.
 
-    Builds one clean single-track sim per ``spec.eval.real_tracks`` entry,
-    rolls the trained policy on it, records telemetry, and logs each
-    track's trajectory figure to TensorBoard. Guarded so a finished run is
-    never lost if a scene can't rebuild in-process.
+    Builds one single-track sim per ``spec.eval.real_tracks`` entry, rolls the
+    trained policy on it, records telemetry, and logs each track's trajectory
+    figure to TensorBoard. Knobs named in ``spec.eval.keep_dr`` stay active
+    (the study's condition); everything else runs nominal. Guarded so a
+    finished run is never lost if a scene can't rebuild in-process.
 
     Args:
         spec: The trained experiment spec.
@@ -784,6 +817,7 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
         metrics=metrics, eval_history=eval_history, holdout=holdout,
         onboard_feature_caps=_onboard_feature_caps(sim),
         determinism=det_block,
+        eval_conditions=_eval_conditions(spec),
         train={"wall_clock_s": round(wall, 1),
                "total_env_steps": done_iters * per_iter,
                "steps_per_s": round(done_iters * per_iter / max(wall, 1e-9), 1),
@@ -1050,6 +1084,7 @@ def run_distill(
         metrics=metrics, eval_history=eval_history, holdout=holdout,
         onboard_feature_caps=_onboard_feature_caps(sim),
         determinism=det_block,
+        eval_conditions=_eval_conditions(spec),
         train={"wall_clock_s": round(wall, 1),
                "total_env_steps": done_iters * per_iter,
                "steps_per_s": round((done_iters - start_iter) * per_iter

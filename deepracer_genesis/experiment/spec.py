@@ -8,7 +8,7 @@ import json
 import math
 import warnings
 from dataclasses import asdict, dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Sequence
 
 from ..configs.cfgs import (
     CAMERA_LINK_TILT_DEG,
@@ -60,22 +60,113 @@ def _direction_active(value) -> bool:
     return isinstance(value, (int, float)) and float(value) > 0.0
 
 
-def strip_dr(spec: ExperimentSpec) -> ExperimentSpec:
-    """Return a copy of ``spec`` with all domain randomization stripped.
+def _spec_route_value(spec: ExperimentSpec, container: str, leaf: str):
+    """Read one DR value from the spec by its catalog ``target`` route.
 
-    Clears ``obs_dr``, ``action_dr``, and env-level DR knobs (``obs_noise``,
-    ``random_direction``) so nominal evaluation runs with zero noise and the
-    fixed nominal driving direction.
+    Args:
+        spec: The experiment spec to read.
+        container: Catalog route container (``"env"``, ``"obs_dr"``,
+            ``"action_dr"``, or a dotted ``obs_dr`` sub-container such as
+            ``"obs_dr.physics"``).
+        leaf: Field name inside that container.
+
+    Returns:
+        The spec's value for the route, or None when the container/field is
+        absent from this spec.
+    """
+    if container == "env":
+        return None if spec.env is None else getattr(spec.env, leaf, None)
+    if container == "obs_dr":
+        return getattr(spec.obs_dr, leaf, None)
+    if container == "action_dr":
+        return getattr(spec.action_dr, leaf, None)
+    if container.startswith("obs_dr."):
+        sub = container.rsplit(".", 1)[1]
+        return getattr(spec.obs_dr, sub, {}).get(leaf)
+    return None
+
+
+def _spec_with_route(spec: ExperimentSpec, container: str, leaf: str,
+                     value) -> ExperimentSpec:
+    """Return a copy of ``spec`` with one DR value written at its catalog route.
+
+    Args:
+        spec: The experiment spec to copy.
+        container: Catalog route container (see :func:`_spec_route_value`).
+        leaf: Field name inside that container.
+        value: Value to write.
+
+    Returns:
+        The updated spec (the original is untouched; all slices are frozen).
+    """
+    if container == "env":
+        return replace(spec, env=replace(spec.env, **{leaf: value}))
+    if container == "obs_dr":
+        return replace(spec, obs_dr=replace(spec.obs_dr, **{leaf: value}))
+    if container == "action_dr":
+        return replace(spec, action_dr=replace(spec.action_dr, **{leaf: value}))
+    sub = container.rsplit(".", 1)[1]
+    d = dict(getattr(spec.obs_dr, sub))
+    d[leaf] = value
+    return replace(spec, obs_dr=replace(spec.obs_dr, **{sub: d}))
+
+
+def strip_dr(spec: ExperimentSpec,
+             keep: Sequence[str] | None = None) -> ExperimentSpec:
+    """Return a copy of ``spec`` with DR stripped, minus the knobs named in ``keep``.
+
+    Every DR slice (``obs_dr``, ``action_dr``, ``env.obs_noise``,
+    ``env.random_direction``) is reset to its nominal value first, then the
+    catalog knobs named in ``keep`` are written back at their spec values. That
+    makes the holdout condition-aware: a study whose condition IS a randomised
+    knob (e.g. ``direction``) evaluates the same condition every arm trains
+    under, while the knobs the study leaves nominal stay nominal.
+
+    ``keep=None`` reads :attr:`EvalConfig.keep_dr` — the spec-level setting that
+    ``ExperimentSpec.id()`` hashes — so the evaluation condition travels with
+    the run record instead of being a call-site decision.
 
     Args:
         spec: The experiment spec to strip.
+        keep: Catalog knob names to keep active (``("*",)`` keeps every knob
+            the spec activates). None reads ``spec.eval.keep_dr``; the empty
+            tuple reproduces the all-nominal holdout exactly.
 
     Returns:
-        A nominal-conditions copy of ``spec``.
+        A nominal-conditions copy of ``spec``, with the kept knobs still active.
+
+    Raises:
+        SpecError: If a name in ``keep`` is not a catalog knob, or names a knob
+            that has no spec route (so it could never be re-applied).
     """
+    keep = tuple(spec.eval.keep_dr if keep is None else keep)
     env = (replace(spec.env, obs_noise=None, random_direction=False)
            if spec.env is not None else None)
-    return replace(spec, env=env, obs_dr=ObsDRSpec(), action_dr=ActionDRSpec())
+    nominal = replace(spec, env=env, obs_dr=ObsDRSpec(), action_dr=ActionDRSpec())
+    if not keep:
+        return nominal
+    from ..randomization.catalog import BY_NAME
+
+    if keep == ("*",):
+        keep = tuple(knob.name for knob, _ in active_knobs(spec))
+    unknown = [name for name in keep if name not in BY_NAME]
+    if unknown:
+        raise SpecError(
+            "%s: keep_dr names unknown DR knob(s) %s; known knobs: %s"
+            % ("strip_dr", unknown, sorted(BY_NAME)))
+    out = nominal
+    for name in keep:
+        knob = BY_NAME[name]
+        if knob.target is None:
+            raise SpecError(
+                "keep_dr names knob %r, which has no spec route (target=None), "
+                "so it cannot be kept active at evaluation" % name)
+        container, leaf = knob.target
+        value = _spec_route_value(spec, container, leaf)
+        if value is None:
+            continue
+        out = _spec_with_route(out, container, leaf, value)
+    return out
 
 
 def _is_neutral(leaf: str, value) -> bool:
@@ -732,6 +823,12 @@ class EvalConfig:
             ``model_<iter>.pt``.
         best_metric: periodic-eval metric (higher is better) that picks
             ``model_best.pt``; one of :data:`BEST_METRICS`.
+        keep_dr: Catalog knob names kept ACTIVE in the out-of-loop holdout
+            (e.g. ``("direction",)``) while every other knob is still stripped
+            to nominal; empty keeps today's all-nominal holdout, and
+            ``("*",)`` keeps the whole training condition. A study whose
+            condition is a randomised knob must name it here or the holdout
+            scores the policy where the treatment is absent.
     """
 
     real_tracks: tuple[str, ...] = ()
@@ -742,8 +839,26 @@ class EvalConfig:
     telemetry_envs: int | None = 64
     keep_checkpoints: str = "best_last"
     best_metric: str = "mean_progress_m"
+    # condition-aware holdout: knob names kept active in the single-track eval
+    # sim ("" = nominal, today's behaviour). Excluded from id() at the default
+    # so pre-existing content hashes and run dirs stay valid.
+    keep_dr: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.keep_dr, tuple):
+            raise ValueError(
+                "keep_dr must be a tuple of catalog knob names (e.g. "
+                f"(\"direction\",)); got {self.keep_dr!r}")
+        for name in self.keep_dr:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(
+                    "keep_dr entries must be non-empty catalog knob names; "
+                    f"got {name!r}")
+        if "*" in self.keep_dr and len(self.keep_dr) > 1:
+            raise ValueError(
+                "keep_dr '*' means the whole training condition and cannot be "
+                f"combined with other names; got {self.keep_dr!r}")
+
         if self.telemetry_envs is not None and (
                 isinstance(self.telemetry_envs, bool)
                 or not isinstance(self.telemetry_envs, int)
@@ -851,6 +966,13 @@ class ExperimentSpec:
         for key in _OUTPUT_ONLY_EVAL:        # retention knobs: never identity
             payload.get("eval", {}).pop(key, None)
         if payload.get("eval") is not None:
+            # condition-aware holdout: absent from identity at the nominal
+            # default, so every pre-existing spec keeps its hash and run dir;
+            # a spec that KEEPS knobs is a different evaluation contract and
+            # must not collide with the nominal one.
+            if not payload["eval"].get("keep_dr"):
+                payload["eval"].pop("keep_dr", None)
+        if payload.get("eval") is not None:
             # charts shape run output only, never training. Canonicalise the
             # switch to its historical default (True) instead of popping it:
             # pre-existing specs hashed WITH ``"charts": true``, so removing
@@ -929,6 +1051,7 @@ class ExperimentSpec:
         self._validate_action_dr()
         self._validate_control()
         self._validate_knob_compat()
+        self._validate_eval_dr()
         self._validate_algorithm()
         self._validate_learnability()
         if self.crn_episodes < 1:
@@ -1371,6 +1494,36 @@ class ExperimentSpec:
                     "DR knob '%s' is inert under render=%r; supported "
                     "renderer(s): %s%s"
                     % (knob.name, renderer, sorted(knob.renderers), hint))
+
+    def _validate_eval_dr(self) -> None:
+        """Check ``eval.keep_dr`` names real, keepable catalogue knobs.
+
+        Fails at build time, never at holdout time: a typo would otherwise cost
+        a full training run and surface only as an all-nominal holdout — the
+        defect this setting exists to prevent. A known knob the spec does not
+        activate is NOT an error: an arm-wise keep list legitimately names a
+        knob another arm activates, and it keeps nothing where it is inert.
+
+        Raises:
+            SpecError: If a name is not a catalog knob, or names a knob with no
+                spec route (so it could never be kept active).
+        """
+        if not self.eval.keep_dr or self.env is None:
+            return
+        from ..randomization.catalog import BY_NAME
+
+        unknown = [name for name in self.eval.keep_dr
+                   if name != "*" and name not in BY_NAME]
+        if unknown:
+            raise SpecError(
+                "eval.keep_dr names unknown DR knob(s) %s; known knobs: %s"
+                % (unknown, sorted(BY_NAME)))
+        routeless = [name for name in self.eval.keep_dr
+                     if name != "*" and BY_NAME[name].target is None]
+        if routeless:
+            raise SpecError(
+                "eval.keep_dr names knob(s) %s with no spec route, so they can "
+                "never be kept active; drop them" % routeless)
 
     def _validate_algorithm(self) -> None:
         """Check the algorithm matches the env's cost signal and budget.

@@ -50,6 +50,12 @@ class EvalRecord:
         scenario_bank: The CRN scenario bank this run replayed when
             ``spec.crn`` was on: ``{hash, path, episodes, version}`` (empty
             otherwise — "no bank", not "bank with an unknown hash").
+        eval_conditions: The conditions the two eval paths actually ran under —
+            ``{"periodic": {"sim", "active_knobs"}, "holdout": {"policy",
+            "keep_dr", "active_knobs", "random_direction", "random_start"}}``.
+            The holdout block is the auditable answer to "was the study's
+            condition active at evaluation?"; records written before the field
+            exist load empty, meaning "unknown", not "nominal".
         created_at: Timestamp string set when the record is saved.
     """
 
@@ -65,6 +71,7 @@ class EvalRecord:
     onboard_feature_caps: dict = field(default_factory=dict)  # see docstring
     determinism: dict = field(default_factory=dict)  # see docstring
     scenario_bank: dict = field(default_factory=dict)  # {hash, path, episodes, version}
+    eval_conditions: dict = field(default_factory=dict)  # see docstring
     created_at: str = ""
 
     def save(self, run_dir: str) -> str:
@@ -471,21 +478,21 @@ def aggregate_episodes(
 
 def build_single_track_sim(spec: ExperimentSpec, track: str, num_envs: int,
                            view: str = "none") -> DeepRacerEnv:
-    """Build a fresh single-track sim for ``track`` under NOMINAL conditions.
+    """Build a fresh single-track sim for ``track`` under the spec's eval condition.
 
     A fresh sim per track sidesteps the one-scene-per-process / camera
     superimpose constraint and yields clean per-track metrics. Camera mode
     should call this in its own process (one per track).
 
-    Every DR slice is stripped before building: holdout eval measures the
-    policy under nominal conditions, not one randomization draw (matching
-    ``visualize.rollout_video``). Before this, eval incoherently kept physics
-    DR while dropping image/action DR — holdout numbers from runs predating
-    the change are not directly comparable.
+    The built sim runs every DR slice the spec leaves nominal at its nominal
+    value, and keeps the catalog knobs named in ``spec.eval.keep_dr`` active —
+    so a study whose condition IS a randomised knob (e.g. ``direction``) is
+    scored under that condition instead of at nominal. The empty default
+    reproduces the historical all-nominal holdout exactly.
 
     Args:
         spec: The experiment spec (its sim_cfg is reused, track overridden,
-            DR stripped).
+            DR stripped except ``spec.eval.keep_dr``).
         track: The single track name to evaluate on.
         num_envs: Parallel envs for the eval rollout.
         view: view renderer for this eval sim (``"none"`` default). ``"gui"``
@@ -501,7 +508,10 @@ def build_single_track_sim(spec: ExperimentSpec, track: str, num_envs: int,
     from .builder import Builder
     from .spec import strip_dr
 
-    spec = strip_dr(spec)
+    # The spec-level keep_dr is the single source of the eval condition; it is
+    # hashed into the spec id and re-stamped into eval_record.json, so the
+    # holdout can never silently differ from what the run declares.
+    spec = strip_dr(spec, keep=spec.eval.keep_dr)
     cfg = Builder(spec).sim_cfg()
     cfg["sim"]["track"] = track
     cfg["sim"]["view"] = view
