@@ -78,3 +78,39 @@ def test_steering_sq_is_off_by_default_and_summed_when_scaled():
     with_sq = reward({**defaults, "steering_sq": 1.0})
     steer = _StubEnv().actions[:, 0]
     assert torch.allclose(with_sq - base, -(steer ** 2) * 0.02)
+
+
+def test_reward_terms_are_exactly_the_builtin_terms():
+    """REWARD_TERMS is the HPO whitelist of reward axes; it must not drift."""
+    from deepracer_genesis.envs.rewards import REWARD_TERMS
+
+    assert set(deepracer(_StubEnv())) == set(REWARD_TERMS)
+
+
+def test_speed_target_pulls_the_speed_term_toward_the_parameter():
+    """The preset replaces ``speed`` with -|v - target_speed| * dt."""
+    from deepracer_genesis.envs.rewards import speed_target
+
+    env = _StubEnv()
+    env.reward_params = {"target_speed": 1.5}
+    matched = speed_target(env)
+    assert torch.allclose(matched["speed"], torch.zeros(2))
+    env.reward_params = {"target_speed": 2.0}
+    off = speed_target(env)
+    assert torch.allclose(off["speed"], -torch.full((2,), 0.5) * env.dt)
+    # every other term is the built-in one, untouched
+    base = deepracer(_StubEnv())
+    for name in ("progress", "centered", "heading", "steering", "action_rate",
+                 "off_track"):
+        assert torch.allclose(off[name], base[name])
+
+
+def test_speed_target_needs_the_target_speed_parameter():
+    import pytest
+
+    from deepracer_genesis.envs.rewards import speed_target
+
+    env = _StubEnv()
+    env.reward_params = {}
+    with pytest.raises(ValueError, match="target_speed"):
+        speed_target(env)

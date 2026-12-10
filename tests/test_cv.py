@@ -656,3 +656,66 @@ def test_run_ablation_run_grid_false_skips_frozen_grid(tmp_path):
     assert (0.1, 1) not in trained
     for spec in calls[-2:]:                  # refit cells: holdout-only eval
         assert set(spec.eval.val_units) == set(HOLDOUT)
+
+
+# ── reward axes are searchable; the objective never is ─────────────────────
+
+
+def test_reward_scale_axes_are_searchable(tmp_path):
+    exp, _ = _experiment(tmp_path, base_hp={"lr": 0.1})
+    search = cv.HPOSearch(exp, n_trials=2,
+                          hyperspace={"reward_scale.progress": (1.0, 20.0)})
+    assert set(search.hyperspace) == {"reward_scale.progress"}
+
+
+def test_objective_and_metric_keys_are_refused(tmp_path):
+    exp, _ = _experiment(tmp_path, base_hp={"lr": 0.1},
+                         objective_version=cv.OBJECTIVE_VERSION)
+    for name in ("clean_completion_rate", cv.OBJECTIVE_VERSION,
+                 "completion_rate", "eval.clean_completion_rate",
+                 "metric.score"):
+        with pytest.raises(ValueError, match="objective is scored"):
+            cv.HPOSearch(exp, hyperspace={name: (0.0, 1.0)})
+
+
+def test_unknown_axes_are_refused(tmp_path):
+    exp, _ = _experiment(tmp_path, base_hp={"lr": 0.1})
+    # a name the trainer never consumes (a typo would silently do nothing)
+    with pytest.raises(ValueError, match="not axes"):
+        cv.HPOSearch(exp, hyperspace={"weight_decay": (0.0, 1.0)})
+    # a reward-scale axis that is not a term of the built-in reward
+    with pytest.raises(ValueError, match="not axes"):
+        cv.HPOSearch(exp, hyperspace={"reward_scale.nonsense": (0.0, 1.0)})
+
+
+def test_budget_keys_stay_refused(tmp_path):
+    exp, _ = _experiment(tmp_path, base_hp={"lr": 0.1})
+    with pytest.raises(ValueError, match="budget keys"):
+        cv.HPOSearch(exp, hyperspace={"steps": (1, 2)})
+
+
+def test_split_hp_lifts_reward_scales_out_of_the_trainer_kwargs():
+    stage, mlp, scales = cv.split_hp({
+        "lr": 0.1, "mlp_width": 64, "mlp_depth": 2, "mlp_activation": "relu",
+        "reward_scale.progress": 5.0, "reward_scale.action_rate": 0.1,
+    })
+    assert stage == {"lr": 0.1}
+    assert mlp == {"hidden": (64, 64), "activation": "relu"}
+    assert scales == {"progress": 5.0, "action_rate": 0.1}
+
+
+def test_fold_objective_is_the_clean_completion_mean():
+    record = {"holdout": {"a": {"clean_completion_rate": 0.5},
+                          "b": {"clean_completion_rate": 0.9}}}
+    assert cv.fold_objective(record, ("a", "b")) == pytest.approx(0.7)
+    with pytest.raises(ValueError, match="holdout metrics"):
+        cv.fold_objective({"holdout": {}}, ("a",))
+    with pytest.raises(ValueError, match="no finite"):
+        cv.fold_objective({"holdout": {"a": {"completion_rate": 1.0}}}, ("a",))
+    with pytest.raises(ValueError, match="at least one"):
+        cv.fold_objective(record, ())
+
+
+def test_objective_version_must_be_a_versioned_name(tmp_path):
+    with pytest.raises(ValueError, match="objective_version"):
+        _experiment(tmp_path, objective_version="  ")

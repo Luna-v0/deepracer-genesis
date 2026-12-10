@@ -20,11 +20,11 @@ list), runs the frozen grid, and optionally searches + refits per arm.
 
 ## What is generic vs. injected
 
-Generic (in the library): fold construction (`build_folds` — one seeded
-`np.random.RandomState` permutation + contiguous blocks, bit-identical to
-`sklearn.model_selection.KFold(shuffle=True, random_state=seed)` without the
-dependency), cell planning, resume-by-run-dir, ledgering, the baseline-enqueue
-and pruning protocol, budget-key rejection.
+Generic (in the library): fold construction (`build_folds` — a thin wrapper
+over `sklearn.model_selection.KFold(shuffle=True, random_state=seed)`),
+cell planning, resume-by-run-dir, ledgering, the baseline-enqueue and pruning
+protocol, budget-key rejection, the search-axis whitelist and the objective
+guard.
 
 Injected by the caller:
 
@@ -46,7 +46,12 @@ Injected by the caller:
 
 A hyperspace entry is a `randomization.spaces` object (`suggest(trial, name)`),
 a `{"type": "float"|"int", "low", "high", "log"?}` dict, or a non-empty
-sequence of categorical choices.
+sequence of categorical choices. A sampled name must be an axis the experiment
+consumes: one of its `base_hp` keys, a default PPO axis, an MLP key, or a
+`reward_scale.<term>` weight of the built-in reward (`split_hp` lifts those out
+of the trainer kwargs). Objective and metric names (`clean_completion_rate`,
+`completion_rate`, the pinned `OBJECTIVE_VERSION`, ...) are refused outright:
+the objective is scored, never sampled.
 
 ## Decision rules
 
@@ -93,20 +98,26 @@ sequence of categorical choices.
 ## Thin-caller sketch (notebook side)
 
 ```python
-from deepracer_genesis.experiment import KFoldExperiment, HPOSearch, run
-from deepracer_genesis.randomization.spaces import FloatRange
+from deepracer_genesis.experiment import (
+    DEFAULT_MLP_KEYS,
+    HPOSearch,
+    KFoldExperiment,
+    default_hyperspace,
+    hp_to_kwargs,
+    run,
+)
 
 exp = KFoldExperiment(
     pool=usable_tracks,                      # reserved tracks already excluded
     conditions=(front,),                     # one arm per search
-    builder=build_spec,                      # (cond, seed, hp, train, val, steps, eval_every)
-    run_fn=lambda spec, root: run(spec, root=root),
+    builder=build_spec,                      # uses hp_to_kwargs(hp, DEFAULT_MLP_KEYS)
+    run_fn=lambda spec, root: run(spec, root=root, early_stop=early_stop),
     objective=mean_clean_completion,         # (record, val_units) -> float|None
     root="runs/ablation_l1", steps=9_000_000,
     holdout_units=FIXED_EVAL_TRACKS,
     train_units_of=lambda spec: spec.env.tracks,
 )
-study = HPOSearch(exp, hyperspace={"lr": FloatRange(1e-4, 1e-2, log=True)},
+study = HPOSearch(exp, hyperspace=default_hyperspace("feature"),
                   n_trials=20).tune()
 exp.refit({**exp.base_hp, **study.best_params})
 ```
@@ -120,5 +131,3 @@ exp.refit({**exp.base_hp, **study.best_params})
 - **Spec surgery** (the old `replace(spec.eval, real_tracks=...)` pinning).
   Making the builder take `val_units` keeps `cv.py` spec-shape-agnostic; the
   leak guard via `train_units_of` covers the training side.
-- **sklearn.** Not a dependency here; `build_folds` reproduces its seeded
-  KFold partition exactly (verified against scikit-learn 1.9.1) using numpy.

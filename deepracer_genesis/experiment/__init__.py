@@ -8,10 +8,17 @@ from .cv import (
     DEFAULT_MLP_KEYS,
     HPOSearch,
     KFoldExperiment,
+    OBJECTIVE_KEYS,
+    OBJECTIVE_METRIC,
+    OBJECTIVE_VERSION,
+    REWARD_SCALE_PREFIX,
     build_folds,
     default_hyperspace,
+    fold_objective,
     hp_to_kwargs,
+    reward_scale_axes,
     run_ablation,
+    split_hp,
 )
 from .run import build, run
 from .spec import (
@@ -25,6 +32,7 @@ from .spec import (
     ObsDRSpec,
     PolicySpec,
     SpecError,
+    active_knobs,
     strip_dr,
 )
 from .stages import (
@@ -53,7 +61,11 @@ from .visualize import rollout_video, view_zoo
 
 __all__ = [
     "DEFAULT_MLP_KEYS",
+    "OBJECTIVE_KEYS",
+    "OBJECTIVE_METRIC",
+    "OBJECTIVE_VERSION",
     "PPO",
+    "REWARD_SCALE_PREFIX",
     "ActionDRSpec",
     "Algo",
     "AlgorithmSpec",
@@ -86,13 +98,17 @@ __all__ = [
     "SpecError",
     "Stage",
     "VectorPolicy",
+    "active_knobs",
     "build",
     "build_folds",
     "default_hyperspace",
+    "fold_objective",
     "hp_to_kwargs",
+    "reward_scale_axes",
     "rollout_video",
     "run",
     "run_ablation",
+    "split_hp",
     "strip_dr",
     "view_zoo",
 ]

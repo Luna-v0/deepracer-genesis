@@ -18,6 +18,23 @@ import torch
 if TYPE_CHECKING:
     from .base_env import DeepRacerEnv
 
+__all__ = [
+    "REWARD_TERMS",
+    "RewardFn",
+    "cost_reads",
+    "deepracer",
+    "reads",
+    "reward_reads",
+    "speed_target",
+]
+
+#: term names the built-in ``deepracer`` shaping returns, i.e. the weights a
+#: reward-scale search may tune (``reward_scale.<term>`` in an HPO space;
+#: ``steering_sq`` is off by default but a valid, scalable term)
+REWARD_TERMS: tuple[str, ...] = (
+    "progress", "speed", "centered", "heading", "steering", "steering_sq",
+    "action_rate", "off_track")
+
 #: a reward fn maps the env to ``{term_name: (N,) tensor}`` (weighted by
 #: ``reward_scales``; ``_``-prefixed names are diagnostic-only) or to a bare
 #: ``(N,)`` tensor that is the step reward verbatim (no scales involved)
@@ -121,3 +138,31 @@ def deepracer(env: DeepRacerEnv) -> dict[str, torch.Tensor]:
         # edge-riding at 4x the centered bonus — pinned by test_rewards.)
         "off_track": -(~on_track).float() * env.dt,
     }
+
+
+@reads("d_progress", "v_forward", "lateral", "half_width", "heading_err",
+       "actions", "action_rate", "off_track", "up_z")
+def speed_target(env: DeepRacerEnv) -> dict[str, torch.Tensor]:
+    """Built-in shaping with the speed term pulled toward a target speed.
+
+    The reference comes from ``env.reward_params["target_speed"]`` (m/s), so
+    the target is a spec-recorded constant a study can fix per front.
+
+    Args:
+        env: The live DeepRacerEnv, providing the same tensors ``deepracer``
+            reads plus ``reward_params``.
+
+    Returns:
+        The built-in named terms with ``speed`` replaced by the negative
+        absolute error against the target (times dt).
+
+    Raises:
+        ValueError: If ``reward_params`` carries no ``target_speed``.
+    """
+    if "target_speed" not in env.reward_params:
+        raise ValueError(
+            "the speed_target reward needs reward_params['target_speed'] (m/s)")
+    terms = deepracer(env)
+    target = float(env.reward_params["target_speed"])
+    terms["speed"] = -(env.v_forward - target).abs() * env.dt
+    return terms

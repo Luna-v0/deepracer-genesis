@@ -21,6 +21,7 @@ and the unit type is a type parameter.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,13 +37,20 @@ __all__ = [
     "DEFAULT_MLP_KEYS",
     "HPOSearch",
     "KFoldExperiment",
+    "OBJECTIVE_KEYS",
+    "OBJECTIVE_METRIC",
+    "OBJECTIVE_VERSION",
+    "REWARD_SCALE_PREFIX",
     "SpecLike",
     "assert_no_reserved_units",
     "build_folds",
     "default_finished_record",
     "default_hyperspace",
+    "fold_objective",
     "hp_to_kwargs",
+    "reward_scale_axes",
     "run_ablation",
+    "split_hp",
     "suggest_value",
 ]
 
@@ -53,6 +61,36 @@ U = TypeVar("U", bound=Hashable)
 #: Budget fields, never hyper-parameters: they are fixed across every arm so
 #: comparisons happen at equal budget, and HPOSearch rejects them in a space.
 BUDGET_KEYS = frozenset({"steps", "eval_every"})
+
+#: Hyperspace namespace for reward-shaping weights. ``reward_scale.<term>``
+#: entries are split out of the trainer kwargs by :func:`split_hp` and applied
+#: to the reward stage's scale overrides, so reward weights are HPO axes like
+#: any other — and the objective they are scored on never is.
+REWARD_SCALE_PREFIX = "reward_scale."
+
+#: The CV/HPO objective every study maximises: the mean per-unit clean-lap
+#: completion rate. Versioned so a definition change is a new identity; the
+#: same string is recorded in every spec and refused as a search axis.
+OBJECTIVE_METRIC = "clean_completion_rate"
+OBJECTIVE_VERSION = f"{OBJECTIVE_METRIC}.v1"
+
+#: Objective/metric names a trial may never tune (a study scored on these
+#: would let a trial redefine its own score); metric namespaces are refused by
+#: prefix as well.
+OBJECTIVE_KEYS = frozenset({
+    OBJECTIVE_METRIC,
+    "completion_rate",
+    "halt_rate",
+    "flip_rate",
+    "mean_progress_m",
+    "mean_return",
+    "mean_laps",
+    "mean_speed_mps",
+    "objective",
+    "objective_version",
+    "score",
+})
+_OBJECTIVE_PREFIXES = ("metric.", "eval.", "objective.")
 
 #: Default MLP architecture keys produced by :func:`default_hyperspace` and
 #: split out by :func:`hp_to_kwargs`.
@@ -241,6 +279,87 @@ def hp_to_kwargs(
     return stage_kwargs, mlp_dict
 
 
+def reward_scale_axes() -> frozenset[str]:
+    """Return the searchable reward-weight axes of the built-in shaping.
+
+    Returns:
+        One ``reward_scale.<term>`` key per term :func:`envs.rewards.deepracer`
+        returns, e.g. ``{"reward_scale.progress", ...}``.
+    """
+    from ..envs.rewards import REWARD_TERMS
+
+    return frozenset(f"{REWARD_SCALE_PREFIX}{term}" for term in REWARD_TERMS)
+
+
+def split_hp(
+    trial_params: Mapping[str, Any],
+    arch_keys: Iterable[str] = DEFAULT_MLP_KEYS,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, float]]:
+    """Split sampled parameters into stage kwargs, an MLP config and reward scales.
+
+    A thin wrapper over :func:`hp_to_kwargs` that additionally lifts the
+    ``reward_scale.<term>`` entries out of the trainer kwargs, so a builder can
+    hand the weights to its reward stage and the rest to its algorithm.
+
+    Args:
+        trial_params: Trial hyper-parameter mapping (``base_hp`` merged with
+            the sampled values).
+        arch_keys: Parameter names to extract into the MLP dict.
+
+    Returns:
+        ``(stage_kwargs, mlp_dict, reward_scales)`` where ``stage_kwargs``
+        omits both the arch keys and the reward-scale entries.
+
+    Raises:
+        ValueError: On a malformed trial mapping or arch keys (see
+            :func:`hp_to_kwargs`), or a reward-scale entry with no term name.
+    """
+    stage, mlp = hp_to_kwargs(trial_params, arch_keys)
+    scales: dict[str, float] = {}
+    for name in [n for n in stage if n.startswith(REWARD_SCALE_PREFIX)]:
+        term = name[len(REWARD_SCALE_PREFIX):]
+        if not term:
+            raise ValueError(f"reward-scale axis {name!r} has no term name")
+        scales[term] = float(stage.pop(name))
+    return stage, mlp, scales
+
+
+def _searchable_axes(base_hp: Mapping[str, Any]) -> frozenset[str]:
+    """Return every hyperspace name one experiment may search.
+
+    The whitelist is relational, not a hand-kept list: a sampled axis must be
+    something the experiment actually consumes — a ``base_hp`` key (the frozen
+    config merged under every sample), a default PPO axis, an MLP key, or a
+    ``reward_scale.<term>`` weight of the built-in reward.
+
+    Args:
+        base_hp: The experiment's frozen hyper-parameter mapping.
+
+    Returns:
+        The set of names accepted as hyperspace entries.
+    """
+    return (frozenset(_PPO_AXES) | frozenset(_KNOWN_ARCH_KEYS)
+            | frozenset(base_hp) | reward_scale_axes())
+
+
+def _objective_axes(experiment: KFoldExperiment) -> frozenset[str]:
+    """Return the objective names a study on ``experiment`` may not search.
+
+    Args:
+        experiment: The experiment whose objective version is pinned.
+
+    Returns:
+        The metric/objective vocabulary plus the experiment's own objective
+        version and its metric root (``"clean_completion_rate.v1"`` ->
+        ``"clean_completion_rate"``).
+    """
+    names = set(OBJECTIVE_KEYS)
+    if experiment.objective_version:
+        names.add(experiment.objective_version)
+        names.add(experiment.objective_version.split(".", 1)[0])
+    return frozenset(names)
+
+
 class SpecLike(Protocol):
     """The spec protocol the CV loop needs: a stable id and a run directory."""
 
@@ -280,10 +399,8 @@ def build_folds(pool: Sequence[U], n_splits: int = 5,
                 seed: int = 0) -> tuple[tuple[U, ...], ...]:
     """Split ``pool`` into ``n_splits`` balanced validation folds.
 
-    One seeded permutation (``np.random.RandomState(seed).shuffle``), then
-    ``n_splits`` contiguous blocks -- bit-identical to the partition
-    ``sklearn.model_selection.KFold(n_splits, shuffle=True, random_state=seed)``
-    produces, without the sklearn dependency. Shuffling is required (input
+    Thin wrapper over :func:`sklearn.model_selection.KFold` with
+    ``shuffle=True`` and ``random_state=seed``: shuffling is required (input
     order is not a random draw) and the seed fixes the permutation, so folds
     are reproducible across processes. Each unit is validated exactly once;
     training units for a fold are the pool minus it.
@@ -300,6 +417,8 @@ def build_folds(pool: Sequence[U], n_splits: int = 5,
     Raises:
         ValueError: K out of range, or an empty/duplicate pool.
     """
+    from sklearn.model_selection import KFold
+
     pool = tuple(pool)
     if not pool:
         raise ValueError("pool is empty")
@@ -310,9 +429,8 @@ def build_folds(pool: Sequence[U], n_splits: int = 5,
     if n_splits > len(pool):
         raise ValueError(
             f"n_splits ({n_splits}) exceeds pool size ({len(pool)})")
-    idx = np.arange(len(pool))
-    np.random.RandomState(seed).shuffle(idx)
-    return tuple(tuple(pool[i] for i in block) for block in np.array_split(idx, n_splits))
+    splitter = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    return tuple(tuple(pool[i] for i in val) for _, val in splitter.split(pool))
 
 
 def default_finished_record(run_dir: str) -> Any:
@@ -335,6 +453,41 @@ def default_finished_record(run_dir: str) -> Any:
         return json.loads((d / "eval_record.json").read_text())
     except (OSError, ValueError):
         return None
+
+
+def fold_objective(record: Any, val_units: Sequence[U]) -> float:
+    """Return the mean clean-lap completion rate over a fold's validation units.
+
+    The single implementation of the study objective
+    (:data:`OBJECTIVE_VERSION`): ``HPOSearch`` scores every trial with it, and
+    a study notebook hands the same callable to its ``KFoldExperiment``.
+
+    Args:
+        record: A finished cell's EvalRecord, or its parsed eval_record.json
+            dict.
+        val_units: Units the cell was evaluated on.
+
+    Returns:
+        The mean clean-lap completion rate across the fold.
+
+    Raises:
+        ValueError: If a validation unit has no finite clean-lap metric, or
+            ``val_units`` is empty.
+    """
+    holdout = record.get("holdout") if isinstance(record, Mapping) else record.holdout
+    values: list[float] = []
+    for unit in val_units:
+        metrics = (holdout or {}).get(unit)
+        if not isinstance(metrics, Mapping):
+            raise ValueError(f"record has no holdout metrics for {unit!r}")
+        value = metrics.get(OBJECTIVE_METRIC)
+        if value is None or not math.isfinite(float(value)):
+            raise ValueError(
+                f"record has no finite {OBJECTIVE_METRIC} for {unit!r}")
+        values.append(float(value))
+    if not values:
+        raise ValueError("fold objective needs at least one validation unit")
+    return float(np.mean(values))
 
 
 def suggest_value(trial: optuna.Trial, name: str, space: Any) -> Any:
@@ -460,6 +613,9 @@ class KFoldExperiment(Generic[U]):
         seeds: Training seeds, replicated identically in every condition.
         eval_every: In-loop eval cadence; defaults to ``steps // 6``.
         early_stop: Opaque plateau rule the caller may bind into run_fn.
+        objective_version: Versioned name of the objective this experiment
+            maximises (e.g. ``"clean_completion_rate.v1"``); recorded in every
+            spec the builder makes, and refused as an HPO axis.
         reserved_units: Units that must never enter pool, folds or training
             (generalizes the printed/real-world exclusion; holdout_units are
             reserved for training implicitly).
@@ -485,6 +641,7 @@ class KFoldExperiment(Generic[U]):
     seeds: tuple[int, ...] = (0,)
     eval_every: int | None = None
     early_stop: dict | None = None
+    objective_version: str | None = None
     reserved_units: tuple[U, ...] = ()
     finished_record: Callable[[str], Any] | None = None
     train_units_of: Callable[[SpecLike], Iterable[U]] | None = None
@@ -523,6 +680,13 @@ class KFoldExperiment(Generic[U]):
             raise ValueError("each condition needs a unique string .name")
         if not self.seeds:
             raise ValueError("seeds is empty")
+        if self.objective_version is not None and (
+                not isinstance(self.objective_version, str)
+                or not self.objective_version.strip()):
+            raise ValueError(
+                "objective_version is a versioned non-empty name (e.g. "
+                f"'clean_completion_rate.v1') or None; got "
+                f"{self.objective_version!r}")
         if self.eval_every is None:
             self.eval_every = self.steps // 6
         if self.steps <= 0 or self.eval_every < 0:
@@ -792,7 +956,9 @@ class HPOSearch(Generic[U]):
         hyperspace: ``{name: space}`` where a space is a
             ``randomization.spaces`` object (``suggest(trial, name)``), a
             ``{"type", "low", "high", "log"?}`` range dict, or a non-empty
-            sequence of categorical choices; budget keys are rejected.
+            sequence of categorical choices; budget keys are rejected, and so
+            is every name outside the experiment's whitelist (its ``base_hp``
+            keys, the PPO axes, the MLP keys and ``reward_scale.<term>``).
         n_trials: Optuna trials per tune() call (resume adds more).
         trial_seeds: Seeds per fold during the search; the winner is refit
             with the experiment's full ``seeds``.
@@ -813,7 +979,9 @@ class HPOSearch(Generic[U]):
         Raises:
             TypeError: experiment is not a KFoldExperiment.
             ValueError: Not exactly one condition, n_trials < 1, empty
-                trial_seeds, a budget key in the space, or a malformed entry.
+                trial_seeds, a budget key in the space, an objective/metric
+                key in the space, a name the experiment does not consume, or
+                a malformed entry.
         """
         if not isinstance(self.experiment, KFoldExperiment):
             raise TypeError("experiment must be a KFoldExperiment")
@@ -830,6 +998,24 @@ class HPOSearch(Generic[U]):
         bad = BUDGET_KEYS & set(self.hyperspace)
         if bad:
             raise ValueError(f"budget keys cannot be hyper-parameters: {sorted(bad)}")
+        objective = _objective_axes(self.experiment)
+        refused = sorted(name for name in self.hyperspace
+                         if name in objective
+                         or name.startswith(_OBJECTIVE_PREFIXES))
+        if refused:
+            raise ValueError(
+                f"the objective is scored, never sampled: {refused} name(s) "
+                "the study objective or an evaluation metric, and it is a "
+                "pinned constant recorded in the spec "
+                f"(OBJECTIVE_VERSION={OBJECTIVE_VERSION!r})")
+        allowed = _searchable_axes(self.experiment.base_hp)
+        unknown = sorted(set(self.hyperspace) - allowed)
+        if unknown:
+            raise ValueError(
+                f"hyperspace key(s) {unknown} are not axes this experiment "
+                "consumes; searchable axes are its base_hp keys, the PPO "
+                "axes, the MLP keys and reward_scale.<term> "
+                f"({sorted(allowed)})")
 
     def plan(self) -> list[dict]:
         """Return the dry-run search plan without creating a study.
