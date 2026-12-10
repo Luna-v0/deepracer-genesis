@@ -95,7 +95,7 @@ def _is_neutral(leaf: str, value) -> bool:
     return v == neutral
 
 
-def _active_knobs(spec: ExperimentSpec) -> list[tuple]:
+def active_knobs(spec: ExperimentSpec) -> list[tuple]:
     """Resolve every DR knob this spec activates to its catalog entry.
 
     The spec's DR containers are stringly-keyed dicts; this is the single
@@ -156,6 +156,10 @@ def _active_knobs(spec: ExperimentSpec) -> list[tuple]:
         if value:
             active.append((knob, value))
     return active
+
+
+#: Back-compatible private alias: the resolver predates being public API.
+_active_knobs = active_knobs
 
 
 def _range_pair(value, what: str) -> tuple[float, float]:
@@ -770,6 +774,10 @@ class ExperimentSpec:
         seed: random seed.
         group: run-grouping tag — names the runs/<group>/ folder.
         variant: bookkeeping tag naming this run within its group.
+        objective: versioned name of the CV/HPO objective this spec was built
+            to optimise (e.g. ``"clean_completion_rate.v1"``); recorded so a
+            run states what it was scored on, and hashed so an objective
+            revision makes a new identity.
         crn: common random numbers — replay a persisted scenario bank
             (``crn.ScenarioBank``) for spawn/DR draws instead of the shared
             global RNG. Off by default, which leaves existing runs bit-identical.
@@ -790,6 +798,7 @@ class ExperimentSpec:
     seed: int = 0
     group: str | None = None
     variant: str | None = None
+    objective: str | None = None     # versioned CV/HPO objective (never searched)
     crn: bool = False
     crn_episodes: int = 64
 
@@ -839,6 +848,10 @@ class ExperimentSpec:
                 payload.pop("control", None)
         for key in _OUTPUT_ONLY_EVAL:        # retention knobs: never identity
             payload.get("eval", {}).pop(key, None)
+        if not payload.get("objective"):
+            # unset = every pre-existing spec: absent from identity so those
+            # configs keep their hashes and run directories
+            payload.pop("objective", None)
         if not payload.get("crn"):
             # CRN is off in every pre-existing spec: absent from identity so
             # those configs keep their hashes and run directories
@@ -892,6 +905,11 @@ class ExperimentSpec:
             raise SpecError("pipeline must start with an Environment stage")
         if self.policy is None:
             raise SpecError("pipeline must include exactly one Policy stage")
+        if self.objective is not None and (not isinstance(self.objective, str)
+                                           or not self.objective.strip()):
+            raise SpecError(
+                "objective is a versioned non-empty name (e.g. "
+                f"'clean_completion_rate.v1') or None; got {self.objective!r}")
         self._validate_environment()
         self._validate_obs_routing()
         self._validate_key_routing()

@@ -174,23 +174,26 @@ class ScenarioBank:
                             env_sig=dict(payload.get("env_sig") or {}))
 
 
-def _draws(seed: int, episode: int, *, random_start: bool, random_direction: bool,
+def _draws(seed: int, episode: int, *, random_start: bool,
+           random_direction: bool | float,
            lateral_noise: float, yaw_noise: float, n_tracks: int,
            width_range: tuple, steer_asym: dict | None,
-           latency_range: tuple | None) -> dict:
+           latency_range: tuple | None,
+           obs_noise_range: tuple | None = None) -> dict:
     """Draw one episode's uniforms and DR values from its own generator.
 
     Args:
         seed: Experiment seed.
         episode: Episode ordinal.
         random_start: Draw a uniform waypoint fraction (else waypoint 0).
-        random_direction: Coin-flip the driving direction.
+        random_direction: ``bool`` (``True`` -> 0.5) or flip probability in ``[0, 1]``.
         lateral_noise: Max metres of uniform lateral jitter.
         yaw_noise: Max radians of uniform heading jitter.
         n_tracks: Number of track variants to pick among.
         width_range: ``(lo, hi)`` track-width scale range.
         steer_asym: Steering-asymmetry knobs, or None when inactive.
         latency_range: ``(lo, hi)`` per-episode latency in ms, or None.
+        obs_noise_range: Optional ``(lo, hi)`` per-episode obs-noise std range.
 
     Returns:
         Dict of raw draws: the waypoint fraction, lateral/yaw offsets, the
@@ -202,7 +205,9 @@ def _draws(seed: int, episode: int, *, random_start: bool, random_direction: boo
     wp_frac = float(u[1]) if random_start else 0.0
     lat = (2.0 * u[2] - 1.0) * float(lateral_noise)
     yaw = (2.0 * u[3] - 1.0) * float(yaw_noise)
-    direction = -1 if (random_direction and u[4] < 0.5) else 1
+    flip_p = ((0.5 if random_direction else 0.0)
+              if isinstance(random_direction, bool) else float(random_direction))
+    direction = -1 if (flip_p > 0.0 and u[4] < flip_p) else 1
     lo, hi = width_range
     dr: dict = {"track_width_scale": float(lo + (hi - lo) * u[5])}
     if steer_asym is not None:
@@ -224,8 +229,23 @@ def _draws(seed: int, episode: int, *, random_start: bool, random_direction: boo
         dr["latency_ms"] = float(llo + (lhi - llo) * u[9])
     else:
         dr["latency_ms"] = None
+    if obs_noise_range is not None:
+        olo, ohi = obs_noise_range
+        dr["obs_noise"] = float(olo + (ohi - olo) * u[10])
     return {"track_index": track_index, "wp_frac": wp_frac, "lateral_m": lat,
             "yaw_off_rad": yaw, "direction": direction, "dr": dr}
+
+
+def _obs_noise_cfg(env_cfg: dict) -> tuple[float, float] | None:
+    """Return active ``(lo, hi)`` obs-noise range from ``env_cfg``, or None."""
+    raw = (env_cfg.get("obs") or {}).get("obs_noise", 0.0)
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        lo, hi = float(raw[0]), float(raw[1])
+        return (lo, hi) if hi > 0.0 else None
+    val = float(raw)
+    return (val, val) if val > 0.0 else None
 
 
 def _steer_asym_cfg(env_cfg: dict) -> dict | None:
@@ -302,15 +322,19 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
     width_range = tuple(rand.get("track_width_scale", (1.0, 1.0)))
     asym = _steer_asym_cfg(cfg)
     lat_range = _latency_range(cfg)
+    noise_range = _obs_noise_cfg(cfg)
+    raw_dir = spawn["random_direction"]
+    rand_dir = raw_dir if isinstance(raw_dir, bool) else float(raw_dir)
     entries = []
     for episode in range(int(episodes)):
         d = _draws(seed, episode,
                    random_start=bool(spawn["random_start"]),
-                   random_direction=bool(spawn["random_direction"]),
+                   random_direction=rand_dir,
                    lateral_noise=float(spawn["spawn_lateral_noise"]),
                    yaw_noise=float(spawn["spawn_yaw_noise"]),
                    n_tracks=n_tracks, width_range=width_range,
-                   steer_asym=asym, latency_range=lat_range)
+                   steer_asym=asym, latency_range=lat_range,
+                   obs_noise_range=noise_range)
         ti = d["track_index"]
         n_wps = int(env.track.n_wps_v[ti])
         wp = min(int(d["wp_frac"] * n_wps), n_wps - 1)
@@ -324,15 +348,20 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
             episode=episode, track=tracks[ti], track_index=ti, waypoint=wp,
             pos_x=float(pos[0]), pos_y=float(pos[1]), yaw=yaw,
             direction=int(d["direction"]), dr=dict(d["dr"])))
+    env_sig: dict = {
+        "spawn": {k: spawn[k] for k in
+                  ("random_start", "random_direction",
+                   "spawn_lateral_noise", "spawn_yaw_noise",
+                   "spawn_height")},
+        "track_width_scale": list(width_range),
+        "steer_asym": asym, "latency_ms": lat_range,
+    }
+    if noise_range is not None:
+        env_sig["obs_noise"] = list(noise_range)
     return ScenarioBank(
         seed=int(seed), episodes=int(episodes), tracks=tuple(tracks),
         entries=tuple(entries),
-        env_sig={"spawn": {k: spawn[k] for k in
-                           ("random_start", "random_direction",
-                            "spawn_lateral_noise", "spawn_yaw_noise",
-                            "spawn_height")},
-                 "track_width_scale": list(width_range),
-                 "steer_asym": asym, "latency_ms": lat_range})
+        env_sig=env_sig)
 
 
 def policy_stream_seed(seed: int) -> int:

@@ -47,7 +47,7 @@ class SpawnConfig(TypedDict):
     """Per-episode spawn placement + direction, consumed by ``reset_idx``."""
 
     random_start: bool
-    random_direction: bool
+    random_direction: bool | float
     spawn_lateral_noise: float
     spawn_yaw_noise: float
     spawn_height: float
@@ -69,7 +69,7 @@ class ObsConfig(TypedDict):
     lookahead_k: int
     lookahead_spacing_m: float   # meters between arclength lookahead samples (P1)
     lookahead_scale: float
-    obs_noise: float
+    obs_noise: float | tuple[float, float]
     feature_set: type | None   # a FeatureSet subclass, or None -> ClassicFeatures
     feature_params: dict
     obs_routing: dict | None   # Part K.3 actor/critic routing (None = single "state")
