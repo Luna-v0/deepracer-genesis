@@ -681,7 +681,25 @@ def schema_of(path: str) -> str:
     return "unknown"
 
 
-def load_telemetry(path: str) -> pd.DataFrame:
+def _projected_columns(path: str, columns: Sequence[str]) -> list[str]:
+    """The subset of ``columns`` the parquet at ``path`` actually carries.
+
+    Args:
+        path: A ``.parquet`` telemetry file.
+        columns: Requested column names, in caller order.
+
+    Returns:
+        The names present in the file's schema (an older file silently lacks
+        the v3 block); the caller sees the absence in ``df.columns``.
+    """
+    import pyarrow.parquet as pq
+
+    available = set(pq.read_schema(path).names)
+    return [c for c in columns if c in available]
+
+
+def load_telemetry(path: str, columns: Sequence[str] | None = None
+                   ) -> pd.DataFrame:
     """Load recorded telemetry as a pandas DataFrame, whatever its schema.
 
     Columns a file predates stay absent rather than being invented; use
@@ -692,6 +710,10 @@ def load_telemetry(path: str) -> pd.DataFrame:
     Args:
         path: One ``.parquet`` file, or a directory — every ``*.parquet``
             inside is concatenated with a ``source`` column (the file stem).
+        columns: Optional projection — only these columns are read, and names
+            the file predates are dropped instead of materialised as NaN.
+            Projecting a wide frame down to the handful of columns an
+            aggregate needs is what keeps a full run directory cheap to scan.
 
     Returns:
         The per-step DataFrame (one row per env per step).
@@ -707,7 +729,8 @@ def load_telemetry(path: str) -> pd.DataFrame:
             raise FileNotFoundError(f"no telemetry parquet under {path}")
         parts, versions = [], set()
         for f in files:
-            df = pd.read_parquet(f)
+            cols = _projected_columns(f, columns) if columns is not None else None
+            df = pd.read_parquet(f, columns=cols)
             df["source"] = os.path.splitext(os.path.basename(f))[0]
             parts.append(df)
             versions.add(schema_of(f))
@@ -715,7 +738,8 @@ def load_telemetry(path: str) -> pd.DataFrame:
         out.attrs["telemetry_schema"] = (versions.pop() if len(versions) == 1
                                          else "mixed")
         return out
-    out = pd.read_parquet(path)
+    cols = _projected_columns(path, columns) if columns is not None else None
+    out = pd.read_parquet(path, columns=cols)
     out.attrs["telemetry_schema"] = schema_of(path)
     return out
 

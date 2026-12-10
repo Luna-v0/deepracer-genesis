@@ -1,29 +1,230 @@
 """Tests for the Gradio dashboard's data layer and Blocks factory.
 
 Covers the synthetic two-run/two-track tree (scripts.make_dash_demo), the
-pure functions list_runs/load_run/track_table/runs_table/compare_data, the
-plotly figure builders and build_app's TRACKS/COMPARE/RUNS tab structure.
+campaign trees (``<pipeline>/<condition>/seed_<n>``), the scope layer
+(studies, subset rules, per-track objectives), the pure functions
+list_runs/load_run/track_table/runs_table/compare_data plus the condition
+layer (run_axes/run_index/select_rows/best_k_rows/condition_summary), the
+MODELS view (best-model card, comparison table, selection IQM, Status payload,
+halt map sampling, learning curves), the plotly figure builders, build_app's
+tab structure and a live-server smoke test.
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import socket
+import time
+import urllib.request
 
 import gradio as gr
+import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
 from deepracer_genesis.analysis.anchors import write_anchors
 from deepracer_genesis.dash import app
+from deepracer_genesis.experiment.evaluator import EvalRecord
 from scripts.make_dash_demo import DEMO_TRACKS, build_demo_tree
 
 TRACK_A, TRACK_B = DEMO_TRACKS
+
+#: campaign conditions and their base scores (best first)
+_CAMPAIGN = (("no_dr", 0.80), ("narrow_dr", 0.60), ("wide_dr", 0.40))
+
+#: seeds per campaign condition
+_CAMPAIGN_SEEDS = (0, 1, 2)
+
+#: the tab labels in build order
+_TABS = ["MODELS", "CONDITIONS", "TRACKS", "Analysis", "RUNS"]
 
 
 @pytest.fixture()
 def two_run_tree(tmp_path):
     """A two-run (safe/wide), two-track synthetic runs root with anchors."""
     return build_demo_tree(str(tmp_path / "runs"), seeds=1)
+
+
+def _write_run(
+    root: str,
+    pipeline: str,
+    condition: str,
+    seed: int,
+    score: float,
+    steps: int = 1000,
+    *,
+    early_stopped: bool | None = None,
+    reward: float | None = None,
+    created_at: str | None = None,
+) -> str:
+    """Write one campaign-style run: ``<root>/<pipeline>/<condition>/seed_<n>``.
+
+    Args:
+        root: Runs root.
+        pipeline: Pipeline directory level (the study).
+        condition: Condition directory level (the grouping key).
+        seed: Training seed, also the leaf directory name.
+        score: Mean track score to encode across two synthetic holdout tracks.
+        steps: ``total_env_steps`` recorded in the spec.
+        early_stopped: Value of ``train["early_stopped"]``; None omits it.
+        reward: Final ``mean_return`` in both the metrics and the last eval;
+            None leaves the record without one.
+        created_at: Timestamp override written into the record.
+
+    Returns:
+        The run directory written.
+    """
+    run_dir = os.path.join(root, pipeline, condition, f"seed_{seed}")
+    holdout = {}
+    for i, offset in enumerate((0.02, -0.02)):
+        holdout[f"track_{i}"] = {
+            "episodes": 100,
+            "completion_rate": score + offset + 0.05,
+            "clean_completion_rate": score + offset,
+            "halt_rate": 0.1,
+            "mean_speed_mps": 2.0,
+            "mean_progress_m": 10.0,
+        }
+    metrics = {"mean_return": reward} if reward is not None else {}
+    history = (
+        [{"frames": steps, "clean_completion_rate": score, "mean_return": reward}]
+        if reward is not None
+        else []
+    )
+    train = {} if early_stopped is None else {"early_stopped": early_stopped}
+    path = EvalRecord(
+        spec_id=f"{condition}-{seed}",
+        spec={"total_env_steps": steps},
+        seed=seed,
+        group=None,
+        variant=None,
+        metrics=metrics,
+        eval_history=history,
+        train=train,
+        holdout=holdout,
+    ).save(run_dir)
+    if created_at is not None:
+        with open(path) as f:
+            payload = json.load(f)
+        payload["created_at"] = created_at
+        with open(path, "w") as f:
+            json.dump(payload, f)
+    return run_dir
+
+
+def _write_telemetry(
+    run_dir: str,
+    track: str,
+    halts: int,
+    episodes: int,
+    *,
+    name: str = "final.parquet",
+    schema3: bool = True,
+    frames: int | None = None,
+) -> None:
+    """Write a tiny per-track telemetry parquet for the halt/curve tests.
+
+    Args:
+        run_dir: Run directory (``telemetry/`` is created).
+        track: Track name carried by every row.
+        halts: Episodes that end by leaving the track (the rest complete).
+        episodes: Episodes recorded on the track.
+        name: File name inside ``telemetry/`` (``final.parquet`` by default;
+            ``eval_<frames>.parquet`` for a periodic eval).
+        schema3: Write the schema-3 ``term_reason`` column (False keeps the
+            pre-v3 shape, where the halt pose needs the one-row shift).
+        frames: Eval step to encode in the name when ``name`` is a format
+            string containing ``{frames}``.
+    """
+    os.makedirs(os.path.join(run_dir, "telemetry"), exist_ok=True)
+    name = name.format(frames=frames, track=track)
+    rows = []
+    step = 0
+    for episode in range(episodes):
+        for k in range(4):
+            last = k == 3
+            row = {
+                "step": step,
+                "env": 0,
+                "episode": episode,
+                "track": track,
+                "x": float(episode + k),
+                "y": float(k),
+                "speed": 1.5,
+                "reward": 1.0,
+                "progress_delta": 1.0,
+                "progress_m": float(k),
+                "track_len": 4.0,
+                "dt": 0.02,
+                "done": bool(last),
+                "off_track": bool(last and episode < halts),
+            }
+            if schema3:
+                row["term_reason"] = (
+                    "off_track" if row["off_track"] else "timeout"
+                )
+            rows.append(row)
+            step += 1
+    pd.DataFrame(rows).to_parquet(os.path.join(run_dir, "telemetry", name))
+
+
+@pytest.fixture()
+def campaign_tree(tmp_path):
+    """Nine runs: three conditions x three seeds under one study."""
+    root = str(tmp_path / "runs")
+    for condition, base in _CAMPAIGN:
+        for seed in _CAMPAIGN_SEEDS:
+            _write_run(root, "reactive", condition, seed, base - 0.01 * seed)
+    return root
+
+
+def _campaign_index(root: str) -> list[app.RunRow]:
+    """The cached comparison index of a campaign tree."""
+    return app.run_index(app.list_runs(root))
+
+
+def _records(root: str) -> dict[str, app.RunRef]:
+    """Run name -> ref for a tree."""
+    return {ref.name: ref for ref in app.list_runs(root)}
+
+
+def _handler(demo, name: str):
+    """The plain function behind a Blocks event handler, by ``__name__``."""
+    for block_fn in demo.fns.values():
+        fn = getattr(block_fn, "fn", None)
+        if fn is not None and getattr(fn, "__name__", "") == name:
+            return fn
+    raise AssertionError(f"no handler named {name!r}")
+
+
+#: one call's worth of scope inputs, in the order build_app wires them
+_SCOPE_ARGS = (None, "clean", "desc", None, None, [], [], [], 5, "best", 10, [], app.ALL_TRACKS, 50, 0)
+
+
+def _scope_out(demo, study: str | None, **kwargs):
+    """Run ``_scope_outputs`` with the defaults, overriding by keyword."""
+    values = dict(
+        zip(
+            (
+                "track", "sort_by", "sort_dir", "methods", "baseline",
+                "conditions", "seeds", "names", "best_k", "subset", "top_k",
+                "picked", "model_track", "halt_k", "window",
+            ),
+            _SCOPE_ARGS,
+        )
+    )
+    values.update(kwargs)
+    fn = _handler(demo, "_scope_outputs")
+    return fn(study, *values.values())
+
+
+def _free_port() -> int:
+    """An ephemeral localhost port the OS currently has free."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def _tab_labels(demo) -> list[str]:
@@ -37,11 +238,28 @@ def test_list_runs_finds_nested_records(two_run_tree):
     assert {r.name for r in refs} == {"safe/safe_s0", "wide/wide_s0"}
     for ref in refs:
         assert ref.frames_dir is not None
+        assert ref.has_record is True
         assert set(ref.record.holdout) == {TRACK_A, TRACK_B}
 
 
 def test_list_runs_missing_root_is_empty(tmp_path):
     assert app.list_runs(str(tmp_path / "nope")) == []
+
+
+def test_list_runs_surfaces_a_run_with_only_checkpoints(tmp_path):
+    # a run that died before writing its record is the failure the MODELS tab
+    # exists to surface, so the scan returns it instead of hiding it
+    run_dir = tmp_path / "study" / "cond" / "seed_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "model_100.pt").write_bytes(b"weights")
+    refs = app.list_runs(str(tmp_path))
+    assert [r.name for r in refs] == ["study/cond/seed_1"]
+    assert refs[0].has_record is False
+    row = app.run_index(refs)[0]
+    assert row.study == "study"
+    assert row.has_record is False
+    assert app.run_status(row) == "no record"
+    assert math.isnan(row.score)
 
 
 def test_load_run_single_dir(two_run_tree):
@@ -161,15 +379,813 @@ def test_track_map_missing_telemetry_still_draws_route(tmp_path):
 def test_build_app_tabs(two_run_tree):
     demo = app.build_app(two_run_tree)
     assert isinstance(demo, gr.Blocks)
-    assert _tab_labels(demo) == ["TRACKS", "COMPARE", "RUNS"]
+    assert _tab_labels(demo) == _TABS
 
 
 def test_build_app_empty_root(tmp_path):
     demo = app.build_app(str(tmp_path / "empty"))
     assert isinstance(demo, gr.Blocks)
-    assert _tab_labels(demo) == ["TRACKS", "COMPARE", "RUNS"]
+    assert _tab_labels(demo) == _TABS
 
 
 def test_default_port_is_8329():
     assert app.DEFAULT_PORT == 8329
     assert math.isfinite(app.DEFAULT_PORT)
+
+
+# ---------------------------------------------------------------------------
+# condition grouping: the directory level between pipeline and seed
+# ---------------------------------------------------------------------------
+
+
+def test_run_axes_reads_the_level_between_pipeline_and_seed():
+    record = EvalRecord(spec_id="x", spec={}, seed=7, group=None, variant=None)
+    assert app.run_axes("dr_ablation_l1/reactive/wide_dr/seed_3", record) == (
+        "dr_ablation_l1/reactive",
+        "wide_dr",
+        3,
+    )
+    assert app.run_axes("wide_dr/seed_4", record) == ("", "wide_dr", 4)
+
+
+def test_run_axes_path_wins_over_a_record_group():
+    # the seed directory defines the condition even when the record names one
+    record = EvalRecord(spec_id="x", spec={}, seed=1, group="pipeline", variant="v")
+    assert app.run_axes("pipeline/wide_dr/seed_2", record) == ("pipeline", "wide_dr", 2)
+
+
+def test_run_axes_skips_a_fold_level_between_condition_and_seed():
+    record = EvalRecord(spec_id="x", spec={}, seed=0, group=None, variant=None)
+    assert app.run_axes("dr_ablation_l1/reactive/wide_dr/fold_2/seed_0", record) == (
+        "dr_ablation_l1/reactive",
+        "wide_dr",
+        0,
+    )
+
+
+def test_run_axes_falls_back_to_record_group(two_run_tree):
+    ref = app.load_run(f"{two_run_tree}/safe/safe_s0")
+    assert app.run_axes("safe/safe_s0", ref.record) == ("", "safe", 0)
+    assert app.condition_name(ref) == "safe"
+
+
+def test_run_axes_falls_back_to_the_parent_directory():
+    record = EvalRecord(spec_id="x", spec={}, seed=5, group=None, variant=None)
+    assert app.run_axes("lever/baseline/run-0-abc", record) == (
+        "lever",
+        "baseline",
+        5,
+    )
+
+
+# ---------------------------------------------------------------------------
+# studies and the condition label inside one
+# ---------------------------------------------------------------------------
+
+
+def test_run_study_is_the_pipeline_for_a_seed_tree():
+    record = EvalRecord(spec_id="x", spec={}, seed=0, group=None, variant=None)
+    assert app.run_study("dr_ablation_l1/feature/wide_dr/seed_3", record) == (
+        "dr_ablation_l1/feature"
+    )
+    # a flat tree studies its first directory under the root
+    assert app.run_study("pid_population/pid_soft_C1-0-8db", record) == "pid_population"
+    assert app.run_study("hpo_prelim_camera/t000-0-abc", record) == "hpo_prelim_camera"
+
+
+def test_study_condition_does_not_repeat_the_study(tmp_path):
+    # a flat tree whose record names its group after the study: the variant is
+    # the arm, so the condition filter inside the study stays informative
+    run_dir = tmp_path / "pid_population" / "pid_soft_C1-0-8db"
+    EvalRecord(
+        spec_id="x", spec={}, seed=0, group="pid_population", variant="pid_soft_C1"
+    ).save(str(run_dir))
+    row = app.run_index(app.list_runs(str(tmp_path)))[0]
+    assert row.study == "pid_population"
+    assert row.condition == "pid_soft_C1"
+
+
+def test_study_rows_counts_each_study(campaign_tree):
+    rows = app.study_rows(app.run_index(app.list_runs(campaign_tree)))
+    assert rows == [
+        {"name": "reactive", "runs": 9, "scorable": 9, "conditions": 3,
+         "best": pytest.approx(0.80)}
+    ]
+    pairs = app.study_choices(rows)
+    assert pairs == [("reactive · 9 runs", "reactive")]
+
+
+def test_run_index_groups_a_campaign_by_condition(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    assert len(index) == 9
+    assert {r.study for r in index} == {"reactive"}
+    assert {r.condition for r in index} == {"no_dr", "narrow_dr", "wide_dr"}
+    assert {r.pipeline for r in index} == {"reactive"}
+    assert {r.seed for r in index} == {0, 1, 2}
+    by_name = {r.name: r for r in index}
+    assert by_name["reactive/no_dr/seed_0"].score == pytest.approx(0.80)
+    assert by_name["reactive/wide_dr/seed_2"].score == pytest.approx(0.38)
+    assert by_name["reactive/wide_dr/seed_2"].steps == 1000
+    assert by_name["reactive/wide_dr/seed_2"].episodes == 200
+    assert [r.name for r in index] == sorted(by_name)
+
+
+def test_run_index_keeps_same_named_conditions_in_separate_studies(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "reactive", "wide_dr", 0, 0.50)
+    _write_run(root, "discrete", "wide_dr", 0, 0.45)
+    index = _campaign_index(root)
+    assert {r.study for r in index} == {"reactive", "discrete"}
+    assert {r.condition for r in index} == {"wide_dr"}
+    assert {r.name for r in index} == {
+        "reactive/wide_dr/seed_0",
+        "discrete/wide_dr/seed_0",
+    }
+
+
+def test_condition_summary_counts_and_spread(campaign_tree):
+    summary = app.condition_summary(_campaign_index(campaign_tree))
+    assert [s["condition"] for s in summary] == ["no_dr", "narrow_dr", "wide_dr"]
+    best = summary[0]
+    assert best["runs"] == 3
+    assert best["mean score"] == pytest.approx(0.79)
+    assert best["best score"] == pytest.approx(0.80)
+    assert best["worst score"] == pytest.approx(0.78)
+    assert best["mean steps"] == pytest.approx(1000.0)
+    assert all(s["runs"] == 3 for s in summary)
+
+
+def test_condition_summary_skips_unscored_runs(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "reactive", "no_dr", 0, 0.60)
+    EvalRecord(spec_id="empty", spec={}, seed=1, group=None, variant=None).save(
+        os.path.join(root, "reactive", "no_dr", "seed_1")
+    )
+    summary = app.condition_summary(_campaign_index(root))
+    assert len(summary) == 1
+    assert summary[0]["runs"] == 2
+    assert summary[0]["mean score"] == pytest.approx(0.60)
+
+
+def test_final_training_reward_reads_the_last_eval_window(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "reactive", "no_dr", 0, 0.60, reward=123.5)
+    ref = app.list_runs(root)[0]
+    assert app.final_training_reward(ref.record) == pytest.approx(123.5)
+    # a record that only carries the final metrics still answers
+    assert app.final_training_reward(
+        {"metrics": {"mean_return": 7.5}, "eval_history": [], "holdout": {}}
+    ) == pytest.approx(7.5)
+    assert app.final_training_reward({"metrics": {}, "eval_history": [], "holdout": {}}) is None
+
+
+# ---------------------------------------------------------------------------
+# MODELS: subset rules, card, table, IQM
+# ---------------------------------------------------------------------------
+
+
+def test_subset_rule_best_and_top_k_truncation(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    assert [r.name for r in app.subset_rows(index, records, "best", 1)] == [
+        "reactive/no_dr/seed_0"
+    ]
+    five = app.subset_rows(index, records, "best", 5)
+    assert len(five) == 5
+    assert [round(r.score, 3) for r in five] == [0.80, 0.79, 0.78, 0.60, 0.59]
+    assert len(app.subset_rows(index, records, "best", 0)) == 9
+
+
+def test_subset_rule_worst_starts_at_the_bottom(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    worst = app.subset_rows(index, records, "worst", 2)
+    assert [r.name for r in worst] == [
+        "reactive/wide_dr/seed_2",
+        "reactive/wide_dr/seed_1",
+    ]
+
+
+def test_subset_rule_recent_uses_the_record_timestamp(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "s", "c", 0, 0.40, created_at="2026-01-01T00:00:00")
+    _write_run(root, "s", "c", 1, 0.30, created_at="2026-03-01T00:00:00")
+    index = _campaign_index(root)
+    recent = app.subset_rows(index, _records(root), "recent", 1)
+    assert [r.name for r in recent] == ["s/c/seed_1"]
+
+
+def test_subset_rule_hand_picked_keeps_picks_and_orders_them(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    picked = ["reactive/wide_dr/seed_2", "reactive/no_dr/seed_1", "missing/run"]
+    rows = app.subset_rows(index, records, "picked", 10, picked)
+    assert [r.name for r in rows] == [
+        "reactive/no_dr/seed_1",
+        "reactive/wide_dr/seed_2",
+    ]
+    assert app.subset_rows(index, records, "picked", 10, []) == []
+
+
+def test_subset_rule_breaks_ties_by_name(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "s", "c", 0, 0.50)
+    _write_run(root, "s", "c", 1, 0.50)
+    index = _campaign_index(root)
+    names = [r.name for r in app.subset_rows(index, _records(root), "best", 10)]
+    assert names == ["s/c/seed_0", "s/c/seed_1"]
+
+
+def test_comparison_table_has_the_expected_columns(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    rows = app.comparison_table(app.subset_rows(index, records, "best", 3), records)
+    assert len(rows) == 3
+    assert set(rows[0]) == set(app.TOP_COLUMNS)
+    assert rows[0]["rank"] == 1
+    assert rows[0]["run"] == "reactive/no_dr/seed_0"
+    assert rows[0]["objective"] == pytest.approx(0.80)
+    assert rows[0]["status"] == "unknown"
+    frame = app._top_df(rows)
+    assert list(frame.columns) == list(app.TOP_COLUMNS)
+    assert frame.iloc[0]["objective"] == "0.800"
+
+
+def test_best_model_card_names_the_highest_objective(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    best = app.subset_rows(index, records, "best", 10)[0]
+    card = app.best_model_markdown(
+        best, records[best.name], "reactive", "best", None, 9, 9
+    )
+    assert "### Best model — `reactive/no_dr/seed_0`" in card
+    assert "Objective · clean completion (mean over tracks): 0.800" in card
+    assert "1,000" in card
+    worst_card = app.best_model_markdown(
+        app.subset_rows(index, records, "worst", 10)[0],
+        records["reactive/wide_dr/seed_2"],
+        "reactive",
+        "worst",
+        None,
+        9,
+        9,
+    )
+    assert worst_card.startswith("### Worst model —")
+
+
+def test_empty_scope_markdown_lists_the_studies(campaign_tree):
+    studies = app.study_rows(app.run_index(app.list_runs(campaign_tree)))
+    text = app.empty_scope_markdown(studies, campaign_tree)
+    assert "No study selected" in text
+    assert "`reactive` — 9 runs" in text
+    empty = app.empty_scope_markdown([], "/nonexistent")
+    assert "No runs found" in empty
+
+
+def test_selection_iqm_covers_exactly_the_selected_models(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    selected = app.subset_rows(index, records, "best", 2)
+    by_task = app.selection_scores(selected, records)
+    assert set(by_task) == {"track_0", "track_1"}
+    assert all(len(v) == 2 for v in by_task.values())
+    result = app.selection_iqm(by_task, len(selected))
+    assert result["n_runs"] == 2
+    assert result["n_tasks"] == 2
+    assert result["n_scores"] == 4
+    assert math.isfinite(result["iqm"])
+    fig = app.selection_iqm_figure(result)
+    assert isinstance(fig, go.Figure)
+    assert "IQM over 2 runs" in fig.layout.title.text
+    empty = app.selection_iqm({}, 0)
+    assert empty["n_scores"] == 0
+    assert "no scorable" in app.selection_iqm_figure(empty).layout.annotations[0].text
+
+
+def test_selection_iqm_track_filter(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    selected = app.subset_rows(index, records, "best", 3, track="track_1")
+    by_task = app.selection_scores(selected, records, track="track_1")
+    assert set(by_task) == {"track_1"}
+    assert by_task["track_1"] == pytest.approx([0.78, 0.77, 0.76], abs=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# Status payload
+# ---------------------------------------------------------------------------
+
+
+def test_status_payload_for_a_complete_run(tmp_path):
+    root = str(tmp_path / "runs")
+    run_dir = _write_run(
+        root, "reactive", "no_dr", 0, 0.70, early_stopped=False, reward=12.0
+    )
+    (tmp_path / "runs" / "reactive" / "no_dr" / "seed_0" / "model.pt").write_bytes(b"w")
+    _write_telemetry(run_dir, "track_0", halts=1, episodes=3)
+    ref = app.list_runs(root)[0]
+    payload = app.status_payload(ref)
+    assert payload["eval_record"] is True
+    assert payload["models"] == ["model.pt"]
+    assert payload["complete"] is True
+    assert payload["telemetry_files"] == 1
+    assert payload["problems"] == []
+    assert [r["track"] for r in payload["per_track"]] == ["track_0", "track_1"]
+    text = app.status_markdown(payload)
+    assert "eval record ✓" in text
+    assert "Looks complete** yes" in text
+
+
+def test_status_payload_for_a_run_with_missing_eval_record(tmp_path):
+    run_dir = tmp_path / "study" / "cond" / "seed_3"
+    run_dir.mkdir(parents=True)
+    (run_dir / "model_150.pt").write_bytes(b"w")
+    ref = app.RunRef(
+        name="study/cond/seed_3",
+        dir=str(run_dir),
+        record=EvalRecord(spec_id="", spec={}, seed=3, group=None, variant=None),
+        frames_dir=None,
+        has_record=False,
+    )
+    payload = app.status_payload(ref)
+    assert payload["eval_record"] is False
+    assert payload["complete"] is False
+    assert payload["models"] == []
+    assert payload["checkpoints"] == 1
+    assert payload["per_track"] == []
+    assert any("eval record missing" in p for p in payload["problems"])
+    assert any("no final model" in p for p in payload["problems"])
+    text = app.status_markdown(payload)
+    assert "eval record **missing**" in text
+    assert "Looks complete** no" in text
+    assert len(app._status_df(payload["per_track"])) == 0
+
+
+# ---------------------------------------------------------------------------
+# halt map: counts, track choice, seeded sampling
+# ---------------------------------------------------------------------------
+
+
+def test_halt_points_and_worst_track(tmp_path):
+    root = str(tmp_path / "runs")
+    run_a = _write_run(root, "study", "c", 0, 0.50)
+    run_b = _write_run(root, "study", "c", 1, 0.40)
+    busy, quiet = DEMO_TRACKS
+    # one holdout parquet per track, the shape a run that only kept holdout
+    # telemetry has (no final.parquet means both files are read)
+    _write_telemetry(run_a, busy, halts=3, episodes=6, name="holdout_{track}.parquet")
+    _write_telemetry(run_a, quiet, halts=0, episodes=6, name="holdout_{track}.parquet")
+    _write_telemetry(run_b, busy, halts=1, episodes=6, name="holdout_{track}.parquet")
+    refs = app.list_runs(root)
+    points, totals = app.halt_points(refs[0])
+    assert totals[busy] == {"halts": 3, "episodes": 6}
+    assert totals[quiet] == {"halts": 0, "episodes": 6}
+    assert len(points) == 3
+    assert {p["track"] for p in points} == {busy}
+    assert points[0]["seed"] == 0
+
+    view = app.halt_track_view(refs)
+    assert view["track"] == busy
+    assert view["halts"] == 4
+    assert view["episodes"] == 12
+    assert view["runs"] == 2
+    assert len(view["points"]) == 4
+    assert view["missing"] == []
+    fig = app.halt_map_figure(view, 50)
+    assert isinstance(fig, go.Figure)
+    assert "4 halts of 12 episodes across 2 runs" in fig.layout.title.text
+    assert "showing 4 of 4" in fig.layout.title.text
+
+
+def test_halt_track_filter_and_missing_telemetry(tmp_path):
+    root = str(tmp_path / "runs")
+    run_a = _write_run(root, "study", "c", 0, 0.50)
+    _write_run(root, "study", "c", 1, 0.40)  # no telemetry at all
+    busy, quiet = DEMO_TRACKS
+    _write_telemetry(run_a, busy, halts=2, episodes=4, name="holdout_{track}.parquet")
+    _write_telemetry(run_a, quiet, halts=1, episodes=4, name="holdout_{track}.parquet")
+    view = app.halt_track_view(app.list_runs(root), track=quiet)
+    assert view["track"] == quiet
+    assert view["halts"] == 1
+    assert view["episodes"] == 4
+    assert len(view["missing"]) == 1
+    assert "1 run(s) have no telemetry" in fig_title(app.halt_map_figure(view, 50))
+    # a filter for a track nobody recorded keeps its name and says so, rather
+    # than silently drawing another track
+    missing = app.halt_track_view(app.list_runs(root), track="nope")
+    assert missing["track"] == "nope"
+    assert missing["runs"] == 0
+    assert "no halt telemetry for 'nope'" in app.halt_map_figure(
+        missing, 50
+    ).layout.annotations[0].text
+    assert "No halt telemetry" in app.halt_caption(missing, 50)
+
+
+def fig_title(fig) -> str:
+    """The figure's title text (a small helper for the assertions above)."""
+    return str(fig.layout.title.text)
+
+
+def test_halt_filter_prefers_the_tracks_holdout_recording(tmp_path):
+    root = str(tmp_path / "runs")
+    run_dir = _write_run(root, "study", "c", 0, 0.50)
+    busy, held = DEMO_TRACKS
+    # training telemetry covers only the first track; the second exists only
+    # as a holdout recording, which is the one a track filter must read
+    _write_telemetry(run_dir, busy, halts=4, episodes=6)
+    _write_telemetry(run_dir, held, halts=1, episodes=3, name="holdout_{track}.parquet")
+    refs = app.list_runs(root)
+    base = app.halt_track_view(refs)
+    assert base["track"] == busy
+    assert base["halts"] == 4
+    filtered = app.halt_track_view(refs, track=held)
+    assert filtered["track"] == held
+    assert filtered["halts"] == 1
+    assert filtered["episodes"] == 3
+    assert len(filtered["points"]) == 1
+
+
+def test_sample_halts_is_seeded_bounded_and_spread_across_runs():
+    points = [
+        {"run": f"run_{i}", "episode": j, "x": float(j), "y": float(i)}
+        for i in range(3)
+        for j in range(10)
+    ]
+    picked = app.sample_halts(points, 12, seed=0)
+    assert len(picked) == 12
+    assert len({p["run"] for p in picked}) == 3  # every run represented
+    assert picked == app.sample_halts(points, 12, seed=0)
+    assert picked != app.sample_halts(points, 12, seed=1)
+    assert len(app.sample_halts(points, 100, seed=0)) == 30  # bounded by the total
+    assert app.sample_halts(points, 0, seed=0) == []
+    assert app.sample_halts([], 10, seed=0) == []
+
+
+# ---------------------------------------------------------------------------
+# learning curves
+# ---------------------------------------------------------------------------
+
+
+def test_learning_curve_history_and_window(tmp_path):
+    root = str(tmp_path / "runs")
+    run_dir = _write_run(root, "study", "c", 0, 0.50, steps=1000, reward=9.0)
+    path = os.path.join(run_dir, "eval_record.json")
+    with open(path) as f:
+        payload = json.load(f)
+    payload["eval_history"] = [
+        {"frames": 300, "clean_completion_rate": 0.1, "mean_return": 3.0},
+        {"frames": 600, "clean_completion_rate": 0.3, "mean_return": 6.0},
+        {"frames": 1000, "clean_completion_rate": 0.5, "mean_return": 9.0},
+    ]
+    with open(path, "w") as f:
+        json.dump(payload, f)
+    ref = app.list_runs(root)[0]
+    series = app.learning_curve_series(ref)
+    assert series["x"] == [300, 600, 1000]
+    assert series["y"] == [0.1, 0.3, 0.5]
+    tail = app.learning_curve_series(ref, window=2)
+    assert tail["x"] == [600, 1000]
+    fig = app.learning_curve_figure([series], None, 0)
+    assert isinstance(fig, go.Figure)
+    assert "1 model ·" in fig.layout.title.text
+
+
+def test_learning_curve_track_mode_reads_eval_telemetry(tmp_path):
+    root = str(tmp_path / "runs")
+    run_dir = _write_run(root, "study", "c", 0, 0.50, steps=1000)
+    path = os.path.join(run_dir, "eval_record.json")
+    with open(path) as f:
+        payload = json.load(f)
+    payload["eval_history"] = [
+        {"frames": 400, "clean_completion_rate": 0.1},
+        {"frames": 800, "clean_completion_rate": 0.3},
+    ]
+    with open(path, "w") as f:
+        json.dump(payload, f)
+    _write_telemetry(
+        run_dir, "track_0", halts=0, episodes=2,
+        name="eval_{frames:010d}.parquet", frames=400,
+    )
+    _write_telemetry(
+        run_dir, "track_0", halts=2, episodes=2,
+        name="eval_{frames:010d}.parquet", frames=800,
+    )
+    ref = app.list_runs(root)[0]
+    series = app.learning_curve_series(ref, "track_0")
+    assert series["source"] == "telemetry"
+    assert series["x"] == [400, 800]
+    assert series["y"] == [1.0, 0.0]  # clean completion: no halts, then all halts
+    assert series["missing"] == []
+    empty = app.learning_curve_series(ref, "track_missing")
+    assert empty["x"] == [] and empty["missing"] == [400, 800]
+    fig = app.learning_curve_figure([empty], "track_missing", 0)
+    assert "no per-track eval telemetry" in fig.layout.annotations[0].text
+    partial = {**series, "run": "other", "missing": [400]}
+    mixed = app.learning_curve_figure([series, partial], "track_0", 0)
+    assert "1 eval(s) skipped" in mixed.layout.title.text
+
+
+# ---------------------------------------------------------------------------
+# best-k per condition
+# ---------------------------------------------------------------------------
+
+
+def test_best_k_rows_keeps_the_top_k_of_each_condition(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    rows = app.best_k_rows(index, 2)
+    assert len(rows) == 6
+    assert [r["condition"] for r in rows] == [
+        "no_dr",
+        "no_dr",
+        "narrow_dr",
+        "narrow_dr",
+        "wide_dr",
+        "wide_dr",
+    ]
+    assert [r["seed"] for r in rows[:2]] == [0, 1]  # best first, seed shown
+    assert rows[0]["score"] == pytest.approx(0.80)
+    assert rows[1]["score"] == pytest.approx(0.79)
+    assert rows[0]["run"] == "reactive/no_dr/seed_0"
+
+
+def test_best_k_default_and_no_cap(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    assert app.DEFAULT_BEST_K == 5
+    assert len(app.best_k_rows(index)) == 9  # k=5 exceeds three runs per arm
+    assert len(app.best_k_rows(index, 0)) == 9
+    assert len(app.best_k_rows(index, -1)) == 9
+
+
+def test_best_k_puts_unscored_runs_last(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "reactive", "no_dr", 0, 0.70)
+    _write_run(root, "reactive", "no_dr", 1, 0.50)
+    EvalRecord(spec_id="empty", spec={}, seed=2, group=None, variant=None).save(
+        os.path.join(root, "reactive", "no_dr", "seed_2")
+    )
+    index = _campaign_index(root)
+    kept = app.best_k_rows(index, 2)
+    assert [r["seed"] for r in kept] == [0, 1]
+    every = app.best_k_rows(index, 0)
+    assert [r["seed"] for r in every] == [0, 1, 2]
+    assert math.isnan(every[-1]["score"])
+
+
+def test_best_k_collapses_a_large_campaign_to_about_ninety_rows(tmp_path):
+    # 18 conditions x 105 runs = 1,890 runs, the upcoming campaign's scale,
+    # built in memory: the table builders never touch the disk again.
+    refs = []
+    for c in range(18):
+        base = 0.90 - 0.03 * c
+        for seed in range(105):
+            holdout = {
+                f"track_{i}": {
+                    "episodes": 100,
+                    "completion_rate": base + 0.05,
+                    "clean_completion_rate": base + offset,
+                }
+                for i, offset in enumerate((0.02, -0.02))
+            }
+            refs.append(
+                app.RunRef(
+                    name=f"dr_ablation_l1/reactive/cond_{c:02d}/seed_{seed}",
+                    dir=f"/nonexistent/cond_{c:02d}/seed_{seed}",
+                    record=EvalRecord(
+                        spec_id=f"{c}-{seed}",
+                        spec={"total_env_steps": 9_000_000},
+                        seed=seed,
+                        group=None,
+                        variant=None,
+                        holdout=holdout,
+                    ),
+                    frames_dir=None,
+                )
+            )
+    started = time.perf_counter()
+    index = app.run_index(refs)
+    shown = app.best_k_rows(index, app.DEFAULT_BEST_K)
+    summary = app.condition_summary(index)
+    table = app._best_k_df(shown)
+    fig = app.condition_scores_figure(index, shown)
+    top = app.subset_rows(index, {r.name: r for r in refs}, "best", app.DEFAULT_TOP_K)
+    elapsed = time.perf_counter() - started
+    assert len(index) == 1890
+    assert {r.study for r in index} == {"dr_ablation_l1/reactive"}
+    assert len(summary) == 18
+    assert len(shown) == 90
+    assert len(table) == 90
+    assert len(top) == 10
+    assert {r["condition"] for r in summary} == {f"cond_{c:02d}" for c in range(18)}
+    assert len(fig.data) == 19  # 18 boxes + the best-k highlight trace
+    assert elapsed < 10.0
+
+
+# ---------------------------------------------------------------------------
+# explicit run selection
+# ---------------------------------------------------------------------------
+
+
+def test_select_rows_and_semantics(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    assert len(app.select_rows(index)) == 9
+    assert len(app.select_rows(index, conditions=["no_dr"])) == 3
+    assert len(app.select_rows(index, seeds=[0])) == 3
+    assert (
+        len(app.select_rows(index, conditions=["no_dr", "wide_dr"], seeds=[0, 1])) == 4
+    )
+    assert app.select_rows(index, runs=["missing"]) == []
+
+
+def test_select_rows_explicit_selection_wins(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    picked = ["reactive/no_dr/seed_0", "reactive/wide_dr/seed_2"]
+    rows = app.select_rows(index, runs=picked)
+    assert [r.name for r in rows] == picked
+    shown = app.best_k_rows(rows, 5)
+    assert len(shown) == 2
+    assert [r["run"] for r in shown] == picked
+
+
+def test_run_choices_label_every_seed(campaign_tree):
+    pairs = dict(app.run_choices(_campaign_index(campaign_tree)))
+    assert len(pairs) == 9
+    assert pairs["no_dr · seed 0"] == "reactive/no_dr/seed_0"
+    assert pairs["wide_dr · seed 2"] == "reactive/wide_dr/seed_2"
+
+
+def test_condition_scores_figure_marks_the_shown_rows(campaign_tree):
+    index = _campaign_index(campaign_tree)
+    fig = app.condition_scores_figure(index, app.best_k_rows(index, 1), k=1)
+    assert isinstance(fig, go.Figure)
+    assert len(fig.data) == 4  # three conditions + the best-k highlight
+    empty = app.condition_scores_figure([])
+    assert "no scorable runs" in empty.layout.annotations[0].text
+
+
+# ---------------------------------------------------------------------------
+# Blocks wiring: scope starts empty, picking a study fills every tab
+# ---------------------------------------------------------------------------
+
+
+def test_build_app_starts_with_no_study_selected(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    out = _scope_out(demo, None)
+    assert "No study selected" in out[2]
+    assert "`reactive` — 9 runs" in out[2]
+    assert out[3].startswith("### Best model\nSelect a study")
+    assert len(out[7]) == 0  # no comparison rows
+    assert "no study" in out[11].lower() or "No halts" in out[11]
+    # every other tab is empty rather than showing a merged view
+    assert len(out[28]) == 0
+    assert out[9].layout.annotations[0].text.startswith("the selected models")
+
+
+def test_picking_a_study_surfaces_its_runs(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    out = _scope_out(demo, "reactive")
+    assert "9 of 9 runs" in out[0]
+    assert "9 of 9 runs selected" in out[2]
+    assert len(out[7]) == 9  # comparison table
+    assert len(out[28]) == 9  # RUNS table
+    assert len(out[31]["choices"]) == 3  # CONDITIONS condition chips
+    assert len(out[32]["choices"]) == 3  # seed chips
+    assert len(out[33]["choices"]) == 9  # explicit selection
+    assert len(out[36]) == 3  # per-condition summary
+    assert len(out[38]) == 9  # best-k table
+    assert "reactive/no_dr/seed_0" in str(out[3])
+
+
+def test_refresh_keeps_a_manual_selection_and_ignores_new_runs(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    refresh = _handler(demo, "_refresh")
+    picked = ["reactive/no_dr/seed_0", "reactive/wide_dr/seed_2"]
+    args = ("reactive", None, "clean", "desc", None, None, [], [], picked, 5, "best", 10, [], app.ALL_TRACKS, 50, 0)
+    out = refresh(*args)
+    assert out[33]["value"] == picked
+    assert "2 of 9 runs in scope" in out[35]
+    assert len(out[36]) == 2  # summary: the two picked conditions
+    assert len(out[38]) == 2  # best-k table: one row per picked run
+
+    # a new, better run lands on disk; the selection must neither reset nor grow
+    _write_run(campaign_tree, "reactive", "no_dr", 9, 0.99)
+    out = refresh(*args)
+    assert out[33]["value"] == picked
+    assert len(out[33]["choices"]) == 10
+    assert "2 of 10 runs in scope" in out[35]
+    assert len(out[38]) == 2
+    assert "seed_9" not in "".join(str(c) for c in out[33]["value"])
+
+
+def test_clear_study_returns_to_the_empty_state(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    clear = _handler(demo, "_clear_study")
+    out = clear("reactive", None, "clean", "desc", None, None, [], [], [], 5, "best", 10, [], app.ALL_TRACKS, 50, 0)
+    assert out[1]["value"] is None
+    assert "No study selected" in out[2]
+    assert len(out[7]) == 0
+
+
+def test_clear_selection_resets_every_scope_control(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    clear = _handler(demo, "_clear_selection")
+    updates = clear()
+    assert len(updates) == 3
+    assert all(u["value"] == [] for u in updates)
+
+
+def test_build_app_conditions_controls(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    boxes = {
+        b.label: b for b in demo.blocks.values() if isinstance(b, gr.CheckboxGroup)
+    }
+    # the scope starts empty: no condition is offered before a study is picked
+    assert "Conditions in scope (none = all)" in boxes
+    assert boxes["Conditions in scope (none = all)"].choices == []
+    out = _scope_out(demo, "reactive")
+    assert len(out[31]["choices"]) == 3
+    assert len(out[32]["choices"]) == 3
+    sliders = {b.label: b for b in demo.blocks.values() if isinstance(b, gr.Slider)}
+    assert sliders["Best k per condition"].value == app.DEFAULT_BEST_K
+    assert sliders["N"].value == app.DEFAULT_TOP_K
+    frames = {b.label: b for b in demo.blocks.values() if isinstance(b, gr.Dataframe)}
+    assert frames["Per-condition summary (every run in scope, best k not applied)"]
+    assert frames["Selected models (click a row for its Status)"]
+    assert len(out[36]) == 3
+
+
+def test_build_app_models_controls(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    radios = {b.label: b for b in demo.blocks.values() if isinstance(b, gr.Radio)}
+    assert radios["Subset rule"].value == "best"
+    assert [c[1] for c in radios["Subset rule"].choices] == list(app.SUBSET_RULES)
+    drops = {b.label: b for b in demo.blocks.values() if isinstance(b, gr.Dropdown)}
+    assert drops["Track filter"].value == app.ALL_TRACKS
+    assert "Hand-picked models (used by the hand-picked rule)" in drops
+    out = _scope_out(demo, "reactive")
+    assert out[14]["choices"][0] == app.ALL_TRACKS
+    assert len(out[13]["choices"]) == 9  # hand-pick choices
+
+
+def test_models_outputs_follow_the_track_filter(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    _scope_out(demo, "reactive")
+    fn = _handler(demo, "_render_models")
+    out = fn(10, "best", [], "track_1", 50, 0)
+    assert "track **track_1**" in out[0]
+    assert "on `track_1`" in out[1]
+
+
+def test_status_button_and_row_select(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    _scope_out(demo, "reactive")
+    best = _handler(demo, "_show_best_status")()
+    assert best[0]["visible"] is True
+    assert "reactive/no_dr/seed_0" in best[1]
+    assert "Run dir" in best[1]
+
+
+def test_analysis_waits_for_a_baseline(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    out = _scope_out(demo, "reactive")
+    note = out[23]
+    assert "Choose a **baseline**" in note
+    assert "Normalisation off" in note  # stated once, inside Analysis
+    # the opening view carries no normalisation banner anywhere
+    opening = " ".join(str(v) for v in out[:13])
+    assert "Normalisation OFF" not in opening
+    assert "anchors" not in opening.lower()
+
+    render = _handler(demo, "_render_compare")
+    gated = render(["no_dr", "wide_dr"], None)
+    assert "Choose a **baseline**" in gated[0]
+    assert all("choose a baseline" in fig.layout.annotations[0].text for fig in gated[1:])
+    computed = _handler(demo, "_force_compare")(["no_dr", "wide_dr"], "wide_dr")
+    assert "Comparing 2 condition" in computed[0]
+    assert isinstance(computed[1], go.Figure)
+    assert computed[1].data  # IQM bars exist
+
+
+def test_server_serves_the_models_view(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    port = _free_port()
+    demo.launch(
+        server_name="127.0.0.1",
+        server_port=port,
+        prevent_thread_lock=True,
+        quiet=True,
+        show_error=True,
+        ssr_mode=False,
+    )
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=30) as res:
+            assert res.status == 200
+            assert res.read()
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/config", timeout=30
+        ) as res:
+            assert res.status == 200
+            config = json.loads(res.read().decode())
+        assert "MODELS" in json.dumps(config)
+        assert "Analysis" in json.dumps(config)
+    finally:
+        demo.close()

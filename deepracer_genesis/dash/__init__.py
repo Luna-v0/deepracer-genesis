@@ -1,8 +1,12 @@
-"""Gradio dashboard over eval runs (one screen per evaluation track).
+"""Gradio dashboard over eval runs: is the model learning, and what breaks?
 
 Public surface lives in :mod:`.app`: the pure data layer (``list_runs``,
-``load_run``, ``track_table``, ``runs_table``, ``compare_data``) and the
-``build_app`` Blocks factory; launch with
+``load_run``, ``track_table``, ``runs_table``, ``compare_data``), the scope
+layer the MODELS tab drives (``run_study``, ``study_rows``, ``subset_rows``,
+``selection_iqm``, ``status_payload``, ``halt_track_view``,
+``sample_halts``, ``learning_curve_series``), the condition comparison layer
+(``run_index``, ``condition_summary``, ``best_k_rows``, ``select_rows``,
+``run_choices``) and the ``build_app`` Blocks factory; launch with
 ``python -m deepracer_genesis.dash.app --root runs --port 8329``.
 Exports resolve lazily so ``python -m`` does not double-import the module.
 """
@@ -11,24 +15,56 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .app import (
+        DEFAULT_BEST_K,
         DEFAULT_PORT,
+        DEFAULT_TOP_K,
         RunRef,
+        RunRow,
+        best_k_rows,
         build_app,
         compare_data,
+        condition_summary,
+        halt_track_view,
+        learning_curve_series,
         list_runs,
         load_run,
+        run_choices,
+        run_index,
+        run_study,
         runs_table,
+        sample_halts,
+        select_rows,
+        selection_iqm,
+        status_payload,
+        study_rows,
+        subset_rows,
         track_table,
     )
 
 __all__ = [
+    "DEFAULT_BEST_K",
     "DEFAULT_PORT",
+    "DEFAULT_TOP_K",
     "RunRef",
+    "RunRow",
+    "best_k_rows",
     "build_app",
     "compare_data",
+    "condition_summary",
+    "halt_track_view",
+    "learning_curve_series",
     "list_runs",
     "load_run",
+    "run_choices",
+    "run_index",
+    "run_study",
     "runs_table",
+    "sample_halts",
+    "select_rows",
+    "selection_iqm",
+    "status_payload",
+    "study_rows",
+    "subset_rows",
     "track_table",
 ]
 

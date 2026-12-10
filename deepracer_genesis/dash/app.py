@@ -1,12 +1,26 @@
-"""Gradio dashboard over eval runs: one screen per evaluation track.
+"""Gradio dashboard over eval runs: are the models learning, and what breaks?
 
-Three tabs — TRACKS (per-track map with every run's trajectory, sortable
-leaderboard, best/worst track cards), COMPARE (rliable IQM / performance
-profile / probability of improvement / per-track strip from
-``analysis.stats``, normalized against versioned anchors when present) and
-RUNS (run table with per-track thumbnails on row select). Reuses the
-scoring/telemetry primitives of ``analysis.tbdash`` and the route geometry
+The opening MODELS tab answers one question — *is the model actually learning
+the tracks, and what are the problems?* — over an explicit scope. A study is
+picked by name (the level the runs are organised by, discovered under the
+root; nothing is selected at start), then a subset rule (best N / worst N /
+last N evals / hand-picked), a track filter and a training-curve window. Only
+those models' best-model card, comparison table, IQM-with-CI, learning curves
+and halt map are computed. Runs are never merged across studies implicitly.
+
+The remaining tabs keep the campaign tooling: CONDITIONS (runs grouped by the
+DR condition their path encodes, best-k per condition, per-condition summary),
+TRACKS (per-track map, leaderboard, best/worst cards), Analysis (rliable IQM /
+performance profile / probability of improvement / per-track strip, computed
+only after a baseline is picked, with the normalisation state stated once and
+quietly) and RUNS (run table with per-track thumbnails on row select). Reuses
+the scoring/telemetry primitives of ``analysis.tbdash`` and the route geometry
 of ``analysis.trackplots``; figures are plotly so they render in Colab.
+
+Everything is scoped to the selected study and the cached index built at scan
+time, so a campaign of thousands of runs stays interactive: one scan, no
+parquet reads until the halt/curve views ask for them, and those ask for a
+projected read. Run directories are read, never written.
 
 Launch locally (default port 8329; 8320-8328 are taken by other apps):
     python -m deepracer_genesis.dash.app --root runs --port 8329
@@ -20,6 +34,7 @@ import argparse
 import glob
 import math
 import os
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -29,15 +44,114 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from ..analysis import stats, tbdash, trackplots
+from ..analysis import stats, tbdash, telemetry, trackplots
 from ..analysis.anchors import load_anchors
 from ..experiment.evaluator import EvalRecord
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+
 #: default serve port (8320-8328 belong to the owner's other apps)
 DEFAULT_PORT = 8329
+
+#: default best-k runs per condition on the CONDITIONS tab
+DEFAULT_BEST_K = 5
+
+#: default number of models the MODELS subset rule keeps
+DEFAULT_TOP_K = 10
+
+#: default halt points drawn on the MODELS halt map
+DEFAULT_HALT_SAMPLE = 50
+
+#: runs drawn on the combined per-track map; each one reads a telemetry parquet
+MAP_RUN_LIMIT = 24
+
+#: models drawn on the MODELS learning curve (each may read its eval parquets)
+CURVE_RUN_LIMIT = 25
+
+
+#: run count above which the Analysis bootstrap waits for an explicit press
+COMPARE_EAGER_LIMIT = 200
+
+#: distinct seeds above which the seed picker becomes a compact dropdown
+SEED_CHIP_LIMIT = 12
+
+#: columns of the per-condition summary table, in display order
+SUMMARY_COLUMNS = (
+    "condition",
+    "runs",
+    "mean score",
+    "best score",
+    "worst score",
+    "mean steps",
+)
+
+#: columns of the best-k table, in display order
+BEST_K_COLUMNS = ("condition", "seed", "score", "steps", "run")
+
+#: columns of the MODELS comparison table, in display order
+TOP_COLUMNS = (
+    "rank",
+    "run",
+    "condition",
+    "seed",
+    "objective",
+    "final reward",
+    "steps",
+    "status",
+)
+
+#: columns of the Status panel's per-track table, in display order
+STATUS_TRACK_COLUMNS = ("track", "episodes", "completion", "clean", "halts", "mean speed")
+
+#: the subset rules the MODELS tab offers, in display order
+SUBSET_RULES = ("best", "worst", "recent", "picked")
+
+#: labels shown for :data:`SUBSET_RULES`
+SUBSET_LABELS = {
+    "best": "best N",
+    "worst": "worst N",
+    "recent": "last N evals",
+    "picked": "hand-picked",
+}
+
+#: the track-filter sentinel meaning "do not filter by track"
+ALL_TRACKS = "all tracks"
+
+#: telemetry columns the halt view reads (a projected read, never whole files)
+_HALT_COLUMNS = (
+    "track",
+    "env",
+    "episode",
+    "step",
+    "x",
+    "y",
+    "done",
+    "off_track",
+    "term_reason",
+)
+
+#: telemetry columns the per-track learning curve aggregates
+_CURVE_COLUMNS = (
+    "track",
+    "env",
+    "episode",
+    "progress_delta",
+    "track_len",
+    "done",
+    "off_track",
+)
+
+#: final checkpoint names that mean "this run produced a usable model"
+_MODEL_FILES = ("model.pt", "model_best.pt", "model_last.pt")
+
+#: a per-seed run directory: ``seed_3`` or ``seed-3``
+_SEED_DIR_RE = re.compile(r"^seed[_-]?(\d+)$", re.IGNORECASE)
+
+
+#: a K-fold level that may sit between the condition and the seed directory
+_FOLD_DIR_RE = re.compile(r"^fold[_-]?\d+$", re.IGNORECASE)
 
 #: plotly hex equivalents of tbdash.RUN_COLORS, same order
 _COLOR_HEX = {
@@ -67,15 +181,21 @@ class RunRef:
         name: Unique label — the run directory relative to the scan root
             (the bare directory name when the root itself is the run).
         dir: Absolute path of the run directory.
-        record: The loaded ``EvalRecord`` (eval_record.json).
+        record: The loaded ``EvalRecord`` (eval_record.json); an empty
+            placeholder when the directory stopped before writing one.
         frames_dir: ``<dir>/telemetry`` when it exists, else None; the
             directory ``tbdash._load_frames`` reads holdout parquets from.
+        has_record: Whether ``eval_record.json`` existed at scan time. False
+            marks a run that trained (checkpoints on disk) but died before
+            recording its numbers, so the dashboard can show the failure
+            instead of hiding it.
     """
 
     name: str
     dir: str
     record: EvalRecord
     frames_dir: str | None
+    has_record: bool = True
 
 
 def _frames_dir(run_dir: str) -> str | None:
@@ -84,18 +204,59 @@ def _frames_dir(run_dir: str) -> str | None:
     return d if os.path.isdir(d) else None
 
 
+def _run_name(run_dir: str, root: str) -> str:
+    """A run directory's label: its path relative to the scan root."""
+    rel = os.path.relpath(run_dir, root)
+    return os.path.basename(run_dir) if rel == "." else rel.replace(os.sep, "/")
+
+
+def _nested_under(run_dir: str, known: set[str], root: str) -> bool:
+    """Whether ``run_dir`` sits inside a directory already known to hold a run."""
+    parent = os.path.dirname(run_dir)
+    prefix = root.rstrip(os.sep) + os.sep
+    while parent.startswith(prefix) and parent != root:
+        if parent in known:
+            return True
+        parent = os.path.dirname(parent)
+    return False
+
+
+def _empty_record(run_dir: str) -> EvalRecord:
+    """A placeholder record for a run that never wrote eval_record.json.
+
+    The seed is read back from a ``seed_<n>`` directory name when one exists,
+    so the run still groups like its siblings; every metric is absent, which
+    the index renders as an unscorable row rather than an exception.
+    """
+    match = _SEED_DIR_RE.match(os.path.basename(run_dir))
+    return EvalRecord(
+        spec_id="",
+        spec={},
+        seed=int(match.group(1)) if match else 0,
+        group=None,
+        variant=None,
+    )
+
+
 def list_runs(root: str) -> list[RunRef]:
-    """Scan ``root`` recursively for eval_record.json files, one run each.
+    """Scan ``root`` recursively for run directories, one run each.
+
+    A directory counts as a run when it holds an ``eval_record.json``; a
+    directory that only holds checkpoints (``model*.pt``) and no record is
+    also returned, with ``has_record=False`` and an empty placeholder record,
+    because a run that died before recording is the failure the MODELS tab
+    exists to surface. Directories nested inside another run are skipped.
 
     Args:
         root: Runs directory to scan (any depth; missing root yields []).
 
     Returns:
-        RunRefs in sorted file-path order; unreadable records are reported
-        on stdout and skipped, never raised.
+        RunRefs in name order; unreadable records are reported on stdout and
+        skipped, never raised.
     """
     root = os.path.abspath(root)
     refs: list[RunRef] = []
+    seen: set[str] = set()
     pattern = os.path.join(root, "**", "eval_record.json")
     for path in sorted(glob.glob(pattern, recursive=True)):
         run_dir = os.path.dirname(path)
@@ -104,13 +265,31 @@ def list_runs(root: str) -> list[RunRef]:
         except Exception as e:  # noqa: BLE001
             print(f"[dash] skipping {path} ({type(e).__name__}: {e})")
             continue
-        rel = os.path.relpath(run_dir, root)
-        name = os.path.basename(run_dir) if rel == "." else rel.replace(os.sep, "/")
+        seen.add(run_dir)
         refs.append(
             RunRef(
-                name=name, dir=run_dir, record=record, frames_dir=_frames_dir(run_dir)
+                name=_run_name(run_dir, root),
+                dir=run_dir,
+                record=record,
+                frames_dir=_frames_dir(run_dir),
+                has_record=True,
             )
         )
+    for path in sorted(glob.glob(os.path.join(root, "**", "model*.pt"), recursive=True)):
+        run_dir = os.path.dirname(path)
+        if run_dir in seen or _nested_under(run_dir, seen, root):
+            continue
+        seen.add(run_dir)
+        refs.append(
+            RunRef(
+                name=_run_name(run_dir, root),
+                dir=run_dir,
+                record=_empty_record(run_dir),
+                frames_dir=_frames_dir(run_dir),
+                has_record=False,
+            )
+        )
+    refs.sort(key=lambda r: r.name)
     return refs
 
 
@@ -135,17 +314,1362 @@ def load_run(run_dir: str) -> RunRef:
         dir=run_dir,
         record=EvalRecord.load(path),
         frames_dir=_frames_dir(run_dir),
+        has_record=True,
     )
 
 
+
 def condition_name(ref: RunRef) -> str:
-    """The comparison condition a run belongs to: group, variant or name."""
-    return ref.record.group or ref.record.variant or ref.name
+    """The comparison condition of a run: the level between pipeline and seed.
+
+    Falls back to the record's group/variant when the path has no seed level,
+    which is the axis older ``<group>/<variant>-<seed>-<hash>`` trees carried.
+    """
+    return run_axes(ref.name, ref.record)[1]
+
+
+@dataclass(frozen=True)
+class RunRow:
+    """One run's cached comparison identity and headline metrics.
+
+    Attributes:
+        name: Unique run label, the run directory relative to the scan root.
+        study: The study the run belongs to — the pipeline level the tree
+            encodes, else its first directory under the root.
+        condition: Condition label within the study (the directory level
+            between the pipeline and the seed, or the record's variant when a
+            flat tree names its condition after the run folder).
+        pipeline: Path above the condition directory ("" when the tree has
+            none).
+        seed: Training seed: the ``seed_<n>`` directory when present, else the
+            record's own seed.
+        score: Mean track score over the holdout (``tbdash._run_score``).
+        steps: Final eval step (``tbdash._eval_step``).
+        episodes: Total holdout episodes (``tbdash._run_episodes``).
+        worst_track: Lowest-scoring holdout track, or None.
+        reward: Final training reward — the last periodic eval's mean episode
+            return; None when the record carries none.
+        early_stopped: The backend's plateau-stop flag; None when the record
+            predates it (unknown, not "no").
+        created_at: The record's timestamp string.
+        has_record: False for a directory that never wrote eval_record.json.
+    """
+
+    name: str
+    study: str
+    condition: str
+    pipeline: str
+    seed: int
+    score: float
+    steps: int
+    episodes: int
+    worst_track: str | None
+    reward: float | None = None
+    early_stopped: bool | None = None
+    created_at: str = ""
+    has_record: bool = True
+
+
+def _rank_key(score: float) -> float:
+    """Ascending rank key for a score; unusable (NaN) scores sort last."""
+    return -score if math.isfinite(score) else math.inf
+
+
+def run_axes(name: str, record: EvalRecord | dict) -> tuple[str, str, int]:
+    """Path-derived ``(pipeline, condition, seed)`` of one run.
+
+    Args:
+        name: Run label relative to the scan root; its last two levels name the
+            seed and the condition, and everything above them is the pipeline
+            (``dr_ablation_l1/reactive/wide_dr/seed_3`` gives pipeline
+            ``dr_ablation_l1/reactive``, condition ``wide_dr``, seed 3). A
+            label without a ``seed_<n>`` leaf falls back to the record's
+            group/variant, then to the parent directory, so older
+            ``<group>/<variant>-<seed>-<hash>`` trees keep their grouping.
+        record: The run's EvalRecord (or its dict dump).
+
+    Returns:
+        ``(pipeline, condition, seed)``; pipeline is "" when the label has no
+        level above the condition.
+    """
+    parts = [p for p in name.replace("\\", "/").split("/") if p]
+    data = tbdash._as_dict(record)
+    seed = int(data["seed"] or 0)
+    if len(parts) >= 2:
+        match = _SEED_DIR_RE.match(parts[-1])
+        if match:
+            at = len(parts) - 2
+            if at >= 1 and _FOLD_DIR_RE.match(parts[at]):
+                at -= 1  # a K-fold level sits between the condition and the seed
+            return "/".join(parts[:at]), parts[at], int(match.group(1))
+    grouped = data["group"] or data["variant"]
+    if grouped:
+        return "", str(grouped), seed
+    if len(parts) >= 2:
+        return "/".join(parts[:-2]), parts[-2], seed
+    return "", (parts[-1] if parts else "?"), seed
+
+
+def run_study(name: str, record: EvalRecord | dict) -> str:
+    """The study a run belongs to: its pipeline level, else its top directory.
+
+    A study is the level the owner organised a campaign under, and nothing is
+    invented: it is the index's own ``pipeline`` for a
+    ``<pipeline>/<condition>/seed_<n>`` tree (``dr_ablation_l1/feature``), and
+    otherwise the run's first directory under the roots
+    (``pid_population``, ``best_camera_completion``).
+
+    Args:
+        name: Run label relative to the scan root.
+        record: The run's EvalRecord (or its dict dump).
+
+    Returns:
+        The study label; a run directly at the root is its own study.
+    """
+    pipeline, condition, _ = run_axes(name, record)
+    if pipeline:
+        return pipeline
+    parts = [p for p in name.replace("\\", "/").split("/") if p]
+    if len(parts) > 1:
+        return parts[0]
+    return condition or (parts[0] if parts else "?")
+
+
+def study_condition(name: str, record: EvalRecord | dict) -> str:
+    """The condition label of a run within its study.
+
+    The index's condition is used as-is; when it merely repeats the study (a
+    flat tree whose record names its group after the run folder), the record's
+    variant, then the run's parent directory, names the arm instead, so the
+    condition filter inside a study stays informative.
+
+    Args:
+        name: Run label relative to the scan root.
+        record: The run's EvalRecord (or its dict dump).
+
+    Returns:
+        The condition label.
+    """
+    study = run_study(name, record)
+    _, condition, _ = run_axes(name, record)
+    if condition != study:
+        return condition
+    data = tbdash._as_dict(record)
+    if data["variant"]:
+        return str(data["variant"])
+    parts = [p for p in name.replace("\\", "/").split("/") if p]
+    if len(parts) >= 2 and parts[-2] != study:
+        return parts[-2]
+    return condition
+
+
+def final_training_reward(record: EvalRecord | dict) -> float | None:
+    """Mean episode return over a run's last eval window.
+
+    The training reward answers "is it learning", separately from the holdout
+    objective that answers "is it good": it comes from the last periodic eval
+    the record wrote, never from the holdout.
+
+    Args:
+        record: The run's EvalRecord (or its dict dump).
+
+    Returns:
+        The last ``eval_history`` entry's ``mean_return``, else the final
+        eval's own ``mean_return``, else None.
+    """
+    data = tbdash._as_dict(record)
+    for entry in reversed(data["eval_history"]):
+        value = tbdash._finite_float(entry.get("mean_return"))
+        if value is not None:
+            return value
+    return tbdash._finite_float(data["metrics"].get("mean_return"))
+
+
+def run_status(row: RunRow) -> str:
+    """Training status of one index row, as shown in the comparison table.
+
+    Args:
+        row: The cached index row.
+
+    Returns:
+        ``"no record"`` when the directory never wrote eval_record.json,
+        ``"early-stopped"`` / ``"finished"`` from the record's own flag, else
+        ``"unknown"`` (records predating the flag — not the same as "not
+        stopped").
+    """
+    if not row.has_record:
+        return "no record"
+    if row.early_stopped is True:
+        return "early-stopped"
+    if row.early_stopped is False:
+        return "finished"
+    return "unknown"
+
+
+def run_index(runs: Sequence[RunRef]) -> list[RunRow]:
+    """Build the cached comparison index: one row per run, no parquet reads.
+
+    Args:
+        runs: Discovered runs from :func:`list_runs` (one scan, held in app
+            state; every tab then works on these rows).
+
+    Returns:
+        RunRows in run-name order. Scores come from ``tbdash._run_score`` so
+        the index ranks by the same headline the RUNS table shows; a run with
+        no usable per-track data keeps NaN score and 0 episodes.
+    """
+    rows = []
+    for ref in runs:
+        data = tbdash._as_dict(ref.record)
+        pipeline, _, seed = run_axes(ref.name, ref.record)
+        rows.append(
+            RunRow(
+                name=ref.name,
+                study=run_study(ref.name, ref.record),
+                condition=study_condition(ref.name, ref.record),
+                pipeline=pipeline,
+                seed=seed,
+                score=tbdash._run_score(data),
+                steps=tbdash._eval_step(data),
+                episodes=tbdash._run_episodes(data),
+                worst_track=tbdash._worst_track(data),
+                reward=final_training_reward(ref.record),
+                early_stopped=(
+                    getattr(ref.record, "train", {}).get("early_stopped")
+                    if ref.has_record
+                    else None
+                ),
+                created_at=str(getattr(ref.record, "created_at", "") or ""),
+                has_record=ref.has_record,
+            )
+        )
+    rows.sort(key=lambda r: r.name)
+    return rows
+
+
+
+def select_rows(
+    rows: Sequence[RunRow],
+    conditions: Sequence[str] | None = None,
+    seeds: Sequence[Any] | None = None,
+    runs: Sequence[str] | None = None,
+) -> list[RunRow]:
+    """The index rows in scope: every filter that is set must match (AND).
+
+    Args:
+        rows: The full index from :func:`run_index`.
+        conditions: Condition labels to keep; empty or None keeps all.
+        seeds: Seed values to keep; empty or None keeps all.
+        runs: Explicit run names to keep; empty or None keeps all. The filter
+            matches names, so a run written to disk later can never join an
+            existing selection.
+
+    Returns:
+        The matching rows, in index order.
+    """
+    wanted_conditions = {str(c) for c in (conditions or [])}
+    wanted_seeds = set()
+    for seed in seeds or []:
+        try:
+            wanted_seeds.add(int(seed))
+        except (TypeError, ValueError):
+            continue
+    wanted_runs = {str(n) for n in (runs or [])}
+    return [
+        row
+        for row in rows
+        if (not wanted_conditions or row.condition in wanted_conditions)
+        and (not wanted_seeds or row.seed in wanted_seeds)
+        and (not wanted_runs or row.name in wanted_runs)
+    ]
+
+
+def condition_summary(rows: Sequence[RunRow]) -> list[dict]:
+    """Per-condition summary: run count, mean/best/worst score, mean steps.
+
+    Args:
+        rows: Index rows in scope (selection and filters already applied).
+
+    Returns:
+        One dict per condition, best mean score first: ``condition``,
+        ``runs``, ``mean score``, ``best score``, ``worst score`` and
+        ``mean steps``. Score statistics skip runs without a usable score;
+        ``mean steps`` averages every run, so a truncated run still moves it.
+        Conditions with no scorable run sort last.
+    """
+    acc: dict[str, dict] = {}
+    for row in rows:
+        bucket = acc.setdefault(
+            row.condition, {"condition": row.condition, "scores": [], "steps": []}
+        )
+        if math.isfinite(row.score):
+            bucket["scores"].append(row.score)
+        bucket["steps"].append(row.steps)
+    out = []
+    for bucket in acc.values():
+        scores = np.asarray(bucket["scores"], dtype=float)
+        out.append(
+            {
+                "condition": bucket["condition"],
+                "runs": len(bucket["steps"]),
+                "mean score": float(scores.mean()) if scores.size else float("nan"),
+                "best score": float(scores.max()) if scores.size else float("nan"),
+                "worst score": float(scores.min()) if scores.size else float("nan"),
+                "mean steps": float(np.mean(bucket["steps"])),
+            }
+        )
+    out.sort(key=lambda r: (_rank_key(r["mean score"]), r["condition"]))
+    return out
+
+
+def best_k_rows(rows: Sequence[RunRow], k: int = DEFAULT_BEST_K) -> list[dict]:
+    """Top-k runs of every condition by primary score, grouped by condition.
+
+    Args:
+        rows: Index rows in scope (selection and filters already applied).
+        k: Runs kept per condition; 0 or negative keeps every run.
+
+    Returns:
+        One dict per kept run — ``condition``, ``seed``, ``score``, ``steps``
+        and ``run`` — conditions ordered by their best score, runs best first
+        within a condition (ties by seed, then name). Runs without a usable
+        score sort last in their condition.
+    """
+    by_condition: dict[str, list[RunRow]] = {}
+    for row in rows:
+        by_condition.setdefault(row.condition, []).append(row)
+    order = sorted(
+        by_condition.items(),
+        key=lambda kv: (min(_rank_key(r.score) for r in kv[1]), kv[0]),
+    )
+    out = []
+    for condition, group in order:
+        ranked = sorted(group, key=lambda r: (_rank_key(r.score), r.seed, r.name))
+        keep = ranked if k <= 0 else ranked[:k]
+        out.extend(
+            {
+                "condition": condition,
+                "seed": row.seed,
+                "score": row.score,
+                "steps": row.steps,
+                "run": row.name,
+            }
+            for row in keep
+        )
+    return out
+
+
+def run_choices(rows: Sequence[RunRow]) -> list[tuple[str, str]]:
+    """Dropdown choices for the explicit selection: ``(label, run name)``.
+
+    Args:
+        rows: The full index from :func:`run_index`.
+
+    Returns:
+        ``(label, value)`` pairs of the form ``"<condition> · seed <n>"``; the
+        run name is appended when two rows share that label (several folds of
+        one seed), so every value stays uniquely identifiable.
+    """
+    seen: set[str] = set()
+    out = []
+    for row in rows:
+        label = f"{row.condition} · seed {row.seed}"
+        if label in seen:
+            label = f"{label} · {row.name}"
+        seen.add(label)
+        out.append((label, row.name))
+    return out
 
 
 def _records_map(runs: Sequence[RunRef]) -> dict[str, EvalRecord | dict]:
     """Run name -> record mapping, the shape tbdash's helpers expect."""
     return {ref.name: ref.record for ref in runs}
+
+
+def study_rows(index: Sequence[RunRow]) -> list[dict]:
+    """One row per study in the index, for the study selector and empty state.
+
+    Args:
+        index: Cached rows (the whole scan, not one study).
+
+    Returns:
+        One dict per study — ``name``, ``runs``, ``scorable`` (rows with a
+        finite objective), ``conditions`` (distinct condition labels) and
+        ``best`` (the best objective) — sorted by name, so the list does not
+        reshuffle as scores change.
+    """
+    acc: dict[str, dict] = {}
+    for row in index:
+        bucket = acc.setdefault(
+            row.study,
+            {"name": row.study, "runs": 0, "scorable": 0, "conditions": set(),
+             "best": float("nan")},
+        )
+        bucket["runs"] += 1
+        bucket["conditions"].add(row.condition)
+        if math.isfinite(row.score):
+            bucket["scorable"] += 1
+            best = bucket["best"]
+            bucket["best"] = row.score if not math.isfinite(best) else max(best, row.score)
+    out = []
+    for bucket in acc.values():
+        bucket["conditions"] = len(bucket["conditions"])
+        out.append(bucket)
+    out.sort(key=lambda r: r["name"])
+    return out
+
+
+def row_objective(row: RunRow, ref: RunRef | None, track: str | None = None) -> float:
+    """The objective of one row: the chosen track's clean completion, or the mean.
+
+    Args:
+        row: The cached index row.
+        ref: The run's ref (None falls back to the row's own mean score).
+        track: Track to score on, or None for the mean over every holdout
+            track (the index's ``score``).
+
+    Returns:
+        A finite rate, or NaN when the run has no usable score there.
+    """
+    if not track or ref is None:
+        return row.score
+    metrics = tbdash._as_dict(ref.record)["holdout"].get(track)
+    return tbdash._track_score(metrics) if metrics is not None else float("nan")
+
+
+def subset_rows(
+    rows: Sequence[RunRow],
+    records: dict[str, RunRef],
+    rule: str = "best",
+    k: int = DEFAULT_TOP_K,
+    picked: Sequence[str] | None = None,
+    track: str | None = None,
+) -> list[RunRow]:
+    """The models a subset rule selects, ordered as the comparison shows them.
+
+    Args:
+        rows: Index rows of the selected study.
+        records: Run name -> ref, for the per-track objective.
+        rule: ``"best"``, ``"worst"``, ``"recent"`` or ``"picked"``; an
+            unknown rule behaves as ``"best"``.
+        k: Models kept by best/worst/recent; 0 or negative keeps every run.
+        picked: Explicit run names for the ``"picked"`` rule (unknown names
+            are ignored, never invented).
+        track: Track to rank on, or None for the mean over every track.
+
+    Returns:
+        The selected rows: best-first for ``"best"``, worst-first for
+        ``"worst"``, newest record first for ``"recent"`` and best-first
+        among the picks for ``"picked"``. Runs without a usable objective are
+        left out of the ranked rules; ``"picked"`` keeps every known pick so
+        the table can show an unusable one instead of hiding it.
+    """
+    by_name = {row.name: row for row in rows}
+    objective = {row.name: row_objective(row, records.get(row.name), track) for row in rows}
+    if rule == "picked":
+        chosen = [by_name[n] for n in dict.fromkeys(picked or []) if n in by_name]
+        return sorted(
+            chosen,
+            key=lambda r: (_rank_key(objective[r.name]), r.name),
+        )
+    scored = [row for row in rows if math.isfinite(objective[row.name])]
+    if rule == "recent":
+        ordered = sorted(scored, key=lambda r: (r.created_at, r.name), reverse=True)
+    elif rule == "worst":
+        ordered = sorted(scored, key=lambda r: (objective[r.name], r.name))
+    else:
+        ordered = sorted(scored, key=lambda r: (-objective[r.name], r.name))
+    return ordered if k <= 0 else ordered[:k]
+
+
+def comparison_table(
+    rows: Sequence[RunRow],
+    records: dict[str, RunRef],
+    track: str | None = None,
+) -> list[dict]:
+    """The comparison rows: rank | run | condition | seed | objective | ...
+
+    Args:
+        rows: The selected rows, already in display order.
+        records: Run name -> ref, for the per-track objective.
+        track: Track the objective is scored on, or None for the mean.
+
+    Returns:
+        One dict per row with ``rank``, ``run``, ``condition``, ``seed``,
+        ``objective``, ``final reward``, ``steps`` and ``status``.
+    """
+    return [
+        {
+            "rank": rank,
+            "run": row.name,
+            "condition": row.condition,
+            "seed": row.seed,
+            "objective": row_objective(row, records.get(row.name), track),
+            "final reward": row.reward,
+            "steps": row.steps,
+            "status": run_status(row),
+        }
+        for rank, row in enumerate(rows, 1)
+    ]
+
+
+def selection_scores(
+    rows: Sequence[RunRow],
+    records: dict[str, RunRef],
+    track: str | None = None,
+) -> dict[str, list[float]]:
+    """Pool the selected models' scores per task, for the selection IQM.
+
+    Args:
+        rows: The selected rows.
+        records: Run name -> ref.
+        track: Restrict to one track, or None for every holdout track.
+
+    Returns:
+        Task -> finite scores of the selected runs that evaluated it. A run
+        with no per-track holdout contributes its own run-level score under
+        the ``"(run-level)"`` task, so it is neither dropped silently nor
+        mixed into a track's numbers.
+    """
+    by_task: dict[str, list[float]] = {}
+    for row in rows:
+        ref = records.get(row.name)
+        if ref is None:
+            continue
+        data = tbdash._as_dict(ref.record)
+        holdout = data["holdout"]
+        if track:
+            metrics = holdout.get(track)
+            score = tbdash._track_score(metrics) if metrics is not None else float("nan")
+            if math.isfinite(score):
+                by_task.setdefault(track, []).append(score)
+            continue
+        for name, metrics in holdout.items():
+            score = tbdash._track_score(metrics)
+            if math.isfinite(score):
+                by_task.setdefault(name, []).append(score)
+        if not holdout and math.isfinite(row.score):
+            by_task.setdefault("(run-level)", []).append(row.score)
+    return by_task
+
+
+def selection_iqm(
+    by_task: dict[str, list[float]],
+    n_runs: int,
+    n_boot: int = 1000,
+) -> dict:
+    """IQM of the selected models' pooled scores, with a stratified CI.
+
+    Args:
+        by_task: Task -> scores of the selected runs
+            (:func:`selection_scores`).
+        n_runs: How many models the selection covers (for the label).
+        n_boot: Bootstrap replicates for the CI.
+
+    Returns:
+        Dict with ``iqm``, ``ci`` ``(lo, hi)``, ``n_tasks``, ``n_scores``,
+        ``n_runs`` and ``tasks``; NaN-bounded when nothing is scorable.
+    """
+    pooled = (
+        np.concatenate([np.asarray(v, dtype=float) for v in by_task.values()])
+        if by_task
+        else np.zeros(0)
+    )
+    pooled = pooled[np.isfinite(pooled)]
+    row = {
+        "iqm": float("nan"),
+        "ci": (float("nan"), float("nan")),
+        "n_tasks": len(by_task),
+        "n_scores": int(pooled.size),
+        "n_runs": int(n_runs),
+        "tasks": sorted(by_task),
+    }
+    if not pooled.size:
+        return row
+    row["iqm"] = stats.iqm(pooled)
+    try:
+        lo, hi, _ = stats.stratified_bootstrap_ci(by_task, n_boot=n_boot, seed=0)
+        row["ci"] = (lo, hi)
+    except ValueError:
+        pass
+    return row
+
+
+def selection_iqm_figure(result: dict) -> go.Figure:
+    """One IQM bar with its CI, labelled with the models it covers."""
+    if not result["n_scores"]:
+        return _empty_fig("no scorable model in this selection")
+    point = result["iqm"]
+    lo, hi = result["ci"]
+    text = (
+        f"IQM {point:.3f}"
+        + (f" [{lo:.3f}, {hi:.3f}]" if math.isfinite(lo) and math.isfinite(hi) else "")
+    )
+    fig = go.Figure(
+        go.Bar(
+            x=["IQM"],
+            y=[point],
+            text=[text],
+            textposition="outside",
+            marker_color=_color(0),
+            error_y={
+                "type": "data",
+                "symmetric": False,
+                "array": [max(hi - point, 0.0) if math.isfinite(hi) else 0.0],
+                "arrayminus": [max(point - lo, 0.0) if math.isfinite(lo) else 0.0],
+                "thickness": 1.5,
+                "width": 8,
+            },
+        )
+    )
+    fig.update_layout(
+        title=(
+            f"IQM over {result['n_runs']} run{'s' if result['n_runs'] != 1 else ''} · "
+            f"{result['n_tasks']} track{'s' if result['n_tasks'] != 1 else ''} · "
+            f"{result['n_scores']} scores"
+        ),
+        yaxis_title="clean completion",
+        yaxis_range=[0, max(1.0, point + 0.1)],
+        height=320,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 60, "b": 20},
+        showlegend=False,
+    )
+    return fig
+
+
+def study_choices(studies: Sequence[dict]) -> list[tuple[str, str]]:
+    """Selector choices: ``(label with its run count, study name)``."""
+    return [
+        (f"{s['name']} · {s['runs']:,} run{'s' if s['runs'] != 1 else ''}", s["name"])
+        for s in studies
+    ]
+
+
+def empty_scope_markdown(studies: Sequence[dict], root: str) -> str:
+    """The MODELS empty state: nothing selected, and which studies exist.
+
+    Args:
+        studies: Rows from :func:`study_rows` (one per study found).
+        root: The scanned runs root, shown so the path in use is explicit.
+
+    Returns:
+        Markdown naming the available studies and their run counts.
+    """
+    if not studies:
+        return (
+            f"**No runs found under `{root}`.** Point `--root` at a directory "
+            "of runs (each run holds an `eval_record.json`)."
+        )
+    noun = "study was" if len(studies) == 1 else "studies were"
+    lines = [
+        (
+            f"**No study selected.** {len(studies)} {noun} found under "
+            f"`{root}` — pick one in **Study** to see its models:"
+        ),
+        "",
+    ]
+    for study in studies[:25]:
+        lines.append(f"- `{study['name']}` — {study['runs']:,} runs")
+    if len(studies) > 25:
+        lines.append(f"- … {len(studies) - 25:,} more")
+    return "\n".join(lines)
+
+
+def best_model_markdown(
+    row: RunRow | None,
+    ref: RunRef | None,
+    study: str | None,
+    rule: str,
+    track: str | None,
+    n_selected: int,
+    n_study: int,
+) -> str:
+    """The one prominent card: the best (or worst, per the rule) model.
+
+    Args:
+        row: The model the rule puts first, or None when nothing is scorable.
+        ref: That run's ref, for the record timestamp.
+        study: The selected study label, or None.
+        rule: The subset rule in force (``best``/``worst``/``recent``/
+            ``picked``), which names what the card is showing.
+        track: The track the objective is scored on, or None for the mean.
+        n_selected: Models in the current selection.
+        n_study: Runs in the study.
+
+    Returns:
+        Markdown for the card: run name, objective, final training reward,
+        steps, early-stop state and timestamp.
+    """
+    if study is None:
+        return "### Best model\nSelect a study above to see its models."
+    if row is None:
+        return (
+            f"### Best model\nNo model in `{study}` has a usable objective"
+            + (f" on `{track}`" if track else "")
+            + "."
+        )
+    heading = {
+        "best": "Best model",
+        "worst": "Worst model",
+        "recent": "Most recent model",
+        "picked": "Best of the hand-picked",
+    }.get(rule, "Best model")
+    objective = row_objective(row, ref, track)
+    where = f" on `{track}`" if track else " (mean over tracks)"
+    reward = "—" if row.reward is None else f"{row.reward:,.1f}"
+    stamp = row.created_at or (ref.record.created_at if ref else "") or "—"
+    stopped = run_status(row)
+    lines = [
+        f"### {heading} — `{row.name}`",
+        "",
+        f"**Objective · clean completion{where}: {_fmt_cell(objective)}**",
+        "",
+        (
+            f"- **Final training reward** {reward} — mean episode return over "
+            "the last eval window"
+        ),
+        (
+            f"- **Steps trained** {row.steps:,} · **Status** {stopped} · "
+            f"**Finished** {stamp}"
+        ),
+        (
+            f"- Condition `{row.condition}` · seed {row.seed} · "
+            f"{n_selected:,} of {n_study:,} runs selected"
+        ),
+    ]
+    return "\n".join(lines)
+
+
+def _config_lines(spec: dict) -> list[str]:
+    """A compact, tolerant summary of a run's ExperimentSpec.
+
+    Args:
+        spec: The record's one-way spec dump (may be empty or partial).
+
+    Returns:
+        Short lines for algorithm, policy, env and training budget; entries
+        the spec lacks are simply omitted.
+    """
+    algo = spec.get("algorithm") or {}
+    ppo = algo.get("ppo") or {}
+    lines = []
+    if not spec:
+        return lines
+    if ppo:
+        bits = []
+        for key in ("lr", "epochs", "gamma"):
+            if ppo.get(key) is not None:
+                bits.append(f"{key} {ppo[key]:g}" if key != "lr" else f"{key} {ppo[key]:.1e}")
+        lines.append("algorithm: ppo" + (" · " + " · ".join(bits) if bits else ""))
+    elif algo.get("cls"):
+        lines.append(f"algorithm: {algo['cls']}")
+    policy = spec.get("policy") or {}
+    if policy:
+        bits = []
+        if policy.get("actor_keys"):
+            bits.append(f"actor {policy['actor_keys']}")
+        cnn = policy.get("cnn") or {}
+        if cnn.get("channels"):
+            bits.append("cnn " + "/".join(str(c) for c in cnn["channels"]))
+        mlp = policy.get("mlp") or {}
+        if mlp.get("hidden"):
+            bits.append("mlp " + "/".join(str(c) for c in mlp["hidden"]))
+        if bits:
+            lines.append("policy: " + " · ".join(bits))
+    env = spec.get("env") or {}
+    if env:
+        bits = []
+        for key in ("modality", "num_envs", "resolution"):
+            if env.get(key):
+                bits.append(f"{key} {env[key]}")
+        if env.get("tracks"):
+            count = len(env["tracks"])
+            bits.append(f"{count} track{'' if count == 1 else 's'}")
+        lines.append("env: " + " · ".join(bits))
+    dr = []
+    for key, label in (("obs_dr", "obs"), ("action_dr", "action")):
+        block = spec.get(key) or {}
+        dr.append(f"{label} {'on' if block else 'off'}")
+    if spec.get("crn"):
+        dr.append("crn on")
+    lines.append("randomisation: " + " · ".join(dr))
+    train = []
+    if spec.get("total_env_steps"):
+        train.append(f"{int(spec['total_env_steps']):,} steps")
+    if spec.get("eval_every_steps"):
+        train.append(f"eval every {int(spec['eval_every_steps']):,}")
+    if train:
+        lines.append("training: " + " · ".join(train))
+    return lines
+
+
+def status_payload(ref: RunRef) -> dict:
+    """The Status panel's facts about one run, read from disk at click time.
+
+    Args:
+        ref: The run to inspect. Its record may be a placeholder when the run
+            never wrote one; the files on disk are the source of truth.
+
+    Returns:
+        Dict with ``name``, ``dir``, ``eval_record`` (file present now),
+        ``models`` (present final checkpoint names), ``model_present``,
+        ``checkpoints`` (count of ``model_<n>.pt`` files), ``telemetry_dir``,
+        ``telemetry_files``, ``per_track`` (leaderboard-shaped rows),
+        ``config`` (summary lines), ``complete`` and ``problems``.
+    """
+    run_dir = ref.dir
+    eval_record = os.path.isfile(os.path.join(run_dir, "eval_record.json"))
+    models = [n for n in _MODEL_FILES if os.path.isfile(os.path.join(run_dir, n))]
+    checkpoints = len(glob.glob(os.path.join(run_dir, "model_[0-9]*.pt")))
+    telemetry_dir = _frames_dir(run_dir)
+    telemetry_files = (
+        len(glob.glob(os.path.join(telemetry_dir, "*.parquet"))) if telemetry_dir else 0
+    )
+    data = tbdash._as_dict(ref.record)
+    per_track = [
+        {
+            "track": track,
+            "episodes": int(metrics.get("episodes", 0) or 0),
+            "completion": tbdash._finite_float(metrics.get("completion_rate")),
+            "clean": tbdash._finite_float(metrics.get("clean_completion_rate")),
+            "halts": tbdash._track_halts(metrics),
+            "mean speed": tbdash._finite_float(metrics.get("mean_speed_mps")),
+        }
+        for track, metrics in sorted(data["holdout"].items())
+    ]
+    problems = []
+    if not eval_record:
+        problems.append("eval record missing — eval_record.json is not on disk")
+    if not models and not checkpoints:
+        problems.append("no model file (no model.pt / model_best.pt / model_*.pt)")
+    elif not models:
+        problems.append(
+            "no final model — only training checkpoints, the run likely stopped early"
+        )
+    if not telemetry_files:
+        problems.append("no telemetry parquet — trajectories and halts cannot be drawn")
+    return {
+        "name": ref.name,
+        "dir": run_dir,
+        "eval_record": eval_record,
+        "models": models,
+        "model_present": bool(models or checkpoints),
+        "checkpoints": checkpoints,
+        "telemetry_dir": telemetry_dir,
+        "telemetry_files": telemetry_files,
+        "per_track": per_track,
+        "config": _config_lines(data["spec"]),
+        "complete": eval_record and bool(models),
+        "problems": problems,
+    }
+
+
+def status_markdown(payload: dict) -> str:
+    """Render a :func:`status_payload` as the Status panel's markdown."""
+    files = []
+    files.append("eval record ✓" if payload["eval_record"] else "eval record **missing**")
+    if payload["models"]:
+        files.append("model " + ", ".join(f"`{m}`" for m in payload["models"]))
+    elif payload["checkpoints"]:
+        count = payload["checkpoints"]
+        files.append(
+            f"**no final model** — {count} checkpoint{'' if count == 1 else 's'}"
+        )
+    else:
+        files.append("model **missing**")
+    files.append(
+        f"telemetry {payload['telemetry_files']} parquet"
+        if payload["telemetry_files"]
+        else "telemetry **missing**"
+    )
+    lines = [
+        f"**`{payload['name']}`**",
+        "",
+        f"- **Run dir** `{payload['dir']}`",
+        f"- **Files** {' · '.join(files)}",
+        f"- **Looks complete** {'yes' if payload['complete'] else 'no'}",
+    ]
+    if payload["config"]:
+        lines.append("- **Config** " + payload["config"][0])
+        lines += [f"  - {line}" for line in payload["config"][1:]]
+    if payload["problems"]:
+        lines.append("- **Problems**")
+        lines += [f"  - {p}" for p in payload["problems"]]
+    return "\n".join(lines)
+
+
+def _track_curve_rate(path: str, track: str) -> float | None:
+    """One eval's clean-completion rate on one track, from its telemetry.
+
+    The periodic eval history records run-level rates only; a per-track
+    training point has to be re-derived from that eval's telemetry. The
+    definition matches the evaluator's: an episode completed when its lap
+    progress reaches one track length, and clean when it never left the
+    corridor.
+
+    Args:
+        path: The eval's telemetry parquet.
+        track: Track to score.
+
+    Returns:
+        The clean-completion rate, or None when the file is unreadable, has
+        no rows for the track, or records no finished episode.
+    """
+    try:
+        df = telemetry.load_telemetry(path, columns=_CURVE_COLUMNS)
+    except Exception as e:  # noqa: BLE001
+        print(f"[dash] no per-track curve for {path} ({type(e).__name__}: {e})")
+        return None
+    if not {"track", "env", "episode", "progress_delta", "track_len", "done"} <= set(
+        df.columns
+    ):
+        return None
+    d = df[df["track"] == track]
+    if d.empty:
+        return None
+    grouped = d.groupby(["env", "episode"], observed=True)
+    laps = grouped["progress_delta"].sum() / max(float(d["track_len"].iloc[0]), 1e-9)
+    done = grouped["done"].any()
+    completed = (laps >= 1.0) & done
+    if not bool(done.any()):
+        return None
+    if "off_track" in d.columns:
+        halted = grouped["off_track"].any()
+        completed = completed & ~halted
+    return float(completed[done].mean())
+
+
+def learning_curve_series(
+    ref: RunRef, track: str | None = None, window: int = 0
+) -> dict:
+    """One run's clean-completion training curve, per-track when asked.
+
+    Args:
+        ref: The run.
+        track: Track to restrict to; None reads the record's own periodic
+            eval history (run-level rates, exactly as recorded).
+        window: Keep only the last N points (0 or negative keeps all), so the
+            view can show the tail of training.
+
+    Returns:
+        Dict with ``run``, ``x`` (steps), ``y`` (clean-completion rates),
+        ``source`` (``"history"`` or ``"telemetry"``) and ``missing`` (eval
+        steps skipped because that eval left no per-track telemetry).
+    """
+    data = tbdash._as_dict(ref.record)
+    history = data["eval_history"]
+    xs: list[int] = []
+    ys: list[float] = []
+    missing: list[int] = []
+    for i, entry in enumerate(history):
+        frames = entry.get("frames")
+        if frames is None:
+            continue
+        if not track:
+            value = tbdash._finite_float(entry.get("clean_completion_rate"))
+            if value is None:
+                value = tbdash._finite_float(entry.get("completion_rate"))
+            if value is not None:
+                xs.append(int(frames))
+                ys.append(value)
+            continue
+        directory = ref.frames_dir or ""
+        path = os.path.join(directory, f"eval_{int(frames):010d}.parquet")
+        if not os.path.isfile(path):
+            final = os.path.join(directory, "final.parquet")
+            path = final if os.path.isfile(final) else path
+        if not os.path.isfile(path) and i == len(history) - 1:
+            # a holdout eval is only ever the final per-track point
+            hold = os.path.join(directory, f"holdout_{track}.parquet")
+            path = hold if os.path.isfile(hold) else path
+        value = _track_curve_rate(path, track) if os.path.isfile(path) else None
+        if value is None:
+            missing.append(int(frames))
+            continue
+        xs.append(int(frames))
+        ys.append(value)
+    if window and window > 0:
+        xs, ys = xs[-window:], ys[-window:]
+    return {
+        "run": ref.name,
+        "x": xs,
+        "y": ys,
+        "source": "history" if not track else "telemetry",
+        "missing": missing if track else [],
+    }
+
+
+def learning_curve_figure(series: Sequence[dict], track: str | None, window: int) -> go.Figure:
+    """Overlay the selected models' training curves.
+
+    Args:
+        series: :func:`learning_curve_series` results, one per model.
+        track: The track filter in force, or None for run-level history.
+        window: The window in force (0 = the whole history).
+
+    Returns:
+        The plotly figure; a placeholder naming the reason when no selected
+        model has anything drawable.
+    """
+    drawn = [s for s in series if s["x"]]
+    if not drawn:
+        if track:
+            return _empty_fig(
+                f"no per-track eval telemetry for {track!r} in the selected models"
+            )
+        return _empty_fig("the selected models recorded no periodic eval history")
+    fig = go.Figure()
+    for i, s in enumerate(drawn):
+        fig.add_trace(
+            go.Scatter(
+                x=s["x"],
+                y=s["y"],
+                mode="lines+markers",
+                name=s["run"],
+                line={"color": _color(i), "width": 2},
+                marker={"size": 4},
+            )
+        )
+    where = f"track {track}" if track else "run-level periodic evals"
+    tail = f" · last {window} evals" if window else ""
+    count = f"{len(drawn)} model{'' if len(drawn) == 1 else 's'}"
+    skipped = sum(len(s.get("missing") or []) for s in drawn)
+    note = (
+        f"<br><sup>{skipped:,} eval(s) skipped: no per-track telemetry</sup>"
+        if skipped
+        else ""
+    )
+    fig.update_layout(
+        title=f"Clean completion through training — {count} · {where}{tail}{note}",
+        xaxis_title="env steps",
+        yaxis_title="clean completion",
+        yaxis_range=[-0.02, 1.02],
+        height=380,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 60, "b": 20},
+    )
+    return fig
+
+
+def _halt_sources(ref: RunRef, track: str | None = None) -> list[str]:
+    """The telemetry parquet(s) a halt view reads for one run.
+
+    With a track filter, that track's ``holdout_<track>.parquet`` is read when
+    the run has one: the holdout is the only per-track recording, and training
+    telemetry covers different tracks. Otherwise the final eval
+    (``final.parquet``, the state the run ended in) wins, then the last
+    periodic ``eval_*.parquet``; a run that only kept holdout telemetry
+    contributes every ``holdout_*.parquet`` it has, since each name there is
+    one track rather than one point in time.
+    """
+    directory = ref.frames_dir
+    if not directory:
+        return []
+    if track:
+        holdout = os.path.join(directory, f"holdout_{track}.parquet")
+        if os.path.isfile(holdout):
+            return [holdout]
+    final = os.path.join(directory, "final.parquet")
+    if os.path.isfile(final):
+        return [final]
+    evals = sorted(glob.glob(os.path.join(directory, "eval_*.parquet")))
+    if evals:
+        return [evals[-1]]
+    return sorted(glob.glob(os.path.join(directory, "holdout_*.parquet")))
+
+
+def halt_points(ref: RunRef, track: str | None = None) -> tuple[list[dict], dict[str, dict]]:
+    """Off-track exit points and per-track episode totals of one run.
+
+    A halt is an episode that ENDED by leaving the track: on a schema-3 frame
+    the terminal row's ``term_reason`` says so and already carries the exit
+    pose; on an older frame the ``done`` row carries the respawn pose, so the
+    same episode's previous row is used.
+
+    Args:
+        ref: The run, read through :func:`_halt_sources`.
+        track: Prefer that track's holdout recording when the run kept one.
+
+    Returns:
+        ``(points, totals)``: one dict per halt episode (``run``, ``seed``,
+        ``track``, ``env``, ``episode``, ``x``, ``y``) and
+        ``track -> {"halts", "episodes"}`` counted over the same frames.
+        Empty when the run has no usable telemetry.
+    """
+    frames = []
+    for path in _halt_sources(ref, track):
+        try:
+            frames.append(telemetry.load_telemetry(path, columns=_HALT_COLUMNS))
+        except Exception as e:  # noqa: BLE001
+            print(f"[dash] no halts for {ref.name} ({type(e).__name__}: {e})")
+    if not frames:
+        return [], {}
+    df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+    if not {"track", "done", "x", "y"} <= set(df.columns):
+        return [], {}
+    done = df["done"].astype(bool)
+    codes, labels = pd.factorize(df["track"], sort=True)
+    labels = list(labels)
+    if (codes < 0).any():  # a missing track label must not fold into label 0
+        codes = codes.copy()
+        labels.append("(unknown)")
+        codes[codes < 0] = len(labels) - 1
+    done_values = done.to_numpy(dtype=bool)
+    episodes = np.bincount(codes, weights=done_values.astype(float))
+    totals = {
+        str(label): {"halts": 0, "episodes": int(episodes[i])}
+        for i, label in enumerate(labels)
+    }
+    if "term_reason" in df.columns:
+        halt = done_values & (df["term_reason"].to_numpy() == "off_track")
+        exits = df.loc[halt, ["x", "y"]].astype(float)
+    elif "off_track" in df.columns:
+        halt = done_values & df["off_track"].to_numpy(dtype=bool)
+        exits = df.loc[halt, ["x", "y"]].astype(float)
+        previous = df.groupby(["env", "episode"], observed=True)[["x", "y"]].shift(1)
+        exits = previous.loc[exits.index].fillna(exits).astype(float)
+    else:
+        return [], totals
+    halts = np.bincount(codes, weights=halt.astype(float))
+    for i, label in enumerate(labels):
+        totals[str(label)]["halts"] = int(halts[i])
+    seed = int(getattr(ref.record, "seed", 0) or 0)
+    points = []
+    for idx, (_, row) in enumerate(df.loc[halt].iterrows()):
+        track = str(row["track"])
+        if track not in totals:
+            continue
+        points.append(
+            {
+                "run": ref.name,
+                "seed": seed,
+                "track": track,
+                "env": int(row.get("env", -1)),
+                "episode": int(row.get("episode", -1)),
+                "x": float(exits["x"].iloc[idx]),
+                "y": float(exits["y"].iloc[idx]),
+            }
+        )
+    return points, totals
+
+
+def halt_track_view(runs: Sequence[RunRef], track: str | None = None) -> dict:
+    """Per-track halt counts over a selection, and the chosen track's points.
+
+    One projected telemetry read per run (the halt columns only); this is the
+    expensive part of the MODELS tab, so callers cache it per study and
+    narrow it to a track with :func:`halt_view_for` instead of re-reading.
+
+    Args:
+        runs: Runs in the current scope.
+        track: Report this track instead of the one with the most halts. A
+            filtered track no run recorded keeps its name and zero counts, so
+            the view can say which control had nothing to draw rather than
+            silently drawing another track.
+
+    Returns:
+        Dict with ``track`` (the requested track, else the one with the most
+        halts, None when no run has telemetry), ``halts`` / ``episodes`` /
+        ``runs`` for that track, ``points`` (that track's halt points),
+        ``all_points`` (every track's, for a filter change without a re-read),
+        ``counts`` (track -> halts/episodes/runs) and ``missing`` (runs with
+        no usable telemetry, which are honestly excluded from the counts).
+    """
+    counts: dict[str, dict] = {}
+    points: list[dict] = []
+    missing: list[str] = []
+    for ref in runs:
+        run_points, totals = halt_points(ref, track)
+        if not totals:
+            missing.append(ref.name)
+            continue
+        for name, total in totals.items():
+            bucket = counts.setdefault(name, {"halts": 0, "episodes": 0, "runs": 0})
+            bucket["halts"] += total["halts"]
+            bucket["episodes"] += total["episodes"]
+            bucket["runs"] += 1
+        points.extend(run_points)
+    worst = min(counts, key=lambda t: (-counts[t]["halts"], t)) if counts else None
+    base = {
+        "track": track if track else worst,
+        "counts": counts,
+        "missing": missing,
+        "all_points": points,
+    }
+    return halt_view_for(base, base["track"])
+
+
+def halt_view_for(view: dict, track: str | None) -> dict:
+    """The same halt counts narrowed to one track, with no telemetry re-read.
+
+    Args:
+        view: A :func:`halt_track_view` result (its ``all_points`` carry every
+            track, so switching the filter never re-reads a parquet).
+        track: Track to narrow to, or None for the view's own worst track.
+
+    Returns:
+        A copy of ``view`` with ``track``/``halts``/``episodes``/``runs`` and
+        ``points`` describing that track.
+    """
+    chosen = track if track else view.get("track")
+    points = view.get("all_points") or view.get("points") or []
+    counts = view.get("counts") or {}
+    empty = {"halts": 0, "episodes": 0, "runs": 0}
+    bucket = counts[chosen] if chosen is not None and chosen in counts else empty
+    return {
+        "track": chosen,
+        "halts": bucket["halts"],
+        "episodes": bucket["episodes"],
+        "runs": bucket["runs"],
+        "points": [p for p in points if p["track"] == chosen] if chosen else [],
+        "all_points": points,
+        "counts": counts,
+        "missing": view.get("missing") or [],
+    }
+
+
+def sample_halts(points: Sequence[dict], k: int, seed: int = 0) -> list[dict]:
+    """A seeded sample of at most ``k`` halt points, spread across runs.
+
+    Each run's points are shuffled with ``seed``, then taken round-robin run
+    by run, so one run with many halts cannot crowd the others out of the
+    picture. Deterministic for a given seed and input order.
+
+    Args:
+        points: Halt-point dicts from :func:`halt_points`.
+        k: Maximum points returned; k <= 0 returns none.
+        seed: RNG seed for the in-run shuffles.
+
+    Returns:
+        The sampled points, run by run in name order.
+    """
+    if k <= 0 or not points:
+        return []
+    groups: dict[str, list[dict]] = {}
+    for point in points:
+        groups.setdefault(str(point.get("run", "?")), []).append(dict(point))
+    rng = np.random.default_rng(seed)
+    for name in sorted(groups):
+        order = rng.permutation(len(groups[name]))
+        groups[name] = [groups[name][i] for i in order]
+    names = sorted(groups)
+    cursor = {name: 0 for name in names}
+    limit = min(int(k), len(points))
+    out: list[dict] = []
+    while len(out) < limit:
+        added = False
+        for name in names:
+            if len(out) >= limit:
+                break
+            if cursor[name] < len(groups[name]):
+                out.append(groups[name][cursor[name]])
+                cursor[name] += 1
+                added = True
+        if not added:
+            break
+    return out
+
+
+def halt_map_figure(
+    view: dict, k: int = DEFAULT_HALT_SAMPLE, seed: int = 0
+) -> go.Figure:
+    """Where the study's cars leave the worst track: outline + exit markers.
+
+    Args:
+        view: :func:`halt_track_view` output.
+        k: Halt points to draw (sampled); 0 draws none.
+        seed: Sampling seed, so a redraw keeps the same picture.
+
+    Returns:
+        The plotly figure; the title states the halt/episode/run counts it is
+        drawing over, and a subtitle says how many were sampled and how many
+        runs had no telemetry.
+    """
+    track = view.get("track")
+    if not track:
+        return _empty_fig("no telemetry with halt rows in this selection")
+    if not view.get("runs"):
+        return _empty_fig(f"no halt telemetry for {track!r} in this study")
+    route = _route_or_none(track)
+    if route is None:
+        return _empty_fig(f"no route in the catalog for {track!r}")
+    fig = go.Figure()
+    for trace in _outline_traces(route):
+        fig.add_trace(trace)
+    fig.add_trace(_start_trace(route))
+    sample = sample_halts(view["points"], k, seed)
+    if sample:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["x"] for p in sample],
+                y=[p["y"] for p in sample],
+                mode="markers",
+                name="halt",
+                marker={
+                    "symbol": "x",
+                    "size": 8,
+                    "color": "#d62728",
+                    "line": {"width": 1.2, "color": "#7f0000"},
+                },
+                customdata=[[p["run"], p["seed"], p["episode"]] for p in sample],
+                hovertemplate=(
+                    "%{customdata[0]} · seed %{customdata[1]} · "
+                    "episode %{customdata[2]}<br>halt at (%{x:.2f}, %{y:.2f})"
+                    "<extra></extra>"
+                ),
+            )
+        )
+    runs = view["runs"]
+    title = (
+        f"{track} — {view['halts']:,} halts of {view['episodes']:,} episodes "
+        f"across {runs:,} run{'' if runs == 1 else 's'}"
+    )
+    note = f"showing {len(sample):,} of {view['halts']:,} halt points (seeded sample)"
+    if view["missing"]:
+        note += f" · {len(view['missing'])} run(s) have no telemetry and are not counted"
+    return _map_layout(fig, f"{title}<br><sup>{note}</sup>")
+
+
+def halt_caption(view: dict, k: int, scope: str | None = None) -> str:
+    """The one-line caption under the halt map (counts it is counting over).
+
+    Args:
+        view: :func:`halt_track_view` output.
+        k: Points requested for the drawing.
+        scope: Study label, so the run count is visibly the study's and not
+            just the selected subset's.
+    """
+    if not view.get("track"):
+        return (
+            "**No halts to draw.** No run in this selection kept telemetry, or "
+            "no track recorded an off-track exit."
+        )
+    if not view.get("runs"):
+        return (
+            f"**No halt telemetry for `{view['track']}` in this study** — no "
+            "run recorded that track, so there is nothing to draw rather than "
+            "zero halts."
+        )
+    shown = min(max(int(k), 0), len(view["points"]))
+    where = f" in `{scope}`" if scope else ""
+    runs = view["runs"]
+    lines = [
+        (
+            f"**{view['track']} — {view['halts']:,} halts of "
+            f"{view['episodes']:,} episodes across {runs:,} "
+            f"run{'' if runs == 1 else 's'}{where}.** Showing {shown:,} of "
+            f"{view['halts']:,} sampled halt points."
+        )
+    ]
+    if view["missing"]:
+        lines.append(
+            f"{len(view['missing'])} run(s) have no telemetry and are excluded "
+            "from these counts: " + ", ".join(f"`{n}`" for n in view["missing"][:5])
+            + (" …" if len(view["missing"]) > 5 else "")
+        )
+    return "  \n".join(lines)
+
 
 
 def track_table(runs: Sequence[RunRef], track: str) -> list[dict]:
@@ -472,12 +1996,27 @@ def _map_layout(fig: go.Figure, title: str, height: int = 560) -> go.Figure:
     return fig
 
 
-def track_map_figure(runs: Sequence[RunRef], track: str) -> go.Figure:
+def _best_on_track(runs: Sequence[RunRef], track: str, limit: int) -> list[RunRef]:
+    """The ``limit`` runs scoring best on ``track`` (unscored runs last)."""
+
+    def key(ref: RunRef) -> tuple[float, str]:
+        metrics = tbdash._as_dict(ref.record)["holdout"].get(track) or {}
+        return (_rank_key(tbdash._track_score(metrics)), ref.name)
+
+    return sorted(runs, key=key)[:limit]
+
+
+def track_map_figure(
+    runs: Sequence[RunRef], track: str, limit: int | None = None
+) -> go.Figure:
     """Combined per-track map: outline, one colored path per run, halt Xs.
 
     Args:
         runs: Runs to overlay (sorted by name for stable colors).
         track: Evaluation track name.
+        limit: Draw at most this many runs, best on ``track`` first; None
+            draws every run. The dashboard passes :data:`MAP_RUN_LIMIT`, since
+            each drawn run reads one telemetry parquet.
 
     Returns:
         The plotly figure; annotations explain a missing route or missing
@@ -490,8 +2029,13 @@ def track_map_figure(runs: Sequence[RunRef], track: str) -> go.Figure:
     for trace in _outline_traces(route):
         fig.add_trace(trace)
     fig.add_trace(_start_trace(route))
+    refs = list(runs)
+    note = ""
+    if limit is not None and len(refs) > limit:
+        refs = _best_on_track(refs, track, limit)
+        note = f" — best {limit} of {len(runs):,}"
     drawn = 0
-    for i, ref in enumerate(sorted(runs, key=lambda r: r.name)):
+    for i, ref in enumerate(sorted(refs, key=lambda r: r.name)):
         d = _run_frames(ref, track)
         if d is None:
             continue
@@ -514,7 +2058,8 @@ def track_map_figure(runs: Sequence[RunRef], track: str) -> go.Figure:
             font={"size": 12, "color": "gray"},
         )
     return _map_layout(
-        fig, f"{track} — all runs (X = start/finish, × = off-track exit)"
+        fig,
+        f"{track} — trajectories{note} (X = start/finish, × = off-track exit)",
     )
 
 
@@ -792,11 +2337,92 @@ def strip_figure(cmp: dict[str, Any]) -> go.Figure:
     return fig
 
 
+def condition_scores_figure(
+    rows: Sequence[RunRow],
+    shown: Sequence[dict] | None = None,
+    k: int = DEFAULT_BEST_K,
+) -> go.Figure:
+    """Score distribution per condition, with the best-k rows highlighted.
+
+    Args:
+        rows: Index rows in scope; every scorable run draws one box point, so
+            the box is the honest spread over all seeds rather than the top-k.
+        shown: Rows listed in the best-k table (:func:`best_k_rows` output),
+            drawn as darker diamonds so the table and plot agree.
+        k: The best-k value used to label the highlight trace (0 = no cap).
+
+    Returns:
+        The plotly figure; a placeholder when the scope holds no scorable run.
+    """
+    scored = [r for r in rows if math.isfinite(r.score)]
+    if not scored:
+        return _empty_fig("no scorable runs in this selection")
+    order = [r["condition"] for r in condition_summary(rows)]
+    fig = go.Figure()
+    for i, condition in enumerate(order):
+        values = [r.score for r in scored if r.condition == condition]
+        if not values:
+            continue
+        fig.add_trace(
+            go.Box(
+                x=[condition] * len(values),
+                y=values,
+                name=condition,
+                showlegend=False,
+                boxpoints="all",
+                jitter=0.45,
+                pointpos=0.0,
+                whiskerwidth=0.4,
+                marker={"size": 4, "opacity": 0.45, "color": _color(i)},
+                line={"width": 1.2, "color": _color(i)},
+                fillcolor="rgba(0,0,0,0)",
+            )
+        )
+    marks = [r for r in (shown or []) if math.isfinite(float(r["score"]))]
+    if marks:
+        label = "rows in the table (best k)" if k > 0 else "rows in the table (all)"
+        fig.add_trace(
+            go.Scatter(
+                x=[r["condition"] for r in marks],
+                y=[r["score"] for r in marks],
+                mode="markers",
+                name=label,
+                marker={
+                    "symbol": "diamond",
+                    "size": 9,
+                    "color": "#222222",
+                    "line": {"width": 1, "color": "white"},
+                },
+                customdata=[[r["seed"], r["run"]] for r in marks],
+                hovertemplate=(
+                    "%{x} · seed %{customdata[0]} · %{customdata[1]}"
+                    "<br>score %{y:.3f}<extra></extra>"
+                ),
+            )
+        )
+    fig.update_layout(
+        title=f"Scores per condition ({len(scored):,} runs in scope)",
+        yaxis_title="score (mean clean-lap rate)",
+        height=460,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 60, "b": 120},
+        xaxis={"tickangle": -35},
+    )
+    return fig
+
+
 def _fmt_cell(value: float | None, nd: int = 3) -> str:
     """Fixed-decimal table cell, em dash when the value is unusable."""
     if value is None or not math.isfinite(float(value)):
         return "—"
     return f"{float(value):.{nd}f}"
+
+
+def _fmt_count(value: float | None) -> str:
+    """Integer table cell with thousands separators, em dash when unusable."""
+    if value is None or not math.isfinite(float(value)):
+        return "—"
+    return f"{float(value):,.0f}"
 
 
 def _track_df(rows: list[dict]) -> pd.DataFrame:
@@ -834,6 +2460,73 @@ def _runs_df(rows: list[dict]) -> pd.DataFrame:
     )
 
 
+def _summary_df(rows: list[dict]) -> pd.DataFrame:
+    """Per-condition summary rows as a display DataFrame (scores formatted)."""
+    return pd.DataFrame(
+        [
+            [
+                r["condition"],
+                r["runs"],
+                _fmt_cell(r["mean score"]),
+                _fmt_cell(r["best score"]),
+                _fmt_cell(r["worst score"]),
+                _fmt_count(r["mean steps"]),
+            ]
+            for r in rows
+        ],
+        columns=list(SUMMARY_COLUMNS),
+    )
+
+
+def _best_k_df(rows: list[dict]) -> pd.DataFrame:
+    """Best-k rows as a display DataFrame (score formatted, seed kept numeric)."""
+    return pd.DataFrame(
+        [
+            [r["condition"], r["seed"], _fmt_cell(r["score"]), r["steps"], r["run"]]
+            for r in rows
+        ],
+        columns=list(BEST_K_COLUMNS),
+    )
+
+
+def _top_df(rows: list[dict]) -> pd.DataFrame:
+    """The MODELS comparison table as a display DataFrame (rates formatted)."""
+    return pd.DataFrame(
+        [
+            [
+                r["rank"],
+                r["run"],
+                r["condition"],
+                r["seed"],
+                _fmt_cell(r["objective"]),
+                _fmt_cell(r["final reward"], 1),
+                r["steps"],
+                r["status"],
+            ]
+            for r in rows
+        ],
+        columns=list(TOP_COLUMNS),
+    )
+
+
+def _status_df(rows: list[dict]) -> pd.DataFrame:
+    """The Status panel's per-track table as a display DataFrame."""
+    return pd.DataFrame(
+        [
+            [
+                r["track"],
+                r["episodes"],
+                _fmt_cell(r["completion"]),
+                _fmt_cell(r["clean"]),
+                r["halts"],
+                _fmt_cell(r["mean speed"], 2),
+            ]
+            for r in rows
+        ],
+        columns=list(STATUS_TRACK_COLUMNS),
+    )
+
+
 def _discover_anchors(root: str, anchors_path: str | None) -> str | None:
     """Explicit anchors path, else <root>/anchors.json when it exists."""
     if anchors_path:
@@ -843,25 +2536,80 @@ def _discover_anchors(root: str, anchors_path: str | None) -> str | None:
 
 
 def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
-    """Build the three-tab Gradio Blocks dashboard over a runs root.
+    """Build the Gradio Blocks dashboard, opening on the MODELS tab.
 
     Args:
-        root: Runs directory scanned recursively for eval_record.json.
+        root: Runs directory scanned recursively for runs; scanned once here
+            and again only on ↻ Refresh, so the cached index and every
+            control stay read-only over the run tree. Nothing is selected
+            until a study is picked, so the opening view is never a merged
+            view of every run.
         anchors_path: Optional anchors JSON override; defaults to
             ``<root>/anchors.json`` when present.
 
     Returns:
-        A ``gradio.Blocks`` with tabs TRACKS / COMPARE / RUNS, a header
-        (runs found, anchors version, root) and a disk-rescan refresh
-        button. Launch it with ``.launch(server_port=8329)`` locally or
+        A ``gradio.Blocks`` with tabs MODELS / CONDITIONS / TRACKS / Analysis
+        / RUNS. MODELS owns the explicit scope (study, subset rule, track
+        filter, window) and answers "is the model learning, and what breaks";
+        the other tabs keep the campaign tooling scoped to the same study.
+        Launch it with ``.launch(server_port=8329)`` locally or
         ``.launch(share=True)`` in Colab.
     """
     root = os.path.abspath(root)
     state: dict[str, Any] = {
-        "runs": list_runs(root),
-        "anchors_path": _discover_anchors(root, anchors_path),
+        "scan": [],
+        "scan_index": [],
+        "studies": {},
+        "study": None,
+        "runs": [],
+        "index": [],
+        "by_name": {},
         "run_rows": [],
+        "map_cache": {},
+        "halt_cache": {},
+        "curve_cache": {},
+        "best_name": None,
+        "top_names": [],
+        "anchors_path": _discover_anchors(root, anchors_path),
     }
+
+    def _rescan() -> None:
+        """Re-read the run tree and rebuild every cache derived from it."""
+        state["scan"] = list_runs(root)
+        state["scan_index"] = run_index(state["scan"])
+        studies: dict[str, list[RunRef]] = {}
+        by_study = {row.name: row.study for row in state["scan_index"]}
+        for ref in state["scan"]:
+            studies.setdefault(by_study.get(ref.name, ref.name), []).append(ref)
+        state["studies"] = studies
+        state["anchors_path"] = _discover_anchors(root, anchors_path)
+        state["map_cache"] = {}
+        state["halt_cache"] = {}
+        state["curve_cache"] = {}
+
+    def _apply_scope(study: str | None) -> None:
+        """Point every tab at one study; an unknown/None study clears them."""
+        chosen = study if study in state["studies"] else None
+        state["study"] = chosen
+        if chosen is None:
+            state["runs"], state["index"], state["by_name"] = [], [], {}
+            return
+        state["runs"] = list(state["studies"][chosen])
+        state["index"] = [row for row in state["scan_index"] if row.study == chosen]
+        state["by_name"] = {ref.name: ref for ref in state["runs"]}
+
+    def _header() -> str:
+        """Header line: the study in scope, the counts, and the root path."""
+        total = len(state["scan"])
+        if state["study"]:
+            return (
+                f"**`{state['study']}`** · {len(state['runs']):,} of {total:,} runs"
+                f" · root `{root}`"
+            )
+        return (
+            f"**No study selected** · {total:,} runs in "
+            f"{len(state['studies']):,} studies · root `{root}`"
+        )
 
     def _anchors_version() -> str:
         """The loaded anchors version string, or 'none'."""
@@ -873,29 +2621,83 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                 return "none (unreadable)"
         return "none"
 
-    def _header() -> str:
-        """Header line: runs found, anchors version, root path."""
-        return (
-            f"**{len(state['runs'])} runs** · anchors: "
-            f"{_anchors_version()} · root: `{root}`"
-        )
+    def _analysis_note() -> str:
+        """The one quiet normalisation sentence shown inside Analysis."""
+        path = state["anchors_path"]
+        if path and os.path.isfile(path):
+            version = _anchors_version()
+            if version.startswith("none"):
+                return "Normalisation unavailable (anchors file unreadable) — scores are raw clean-lap rates."
+            return f"Scores normalised against anchors **{version}**."
+        return "Normalisation off — no anchors file; scores are raw clean-lap rates."
 
     def _tracks() -> list[str]:
-        """Sorted union of holdout track names across runs."""
+        """Sorted union of holdout track names across the study's runs."""
         return sorted(
             {t for ref in state["runs"] for t in tbdash._as_dict(ref.record)["holdout"]}
         )
 
     def _conditions() -> list[str]:
-        """Sorted condition names present in the scan."""
+        """Sorted condition names present in the study."""
         return sorted({condition_name(ref) for ref in state["runs"]})
 
-    def _render_track(track: str | None, sort_by: str, sort_dir: str):
-        """Map + leaderboard for the selected track and sort order."""
+    def _condition_labels() -> list[str]:
+        """Condition labels in the cached index, best mean score first."""
+        return [row["condition"] for row in condition_summary(state["index"])]
+
+    def _seed_values() -> list[int]:
+        """Distinct seeds in the cached index, ascending."""
+        return sorted({row.seed for row in state["index"]})
+
+    def _halt_view(track: str | None = None) -> dict:
+        """Halt counts for the study, cached per study (and per filtered track).
+
+        The common path is one scan per study; a track filter that the study's
+        training telemetry never recorded (a holdout-only track) triggers one
+        extra scan of the per-track holdout files, cached on its own key.
+        """
+        study = state["study"]
+        cache = state["halt_cache"]
+        base_key = (study, "")
+        if base_key not in cache:
+            cache[base_key] = halt_track_view(state["runs"])
+        base = cache[base_key]
+        if not track or track in base["counts"]:
+            return halt_view_for(base, track)
+        key = (study, track)
+        if key not in cache:
+            cache[key] = halt_track_view(state["runs"], track)
+        return cache[key]
+
+    def _curve(ref: RunRef, track: str | None) -> dict:
+        """One run's learning curve (full history), cached per track."""
+        key = (ref.name, track or "")
+        cache = state["curve_cache"]
+        if key not in cache:
+            cache[key] = learning_curve_series(ref, track, 0)
+        return cache[key]
+
+    def _render_map(track: str | None) -> go.Figure:
+        """Map for one track, cached so a sort change never re-reads parquet."""
         tracks = _tracks()
         track = track if track in tracks else (tracks[0] if tracks else None)
         if track is None:
-            return _empty_fig("no tracks found"), _track_df([])
+            return _empty_fig("select a study with per-track holdout results")
+        key = (track, tuple(ref.name for ref in state["runs"]))
+        cache = state["map_cache"]
+        if key not in cache:
+            cache.clear()
+            cache[key] = track_map_figure(state["runs"], track, limit=MAP_RUN_LIMIT)
+        return cache[key]
+
+    def _render_track_table(
+        track: str | None, sort_by: str, sort_dir: str
+    ) -> pd.DataFrame:
+        """Leaderboard for the selected track and sort order (no parquet reads)."""
+        tracks = _tracks()
+        track = track if track in tracks else (tracks[0] if tracks else None)
+        if track is None:
+            return _track_df([])
         rows = track_table(state["runs"], track)
         if sort_by in TRACK_COLUMNS:
             reverse = sort_dir == "desc"
@@ -907,22 +2709,106 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                 return v if v is not None and math.isfinite(float(v)) else -math.inf
 
             rows = sorted(rows, key=key, reverse=reverse)
-        return track_map_figure(state["runs"], track), _track_df(rows)
+        return _track_df(rows)
 
-    def _render_compare(methods: list[str] | None, baseline: str | None):
-        """Banner + the four rliable figures for the current selection."""
+    def _render_compare(methods: list[str] | None, baseline: str | None, force: bool = False):
+        """The Analysis figures — computed only once a baseline is chosen.
+
+        Args:
+            methods: Conditions to compare (kept to those present).
+            baseline: Reference condition; None shows the "choose a baseline"
+                state instead of computing anything.
+            force: Compute even above :data:`COMPARE_EAGER_LIMIT` (the explicit
+                Update comparison press).
+
+        Returns:
+            ``(note, iqm, profile, improvement, strip)``.
+        """
+        empty = [_empty_fig("choose a baseline to compute the comparison") for _ in range(4)]
+        labels = _condition_labels()
+        methods = [m for m in (methods or []) if m in labels] or labels
+        if not state["runs"]:
+            return (
+                "Pick a study on **MODELS** first — Analysis works inside it.",
+                *empty,
+            )
+        if not baseline or baseline not in labels:
+            return (
+                _analysis_note()
+                + "\n\nChoose a **baseline** condition to compute the comparison.",
+                *empty,
+            )
+        if len(state["runs"]) > COMPARE_EAGER_LIMIT and not force:
+            return (
+                _analysis_note()
+                + f"\n\n**{len(state['runs']):,} runs** — the bootstrap is computed "
+                "on demand at this size. Press **Update comparison**.",
+                *empty,
+            )
         cmp = compare_data(
-            state["runs"], methods or [], baseline, anchors_path=state["anchors_path"]
+            state["runs"], methods, baseline, anchors_path=state["anchors_path"]
+        )
+        note = (
+            _analysis_note()
+            + f"\n\nComparing {len(cmp['methods'])} condition(s) against `{baseline}`"
+            + (f" · {cmp['banner']}" if cmp["normalized"] and cmp["excluded"] else "")
+            + "."
         )
         return (
-            cmp["banner"],
+            note,
             iqm_figure(cmp),
             profile_figure(cmp),
             improvement_figure(cmp),
             strip_figure(cmp),
         )
 
-    def _render_runs():
+    def _force_compare(methods: list[str] | None, baseline: str | None):
+        """Update comparison: compute even above the eager-size limit."""
+        return _render_compare(methods, baseline, force=True)
+
+    def _deferred_compare() -> str:
+        """Note under Analysis when too many runs are in scope for eager compute."""
+        return (
+            _analysis_note()
+            + f"\n\n**{len(state['runs']):,} runs** — the bootstrap is computed on "
+            "demand. Pick a baseline and press **Update comparison**."
+        )
+
+    def _scope_text(rows: Sequence[RunRow], shown: Sequence[dict], k: int) -> str:
+        """One-line scope caption above the CONDITIONS controls."""
+        total = len(state["index"])
+        if not rows:
+            return (
+                "**0 runs in scope** — clear the explicit selection or widen "
+                "the filters (nothing is written to disk)."
+            )
+        n_cond = len({r.condition for r in rows})
+        n_seed = len({r.seed for r in rows})
+        cap = "every run" if k <= 0 else f"the best {k}"
+        return (
+            f"**{len(rows):,} of {total:,} runs in scope** · "
+            f"{n_cond} condition{'' if n_cond == 1 else 's'} · "
+            f"{n_seed} seed{'' if n_seed == 1 else 's'} · showing {cap} per "
+            f"condition → **{len(shown):,} rows**"
+        )
+
+    def _render_conditions(conditions, seeds, names, k):
+        """Summary, score plot and best-k rows for the current scope."""
+        k = int(k) if k is not None else DEFAULT_BEST_K
+        rows = select_rows(state["index"], conditions, seeds, names)
+        shown = best_k_rows(rows, k)
+        return (
+            _scope_text(rows, shown, k),
+            _summary_df(condition_summary(rows)),
+            condition_scores_figure(rows, shown, k=k),
+            _best_k_df(shown),
+        )
+
+    def _clear_selection():
+        """Reset the CONDITIONS scope controls to 'everything'."""
+        return gr.update(value=[]), gr.update(value=[]), gr.update(value=[])
+
+    def _render_runs() -> pd.DataFrame:
         """Run table; remembers row order for the select handler."""
         rows = runs_table(state["runs"])
         state["run_rows"] = rows
@@ -946,59 +2832,444 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         idx = evt.index[0] if evt.index else 0
         if not rows or not (0 <= idx < len(rows)):
             return _empty_fig("select a run row"), "Select a run row."
-        ref = next((r for r in state["runs"] if r.name == rows[idx]["name"]), None)
+        ref = state["by_name"].get(rows[idx]["name"])
         if ref is None:
             return _empty_fig("run no longer on disk — refresh"), ""
         return run_thumbnails_figure(ref), _run_summary(ref)
 
-    def _refresh(track, sort_by, sort_dir, methods, baseline):
-        """Re-scan the disk and re-render every component."""
-        state["runs"] = list_runs(root)
-        state["anchors_path"] = _discover_anchors(root, anchors_path)
-        tracks, conds = _tracks(), _conditions()
+    def _top_max(rows: Sequence[RunRow]) -> int:
+        """Upper bound for the subset-size slider."""
+        return max(DEFAULT_TOP_K, len(rows))
+
+    def _halt_bounds(view: dict, halt_k: int | None) -> tuple[int, int, bool]:
+        """The halt slider's (maximum, value, interactive) for one view."""
+        maximum = max(1, int(view["halts"]))
+        if not view["points"]:
+            return maximum, 0, False
+        value = min(int(halt_k) if halt_k else DEFAULT_HALT_SAMPLE, maximum)
+        return maximum, max(value, 1), True
+
+    def _models_values(k, subset, picked, model_track, halt_k, window):
+        """Every MODELS output, from the cached index and cached telemetry."""
+        rows = state["index"]
+        rule = subset if subset in SUBSET_RULES else "best"
+        k = int(k) if k is not None else DEFAULT_TOP_K
+        window = int(window) if window is not None else 0
+        track = model_track if model_track in _tracks() else None
+        selected = subset_rows(rows, state["by_name"], rule, k, picked, track)
+        state["top_names"] = [row.name for row in selected]
+        card_row = selected[0] if selected else None
+        state["best_name"] = card_row.name if card_row else None
+        if state["study"] is None:
+            scope = empty_scope_markdown(
+                study_rows(state["scan_index"]), root
+            )
+        else:
+            scope = _models_notes(
+                rows, selected, rule, track, len(picked or []), k
+            )
+        if card_row is None and rule == "picked" and not picked:
+            card = (
+                "### Best of the hand-picked\nNo model is hand-picked yet — "
+                "choose models in the multiselect above."
+            )
+        else:
+            card = best_model_markdown(
+                card_row,
+                state["by_name"].get(card_row.name) if card_row else None,
+                state["study"],
+                rule,
+                track,
+                len(selected),
+                len(rows),
+            )
+        table = _top_df(comparison_table(selected, state["by_name"], track))
+        scores = selection_scores(selected, state["by_name"], track)
+        n_scored = sum(
+            1
+            for row in selected
+            if math.isfinite(row_objective(row, state["by_name"].get(row.name), track))
+        )
+        iqm = selection_iqm_figure(selection_iqm(scores, n_scored))
+        series = []
+        for row in selected[:CURVE_RUN_LIMIT]:
+            ref = state["by_name"].get(row.name)
+            if ref is None:
+                continue
+            one = _curve(ref, track)
+            if window > 0:
+                one = {**one, "x": one["x"][-window:], "y": one["y"][-window:]}
+            series.append(one)
+        curve = learning_curve_figure(series, track, window)
+        view = _halt_view(track)
+        maximum, value, interactive = _halt_bounds(view, halt_k)
+        halt = halt_map_figure(view, value)
+        return {
+            "scope": scope,
+            "card": card,
+            "top": table,
+            "iqm": iqm,
+            "curve": curve,
+            "halt": halt,
+            "halt_md": halt_caption(view, value, state["study"]),
+            "halt_max": maximum,
+            "halt_value": value,
+            "halt_interactive": interactive,
+        }
+
+    def _models_notes(rows, selected, rule, track, n_picked, k) -> str:
+        """The MODELS scope line, naming the control that explains an empty view."""
+        head = (
+            f"**`{state['study']}`** · {len(selected):,} of {len(rows):,} runs"
+            f" selected · rule **{SUBSET_LABELS[rule]}**"
+            + (f" · track **{track}**" if track else "")
+        )
+        notes = [head]
+        if rule == "picked":
+            if not n_picked:
+                notes.append(
+                    "**Hand-picked is empty** — pick models in the multiselect, "
+                    "or choose another subset rule."
+                )
+            elif not selected:
+                notes.append("**None of the hand-picked models is in this study.**")
+            bad = [
+                row
+                for row in selected
+                if not math.isfinite(
+                    row_objective(row, state["by_name"].get(row.name), track)
+                )
+            ]
+            if bad:
+                verb = "has" if len(bad) == 1 else "have"
+                notes.append(
+                    f"{len(bad)} hand-picked model{'' if len(bad) == 1 else 's'} "
+                    f"{verb} no objective"
+                    + (f" on `{track}`" if track else "")
+                    + " — shown unranked."
+                )
+            return "\n\n".join(notes)
+        missing = len(rows) - len(selected)
+        if not selected:
+            notes.append(
+                f"**No run in `{state['study']}` has a usable objective"
+                + (f" on `{track}`" if track else "")
+                + ".** Pick another track or subset rule."
+            )
+        elif missing and len(selected) < k:
+            one = missing == 1
+            notes.append(
+                f"{missing:,} run{'' if one else 's'} "
+                f"{'has' if one else 'have'} no objective"
+                + (f" on `{track}`" if track else "")
+                + (" and is not ranked." if one else " and are not ranked.")
+            )
+        return "\n\n".join(notes)
+
+    def _render_models(k, subset, picked, model_track, halt_k, window):
+        """MODELS outputs only (subset/track/window changes, no rescan)."""
+        v = _models_values(k, subset, picked, model_track, halt_k, window)
+        return (
+            v["scope"],
+            v["card"],
+            v["top"],
+            v["iqm"],
+            v["curve"],
+            v["halt"],
+            v["halt_md"],
+            gr.update(
+                maximum=v["halt_max"],
+                value=v["halt_value"],
+                interactive=v["halt_interactive"],
+            ),
+            gr.update(visible=False),
+        )
+
+    def _on_halt_k(halt_k, subset, picked, model_track, window, top_k):
+        """Resample the halt map when its sample size changes (no reload)."""
+        return _render_models(top_k, subset, picked, model_track, halt_k, window)
+
+    def _clear_study(study, track, sort_by, sort_dir, methods, baseline,
+                     conditions, seeds, names, best_k, subset, top_k, picked,
+                     model_track, halt_k, window):
+        """Drop the study selection and re-render every tab from the scan."""
+        return _scope_outputs(
+            None, track, sort_by, sort_dir, methods, baseline, conditions, seeds,
+            names, best_k, subset, top_k, picked, model_track, halt_k, window,
+        )
+
+    def _models_picked_choices() -> list[tuple[str, str]]:
+        """Hand-pick choices: ``(condition · seed · run, run)`` per study row."""
+        return [
+            (f"{row.condition} · seed {row.seed} · {row.name}", row.name)
+            for row in state["index"]
+        ]
+
+    def _scope_outputs(
+        study, track, sort_by, sort_dir, methods, baseline, conditions, seeds, names,
+        best_k, subset, top_k, picked, model_track, halt_k, window,
+    ):
+        """Every tab, after the scope (study) changed or the disk was rescanned."""
+        _apply_scope(study)
+        best_k = int(best_k) if best_k is not None else DEFAULT_BEST_K
+        top_k = int(top_k) if top_k is not None else DEFAULT_TOP_K
+        window = int(window) if window is not None else 0
+        model_track = model_track if model_track in _tracks() else None
+        tracks = _tracks()
         track = track if track in tracks else (tracks[0] if tracks else None)
-        methods = [m for m in (methods or []) if m in conds] or conds
-        baseline = baseline if baseline in conds else (conds[0] if conds else None)
+        cond_labels, seed_values = _condition_labels(), _seed_values()
+        kept_conditions = [c for c in (conditions or []) if c in cond_labels]
+        kept_seeds = [s for s in (seeds or []) if s in set(seed_values)]
+        kept_names = [n for n in (names or []) if n in state["by_name"]]
+        kept_picked = [n for n in (picked or []) if n in state["by_name"]]
+        methods = [m for m in (methods or []) if m in cond_labels] or cond_labels
+        baseline = baseline if baseline in cond_labels else None
+        largest = max(
+            (row["runs"] for row in condition_summary(state["index"])), default=0
+        )
         best_fig, worst_fig = best_worst_figures(state["runs"])
-        map_fig, table = _render_track(track, sort_by, sort_dir)
-        banner, iqm, profile, improve, strip = _render_compare(methods, baseline)
-        runs_df = _render_runs()
+        models = _models_values(top_k, subset, kept_picked, model_track, halt_k, window)
+        scope, summary, scores_fig, bestk = _render_conditions(
+            kept_conditions, kept_seeds, kept_names, best_k
+        )
+        if not state["runs"]:
+            note = "Pick a study on **MODELS** first — Analysis works inside it."
+            iqm, profile, improve, strip = [
+                _empty_fig("select a study") for _ in range(4)
+            ]
+        elif len(state["runs"]) > COMPARE_EAGER_LIMIT:
+            note = _deferred_compare()
+            iqm, profile, improve, strip = [
+                _empty_fig("press Update comparison") for _ in range(4)
+            ]
+        else:
+            note, iqm, profile, improve, strip = _render_compare(methods, baseline)
         return (
             _header(),
+            gr.update(
+                choices=study_choices(study_rows(state["scan_index"])),
+                value=state["study"],
+            ),
+            models["scope"],
+            models["card"],
+            gr.update(visible=False),
+            "Press **Status** to inspect the model in the card.",
+            _status_df([]),
+            models["top"],
+            models["iqm"],
+            models["curve"],
+            models["halt"],
+            models["halt_md"],
+            gr.update(
+                maximum=models["halt_max"],
+                value=models["halt_value"],
+                interactive=models["halt_interactive"],
+            ),
+            gr.update(choices=_models_picked_choices(), value=kept_picked),
+            gr.update(choices=[ALL_TRACKS, *tracks], value=model_track or ALL_TRACKS),
+            gr.update(maximum=max(DEFAULT_TOP_K, len(state["index"])), value=top_k),
             gr.update(choices=tracks, value=track),
-            map_fig,
-            table,
+            _render_map(track),
+            _render_track_table(track, sort_by, sort_dir),
             best_fig,
             worst_fig,
-            gr.update(choices=conds, value=methods),
-            gr.update(choices=conds, value=baseline),
-            banner,
+            gr.update(choices=cond_labels, value=methods),
+            gr.update(choices=cond_labels, value=baseline),
+            note,
             iqm,
             profile,
             improve,
             strip,
-            runs_df,
+            _render_runs(),
             "Select a run row to see its per-track maps.",
             _empty_fig("select a run row"),
+            gr.update(choices=cond_labels, value=kept_conditions),
+            gr.update(choices=seed_values, value=kept_seeds),
+            gr.update(choices=run_choices(state["index"]), value=kept_names),
+            gr.update(maximum=max(50, int(largest)), value=best_k),
+            scope,
+            summary,
+            scores_fig,
+            bestk,
         )
 
-    tracks, conds = _tracks(), _conditions()
-    first_track = tracks[0] if tracks else None
-    best_fig, worst_fig = best_worst_figures(state["runs"])
-    map_fig, track_df = _render_track(first_track, "clean", "desc")
-    banner, iqm_fig, prof_fig, imp_fig, str_fig = _render_compare(
-        conds, conds[0] if conds else None
+    def _refresh(
+        study, track, sort_by, sort_dir, methods, baseline, conditions, seeds, names,
+        best_k, subset, top_k, picked, model_track, halt_k, window,
+    ):
+        """Re-scan the disk, keep the study in scope when it still exists."""
+        _rescan()
+        return _scope_outputs(
+            study, track, sort_by, sort_dir, methods, baseline, conditions, seeds,
+            names, best_k, subset, top_k, picked, model_track, halt_k, window,
+        )
+
+    def _status_outputs(name: str | None):
+        """Reveal the Status panel for one run (by name)."""
+        ref = state["by_name"].get(name or "")
+        if ref is None:
+            return (
+                gr.update(visible=True),
+                "**No model selected.** Pick a study with at least one recorded run.",
+                _status_df([]),
+            )
+        payload = status_payload(ref)
+        return gr.update(visible=True), status_markdown(payload), _status_df(payload["per_track"])
+
+    def _show_best_status():
+        """Status button: inspect the model named by the card."""
+        return _status_outputs(state["best_name"])
+
+    def _on_top_select(evt: gr.SelectData):
+        """Status panel for the clicked comparison-table row."""
+        idx = evt.index[0] if evt.index else 0
+        names = state["top_names"]
+        return _status_outputs(names[idx] if 0 <= idx < len(names) else None)
+
+    _rescan()
+    _apply_scope(None)
+    studies = study_rows(state["scan_index"])
+    initial = _scope_outputs(
+        None, None, "clean", "desc", [], None, [], [], [],
+        DEFAULT_BEST_K, "best", DEFAULT_TOP_K, [], ALL_TRACKS,
+        DEFAULT_HALT_SAMPLE, 0,
     )
-    runs_df = _render_runs()
 
     with gr.Blocks(title="DeepRacer eval dashboard") as demo:
         with gr.Row():
-            header = gr.Markdown(_header())
+            header = gr.Markdown(initial[0])
             refresh_btn = gr.Button("↻ Refresh", scale=0)
         with gr.Tabs():
+            with gr.Tab("MODELS"):
+                with gr.Row():
+                    study_dd = gr.Dropdown(
+                        choices=study_choices(studies),
+                        value=None,
+                        label="Study (nothing selected until you pick one)",
+                        scale=3,
+                    )
+                    clear_study = gr.Button("Clear", scale=0)
+                with gr.Row():
+                    subset_rd = gr.Radio(
+                        choices=[(SUBSET_LABELS[r], r) for r in SUBSET_RULES],
+                        value="best",
+                        label="Subset rule",
+                        scale=2,
+                    )
+                    top_k_sl = gr.Slider(
+                        minimum=1,
+                        maximum=max(DEFAULT_TOP_K, len(state["index"])),
+                        value=DEFAULT_TOP_K,
+                        step=1,
+                        label="N",
+                        scale=1,
+                    )
+                    model_track_dd = gr.Dropdown(
+                        choices=[ALL_TRACKS],
+                        value=ALL_TRACKS,
+                        label="Track filter",
+                        scale=2,
+                    )
+                    window_sl = gr.Slider(
+                        minimum=0,
+                        maximum=50,
+                        value=0,
+                        step=1,
+                        label="Window (last N evals, 0 = all)",
+                        scale=1,
+                    )
+                with gr.Row():
+                    picked_dd = gr.Dropdown(
+                        choices=[],
+                        value=[],
+                        multiselect=True,
+                        label="Hand-picked models (used by the hand-picked rule)",
+                        scale=4,
+                    )
+                models_scope = gr.Markdown(initial[2])
+                with gr.Row():
+                    model_card = gr.Markdown(initial[3], scale=4)
+                    status_btn = gr.Button("Status", scale=0, variant="secondary")
+                with gr.Group(visible=False) as status_group:
+                    status_md = gr.Markdown(initial[5])
+                    status_table = gr.Dataframe(
+                        value=_status_df([]),
+                        headers=list(STATUS_TRACK_COLUMNS),
+                        interactive=False,
+                        label="Per-track results",
+                    )
+                with gr.Row():
+                    top_df = gr.Dataframe(
+                        value=initial[7],
+                        headers=list(TOP_COLUMNS),
+                        interactive=False,
+                        label="Selected models (click a row for its Status)",
+                        scale=3,
+                    )
+                    iqm_plot = gr.Plot(value=initial[8], scale=2)
+                curve_plot = gr.Plot(value=initial[9])
+                halt_plot = gr.Plot(value=initial[10])
+                with gr.Row():
+                    halt_k_sl = gr.Slider(
+                        minimum=0,
+                        maximum=1,
+                        value=0,
+                        step=1,
+                        label="Halt points to draw",
+                        scale=2,
+                    )
+                    halt_md = gr.Markdown(initial[11], scale=3)
+            with gr.Tab("CONDITIONS"):
+                scope_md = gr.Markdown(initial[35])
+                with gr.Row():
+                    conds_cbg = gr.CheckboxGroup(
+                        choices=[],
+                        value=[],
+                        label="Conditions in scope (none = all)",
+                        show_select_all=True,
+                        scale=3,
+                    )
+                    seeds_cbg = gr.CheckboxGroup(
+                        choices=[],
+                        value=[],
+                        label="Seeds in scope (none = all)",
+                        scale=1,
+                    )
+                    best_k_sl = gr.Slider(
+                        minimum=0,
+                        maximum=50,
+                        value=DEFAULT_BEST_K,
+                        step=1,
+                        label="Best k per condition",
+                        info="0 = no cap",
+                        scale=1,
+                    )
+                with gr.Row():
+                    run_dd = gr.Dropdown(
+                        choices=[],
+                        value=[],
+                        multiselect=True,
+                        label="Explicit run selection (none = every run in scope)",
+                        info="Kept across ↻ Refresh; new runs never join it.",
+                        scale=4,
+                    )
+                    clear_btn = gr.Button("Clear selection", scale=0)
+                summary_df_ui = gr.Dataframe(
+                    value=initial[36],
+                    headers=list(SUMMARY_COLUMNS),
+                    interactive=False,
+                    label="Per-condition summary (every run in scope, best k not applied)",
+                )
+                scores_plot = gr.Plot(value=initial[37])
+                bestk_df_ui = gr.Dataframe(
+                    value=initial[38],
+                    headers=list(BEST_K_COLUMNS),
+                    interactive=False,
+                    label="Best k runs per condition (seed shown)",
+                )
             with gr.Tab("TRACKS"):
-                track_dd = gr.Dropdown(choices=tracks, value=first_track, label="Track")
-                track_map = gr.Plot(value=map_fig)
+                track_dd = gr.Dropdown(choices=[], value=None, label="Track")
+                track_map = gr.Plot(value=initial[17])
                 with gr.Row():
                     sort_by = gr.Dropdown(
                         choices=list(TRACK_COLUMNS),
@@ -1010,75 +3281,85 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                         ["desc", "asc"], value="desc", label="Order", scale=1
                     )
                 track_df_ui = gr.Dataframe(
-                    value=track_df,
+                    value=initial[18],
                     headers=list(TRACK_COLUMNS),
                     interactive=False,
                     label="Per-track leaderboard",
                 )
                 with gr.Row():
-                    best_plot = gr.Plot(value=best_fig)
-                    worst_plot = gr.Plot(value=worst_fig)
-            with gr.Tab("COMPARE"):
-                banner_md = gr.Markdown(banner)
+                    best_plot = gr.Plot(value=initial[19])
+                    worst_plot = gr.Plot(value=initial[20])
+            with gr.Tab("Analysis"):
+                analysis_md = gr.Markdown(initial[23])
                 with gr.Row():
                     cond_cb = gr.CheckboxGroup(
-                        choices=conds, value=conds, label="Conditions"
+                        choices=[], value=[], label="Conditions"
                     )
                     base_dd = gr.Dropdown(
-                        choices=conds,
-                        value=conds[0] if conds else None,
-                        label="Baseline",
+                        choices=[], value=None, label="Baseline (required)"
                     )
                 compare_btn = gr.Button("Update comparison")
                 with gr.Row():
-                    iqm_plot = gr.Plot(value=iqm_fig)
-                    profile_plot = gr.Plot(value=prof_fig)
+                    iqm_fig = gr.Plot(value=initial[24])
+                    profile_fig = gr.Plot(value=initial[25])
                 with gr.Row():
-                    improve_plot = gr.Plot(value=imp_fig)
-                    strip_plot = gr.Plot(value=str_fig)
+                    improve_fig = gr.Plot(value=initial[26])
+                    strip_fig = gr.Plot(value=initial[27])
             with gr.Tab("RUNS"):
                 runs_df_ui = gr.Dataframe(
-                    value=runs_df,
+                    value=initial[28],
                     headers=list(RUN_COLUMNS),
                     interactive=False,
-                    label="All runs (click a row)",
+                    label="Runs in the study (click a row)",
                 )
-                run_summary = gr.Markdown("Select a run row to see its per-track maps.")
-                thumbs = gr.Plot(value=_empty_fig("select a run row"))
+                run_summary = gr.Markdown(initial[29])
+                thumbs = gr.Plot(value=initial[30])
 
-        track_outputs = [track_map, track_df_ui]
+        scope_inputs = [
+            study_dd, track_dd, sort_by, sort_dir, cond_cb, base_dd, conds_cbg,
+            seeds_cbg, run_dd, best_k_sl, subset_rd, top_k_sl, picked_dd,
+            model_track_dd, halt_k_sl, window_sl,
+        ]
+        scope_outputs = [
+            header, study_dd, models_scope, model_card, status_group, status_md,
+            status_table, top_df, iqm_plot, curve_plot, halt_plot, halt_md,
+            halt_k_sl, picked_dd, model_track_dd, top_k_sl,
+            track_dd, track_map, track_df_ui, best_plot, worst_plot,
+            cond_cb, base_dd, analysis_md, iqm_fig, profile_fig, improve_fig,
+            strip_fig, runs_df_ui, run_summary, thumbs, conds_cbg, seeds_cbg,
+            run_dd, best_k_sl, scope_md, summary_df_ui, scores_plot, bestk_df_ui,
+        ]
+        study_dd.change(_scope_outputs, scope_inputs, scope_outputs)
+        clear_study.click(_clear_study, scope_inputs, scope_outputs)
+        models_inputs = [top_k_sl, subset_rd, picked_dd, model_track_dd, halt_k_sl, window_sl]
+        models_outputs = [models_scope, model_card, top_df, iqm_plot, curve_plot,
+                          halt_plot, halt_md, halt_k_sl, status_group]
+        for control in (subset_rd, top_k_sl, picked_dd, model_track_dd, window_sl):
+            control.change(_render_models, models_inputs, models_outputs)
+        halt_k_sl.change(
+            _on_halt_k,
+            [halt_k_sl, subset_rd, picked_dd, model_track_dd, window_sl, top_k_sl],
+            models_outputs,
+        )
+        status_btn.click(_show_best_status, None, [status_group, status_md, status_table])
+        top_df.select(_on_top_select, None, [status_group, status_md, status_table])
+        cond_inputs = [conds_cbg, seeds_cbg, run_dd, best_k_sl]
+        cond_outputs = [scope_md, summary_df_ui, scores_plot, bestk_df_ui]
+        for control in cond_inputs:
+            control.change(_render_conditions, cond_inputs, cond_outputs)
+        clear_btn.click(_clear_selection, None, [conds_cbg, seeds_cbg, run_dd])
+        track_dd.change(_render_map, [track_dd], [track_map])
         track_inputs = [track_dd, sort_by, sort_dir]
-        track_dd.change(_render_track, track_inputs, track_outputs)
-        sort_by.change(_render_track, track_inputs, track_outputs)
-        sort_dir.change(_render_track, track_inputs, track_outputs)
+        track_dd.change(_render_track_table, track_inputs, [track_df_ui])
+        sort_by.change(_render_track_table, track_inputs, [track_df_ui])
+        sort_dir.change(_render_track_table, track_inputs, [track_df_ui])
         cmp_inputs = [cond_cb, base_dd]
-        cmp_outputs = [banner_md, iqm_plot, profile_plot, improve_plot, strip_plot]
-        compare_btn.click(_render_compare, cmp_inputs, cmp_outputs)
+        cmp_outputs = [analysis_md, iqm_fig, profile_fig, improve_fig, strip_fig]
+        compare_btn.click(_force_compare, cmp_inputs, cmp_outputs)
         cond_cb.change(_render_compare, cmp_inputs, cmp_outputs)
         base_dd.change(_render_compare, cmp_inputs, cmp_outputs)
         runs_df_ui.select(_on_run_select, None, [thumbs, run_summary])
-        refresh_btn.click(
-            _refresh,
-            [track_dd, sort_by, sort_dir, cond_cb, base_dd],
-            [
-                header,
-                track_dd,
-                track_map,
-                track_df_ui,
-                best_plot,
-                worst_plot,
-                cond_cb,
-                base_dd,
-                banner_md,
-                iqm_plot,
-                profile_plot,
-                improve_plot,
-                strip_plot,
-                runs_df_ui,
-                run_summary,
-                thumbs,
-            ],
-        )
+        refresh_btn.click(_refresh, scope_inputs, scope_outputs)
     return demo
 
 
@@ -1092,7 +3373,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         description="Gradio dashboard over DeepRacer eval runs."
     )
     parser.add_argument(
-        "--root", default="runs", help="runs directory scanned for eval_record.json"
+        "--root",
+        default="runs",
+        help="runs root scanned for studies (nothing is shown until a study is picked)",
     )
     parser.add_argument(
         "--port",
