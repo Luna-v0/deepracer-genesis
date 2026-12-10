@@ -62,15 +62,21 @@ Two separate paths:
 - spawn: fresh random waypoint every episode (`track.py:536-564`).
 
 **(B) Out-of-loop holdout** (produces the CV/HPO number) -
-`rsl_backend.py:546-586` -> `evaluator.py:514-569`, one fresh sim per track,
-and `build_single_track_sim` calls `strip_dr` **unconditionally**
-(`evaluator.py:504`), clearing `obs_dr` (where physics lives), `action_dr`,
-`obs_noise` and `random_direction`. It does not clear `random_start`, so spawns
-are still drawn fresh per episode.
+`rsl_backend.py:546-586` -> `evaluator.py:514-569`, one fresh sim per track.
+`build_single_track_sim` calls `strip_dr(spec, keep=spec.eval.keep_dr)`
+(`evaluator.py:514`): every DR slice is reset to nominal (`obs_dr`, where
+physics lives, `action_dr`, `obs_noise`, `random_direction`), then the catalogue
+knobs named in `EvalConfig.keep_dr` are written back at their spec values. With
+the empty default the holdout is all-nominal; a study whose condition IS a
+randomised knob names it (``keep_dr=("direction",)``) and the holdout keeps that
+knob active. `random_start` is spawn policy, not DR, so spawns are still drawn
+fresh per episode.
 
 `fold_objective` (`cv.py:458-490`) reads
 `record["holdout"][unit]["clean_completion_rate"]` - so **the objective is
-measured at nominal**, on held-out tracks, with random starts.
+measured under the spec's eval condition**: all-nominal by default, the study's
+own condition when `eval.keep_dr` names its knobs, on held-out tracks, with
+random starts.
 
 ### Defects found
 
@@ -78,10 +84,14 @@ measured at nominal**, on held-out tracks, with random starts.
    ablation builder sets it. The library's own docs measure the cost of not
    pairing: a 0.33x variance ratio when paired. `proposal.typ:108` claims a
    shared bank; the code does not deliver one.
-2. **No "set wide" evaluation.** `strip_dr` has no bypass, so a knob is never
-   active at evaluation. A treatment that only helps under randomisation is
-   scored where the treatment is absent (already known: `fulldr_hpo.py:226`
-   excludes `throttle_scale` for this reason).
+2. **No "set wide" evaluation — fixed 2026-12-10.** `strip_dr` used to have no
+   bypass, so a knob was never active at evaluation and a treatment that only
+   helps under randomisation was scored where the treatment was absent (already
+   known: `fulldr_hpo.py:226` excludes `throttle_scale` for this reason).
+   `EvalConfig.keep_dr` now keeps the named catalogue knobs active in the
+   holdout; it is hashed into the spec id and stamped into `eval_record.json`
+   as `eval_conditions.holdout`, so the condition a run evaluated under is
+   auditable.
 3. **The denominator is not fixed.** `evaluate_policy` autoresets
    (`evaluator.py:166`), so completed episodes >= num envs and grow with the
    halt rate. `eval_episodes` is accepted (`spec.py:737`) and **never read**.
@@ -141,8 +151,9 @@ if self.cfg["rand"]["randomize"]:
 1. `crn=True`, bank keyed on an **eval seed**, **per-env offset** so envs get
    distinct entries; physics draws included in the bank.
 2. Fixed episode count per env (`eval_episodes` wired up, not dead).
-3. Either a **wide-condition evaluation** (same knob active for every arm) or
-   reword the matrix claim to "nominal performance on held-out tracks".
+3. **Wide-condition evaluation** (`eval.keep_dr`): the same knob stays active
+   for every arm, so the matrix claim is scored under the study's condition,
+   not only at nominal.
 4. `run_distill` passing a bank instead of `crn_bank = None`.
 5. Physics per episode at evaluation via the flag above; armature documented as
    fixed per run.

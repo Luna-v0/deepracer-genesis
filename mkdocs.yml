@@ -153,4 +153,5 @@ nav:
       - 0003 Arclength lookahead: decisions/0003-arclength-lookahead.md
       - 0004 Run artifact retention: decisions/0004-run-artifact-retention.md
       - 0005 Control timing and latency: decisions/0005-control-timing-and-actuation-latency.md
+      - Evaluation protocol and physics DR: decisions/eval-protocol-and-physics-dr.md
   - Ecosystem: ecosystem.md
