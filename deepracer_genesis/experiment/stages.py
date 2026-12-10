@@ -972,7 +972,9 @@ class Evaluation(Stage):
             (empty = no holdout eval). Pass e.g. ``TrackDataset().holdout``.
         eval_num_envs: parallel envs per eval rollout.
         eval_episodes: episodes per eval (None derives from the rollout window).
-        charts: render eval charts (matplotlib optional extra).
+        charts: render eval figures — periodic/holdout trajectory images and
+            the run's ``charts/`` folder (matplotlib, optional extra). Output
+            only: off changes no record, metric or checkpoint.
         gui: open the interactive viewer during the out-of-loop holdout eval so
             you can watch the policy drive each real track (needs a display;
             keep eval_num_envs small).

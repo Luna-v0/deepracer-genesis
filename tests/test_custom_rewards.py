@@ -162,6 +162,16 @@ def test_empty_reward_params_keep_pre_p12_content_hashes():
             payload["action_dr"].pop(late, None)
     for key in ("telemetry_envs", "keep_checkpoints", "best_metric"):
         payload["eval"].pop(key)                     # ADR 0004: output-only
+    payload["eval"]["charts"] = True    # canonicalised: output-only, not identity
+    if not payload.get("crn"):
+        payload.pop("crn", None)
+        payload.pop("crn_episodes", None)
+    if not payload.get("objective"):
+        payload.pop("objective", None)
+    control = payload.get("control")
+    if (control is not None and control.get("steer") is None
+            and control.get("speed") is None):
+        payload.pop("control", None)
     manual = hashlib.sha1(
         json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
     assert _spec(reward_params={"t": 1}).id() == manual

@@ -718,7 +718,9 @@ class EvalConfig:
             single-track sim per track); empty = no holdout eval.
         eval_num_envs: parallel envs for each eval rollout.
         eval_episodes: episodes per eval (None = derive from the rollout window).
-        charts: whether to render eval charts (matplotlib, optional extra).
+        charts: whether to render eval figures — periodic/holdout trajectory
+            images and the run's ``charts/`` folder (matplotlib, optional
+            extra). Output only: False changes no record, metric or checkpoint.
         gui: open the interactive viewer during the out-of-loop holdout eval so
             you can watch the policy drive each real track (needs a display; use
             a small ``eval_num_envs``). Orthogonal to the obs renderer — the
@@ -848,6 +850,14 @@ class ExperimentSpec:
                 payload.pop("control", None)
         for key in _OUTPUT_ONLY_EVAL:        # retention knobs: never identity
             payload.get("eval", {}).pop(key, None)
+        if payload.get("eval") is not None:
+            # charts shape run output only, never training. Canonicalise the
+            # switch to its historical default (True) instead of popping it:
+            # pre-existing specs hashed WITH ``"charts": true``, so removing
+            # the key would change every old run-dir hash. Writing the default
+            # back keeps those hashes valid while making charts=False share
+            # its spec's identity -- a picture toggle must not retrain a cell.
+            payload["eval"]["charts"] = True
         if not payload.get("objective"):
             # unset = every pre-existing spec: absent from identity so those
             # configs keep their hashes and run directories

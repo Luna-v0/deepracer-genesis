@@ -341,7 +341,8 @@ def _writer_of(runner):
     return writer
 
 
-def _log_track_scalars(runner, record, run_dir: str, step: int) -> None:
+def _log_track_scalars(runner, record, run_dir: str, step: int,
+                       charts: bool = True) -> None:
     """Push the record's per-track ``track/<track>/<tag>`` scalars to TensorBoard.
 
     The dashboard charts ``track/<track>/`` groups, so the training loop must
@@ -352,6 +353,8 @@ def _log_track_scalars(runner, record, run_dir: str, step: int) -> None:
         record: The finished run's ``EvalRecord``.
         run_dir: The run directory (holds ``telemetry/holdout_<track>.parquet``).
         step: Global env-step the scalars belong to.
+        charts: Whether to also render the per-track trajectory images; False
+            keeps every scalar and skips only the matplotlib work.
     """
     writer = _writer_of(runner)
     if writer is None or not hasattr(writer, "add_scalar"):
@@ -359,7 +362,9 @@ def _log_track_scalars(runner, record, run_dir: str, step: int) -> None:
     try:
         from ..analysis.tbdash import log_run
         log_run(writer, record, run_name=record.variant or "run",
-                track_frames_dir=os.path.join(run_dir, "telemetry"), step=step)
+                track_frames_dir=(os.path.join(run_dir, "telemetry")
+                                  if charts else None),
+                step=step)
     except Exception as e:       # noqa: BLE001 - charts never kill a run
         print(f"[rsl] track scalars skipped ({type(e).__name__}: {e})")
 
@@ -576,10 +581,11 @@ def _holdout_eval(spec: ExperimentSpec, policy: Callable[[TensorDict], torch.Ten
                 scenarios_seed=(spec.seed if spec.crn else None),
                 scenario_episodes=spec.crn_episodes,
                 scenario_dir=run_dir)
-        for track in spec.eval.real_tracks:
-            _log_eval_figures(
-                runner, _telemetry_path(run_dir, f"holdout_{track}.parquet"),
-                frames, tag=f"Holdout/{track}")
+        if spec.eval.charts:
+            for track in spec.eval.real_tracks:
+                _log_eval_figures(
+                    runner, _telemetry_path(run_dir, f"holdout_{track}.parquet"),
+                    frames, tag=f"Holdout/{track}")
         return holdout
     except Exception as e:       # noqa: BLE001 - a lost holdout beats a lost run
         print(f"[rsl] holdout eval skipped ({type(e).__name__}: {e})")
@@ -739,7 +745,8 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
             metrics = _eval(sim, policy, telemetry=tel,
                             telemetry_envs=spec.eval.telemetry_envs,
                             scenarios=crn_bank)
-            _log_eval_figures(runner, tel, frames)
+            if spec.eval.charts:      # figures are output-only; off by launch
+                _log_eval_figures(runner, tel, frames)
             tracker.log_eval(frames, metrics)
             eval_history.append({"frames": frames, **metrics})
             keeper.observe(runner, frames, metrics)
@@ -759,7 +766,8 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     policy = runner.get_inference_policy(device=device)
     tel = _telemetry_path(run_dir, "final.parquet")
     metrics = _eval(sim, policy, telemetry=tel, scenarios=crn_bank)
-    _log_eval_figures(runner, tel, frames)
+    if spec.eval.charts:
+        _log_eval_figures(runner, tel, frames)
     keeper.observe(runner, frames, metrics)
     ckpt = os.path.join(run_dir, "model.pt")
     try:
@@ -786,7 +794,8 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
 
     # per-track scalars (track/<track>/...): the dashboard group only exists in
     # the event file if the training loop writes it
-    _log_track_scalars(runner, record, run_dir, step=frames)
+    _log_track_scalars(runner, record, run_dir, step=frames,
+                       charts=spec.eval.charts)
 
     tracker.log_final(record)
 
@@ -1002,7 +1011,8 @@ def run_distill(
             metrics = _eval(sim, policy, telemetry=tel,
                             telemetry_envs=spec.eval.telemetry_envs,
                             scenarios=crn_bank)
-            _log_eval_figures(runner, tel, frames)
+            if spec.eval.charts:      # figures are output-only; off by launch
+                _log_eval_figures(runner, tel, frames)
             tracker.log_eval(frames, metrics)
             eval_history.append({"frames": frames, **metrics})
             keeper.observe(runner, frames, metrics)
@@ -1022,7 +1032,8 @@ def run_distill(
     policy = runner.get_inference_policy(device=device)
     tel = _telemetry_path(run_dir, "final.parquet")
     metrics = _eval(sim, policy, telemetry=tel, scenarios=crn_bank)
-    _log_eval_figures(runner, tel, frames)
+    if spec.eval.charts:
+        _log_eval_figures(runner, tel, frames)
     keeper.observe(runner, frames, metrics)
     ckpt = os.path.join(run_dir, "model.pt")
     try:
