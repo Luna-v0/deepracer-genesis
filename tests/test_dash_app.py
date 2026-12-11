@@ -38,7 +38,7 @@ _CAMPAIGN = (("no_dr", 0.80), ("narrow_dr", 0.60), ("wide_dr", 0.40))
 _CAMPAIGN_SEEDS = (0, 1, 2)
 
 #: the tab labels in build order
-_TABS = ["MODELS", "CONDITIONS", "TRACKS", "Analysis", "RUNS"]
+_TABS = ["MODELS", "CONDITIONS", "TRACKS", "Analysis", "TRAIN vs EVAL", "RUNS"]
 
 
 @pytest.fixture()
@@ -1524,6 +1524,92 @@ def test_analysis_waits_for_a_baseline(campaign_tree):
     assert "Comparing 2 condition" in computed[0]
     assert isinstance(computed[1], go.Figure)
     assert computed[1].data  # IQM bars exist
+
+
+def test_train_vs_eval_payload_reads_both_sides(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "study", "cond", 0, 0.5, steps=1000, reward=1.0)
+    run_dir = os.path.join(root, "study", "cond", "seed_0")
+    _write_checkpoint(
+        run_dir, "eval_0000000400.parquet", {"train_a": (2, 4), "train_b": (1, 3)}
+    )
+    _write_checkpoint(
+        run_dir, "eval_0000000800.parquet", {"train_a": (1, 4), "train_b": (0, 3)}
+    )
+    _write_checkpoint(run_dir, "holdout_track_0.parquet", {"track_0": (2, 4)})
+    _write_checkpoint(run_dir, "holdout_track_1.parquet", {"track_1": (0, 3)})
+    ref = app.load_run(run_dir)
+
+    payload = app.train_vs_eval_payload(ref, "clean")
+
+    assert payload["run"] == "seed_0"
+    assert payload["steps"] == [1000]           # the record's only eval
+    assert payload["inloop_final"] == pytest.approx(0.5)
+    assert payload["final_step"] == 1000
+    holdout = {row["track"]: row["value"] for row in payload["holdout"]}
+    assert holdout == pytest.approx({"track_0": 0.5, "track_1": 1.0})
+    assert payload["holdout_mean"] == pytest.approx(0.75)
+    assert payload["gap"] == pytest.approx(-0.25)
+    train = {row["track"]: row["value"] for row in payload["train_tracks"]}
+    assert train == pytest.approx({"train_a": 0.75, "train_b": 1.0})
+
+
+def test_train_vs_eval_figures_and_table(tmp_path):
+    root = str(tmp_path / "runs")
+    _write_run(root, "study", "cond", 0, 0.5, steps=1000, reward=1.0)
+    run_dir = os.path.join(root, "study", "cond", "seed_0")
+    _write_checkpoint(run_dir, "eval_0000000800.parquet", {"train_a": (1, 4)})
+    _write_checkpoint(run_dir, "holdout_track_0.parquet", {"track_0": (2, 4)})
+    _write_checkpoint(run_dir, "holdout_track_1.parquet", {"track_1": (0, 4)})
+    payload = app.train_vs_eval_payload(app.load_run(run_dir))
+
+    curve = app.train_vs_eval_figure(payload)
+    gap_fig = app.train_eval_gap_figure(payload)
+    dist_fig = app.train_eval_distribution_figure(payload)
+
+    assert isinstance(curve, go.Figure) and isinstance(gap_fig, go.Figure)
+    assert next(t.name for t in curve.data) == "in-loop (training tracks)"
+    assert any("holdout" in t.name for t in curve.data)
+    assert len(gap_fig.data) == 1       # one bar per holdout track
+    assert len(dist_fig.data) == 2      # training ECDF and holdout ECDF
+    rows = app.train_eval_rows(payload)
+    assert [row[0] for row in rows] == ["track_0", "track_1"]  # worst first
+    assert rows[0][2] == pytest.approx(0.5)
+    assert rows[0][4] == pytest.approx(0.0)   # 0.5 in-loop minus 0.5 holdout
+    assert rows[1][4] == pytest.approx(-0.5)
+    assert "gap" in app.train_eval_markdown(payload)
+
+
+def test_train_vs_eval_without_a_record(tmp_path):
+    run_dir = os.path.join(str(tmp_path / "runs"), "study", "cond", "seed_0")
+    os.makedirs(run_dir)
+    open(os.path.join(run_dir, "model.pt"), "w").close()
+    ref = app.list_runs(str(tmp_path / "runs"))[0]
+
+    payload = app.train_vs_eval_payload(ref)
+
+    assert payload["has_record"] is False
+    assert payload["steps"] == []
+    assert "no periodic eval history" in app.train_vs_eval_figure(
+        payload
+    ).layout.annotations[0].text
+    assert "wrote no eval record" in app.train_eval_markdown(payload)
+
+
+def test_train_vs_eval_tab_is_wired(campaign_tree):
+    demo = app.build_app(campaign_tree)
+    out = _scope_out(demo, "reactive")
+    choices = out[45]["choices"]
+    assert ("no_dr · seed 0", "reactive/no_dr/seed_0") in choices
+
+    render = _handler(demo, "_render_train_eval")
+    curve, gap_fig, dist_fig, rows, caption = render("reactive/no_dr/seed_0", "clean")
+    assert isinstance(curve, go.Figure) and isinstance(gap_fig, go.Figure)
+    assert isinstance(dist_fig, go.Figure)
+    assert len(rows) == 2
+    assert "no_dr/seed_0" in caption
+    empty = render(None, "clean")
+    assert "Pick a run" in empty[4]
 
 
 def test_server_serves_the_models_view(campaign_tree):

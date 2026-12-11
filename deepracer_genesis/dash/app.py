@@ -14,9 +14,12 @@ DR condition their path encodes, best-k per condition, per-condition summary),
 TRACKS (per-track map, leaderboard, best/worst cards), Analysis (rliable IQM /
 performance profile / probability of improvement / per-track strip, computed
 only after a baseline is picked, with the normalisation state stated once and
-quietly) and RUNS (run table with per-track thumbnails on row select). Reuses
-the scoring/telemetry primitives of ``analysis.tbdash`` and the route geometry
-of ``analysis.trackplots``; figures are plotly so they render in Colab.
+quietly), TRAIN vs EVAL (one run's in-loop curve through training against its
+holdout at the final checkpoint, the per-track gap, and the two per-track
+distributions) and RUNS (run table with per-track thumbnails on row select).
+Reuses the scoring/telemetry primitives of ``analysis.tbdash`` and the route
+geometry of ``analysis.trackplots``; figures are plotly so they render in
+Colab.
 
 Everything is scoped to the selected study and the cached index built at scan
 time, so a campaign of thousands of runs stays interactive: one scan, no
@@ -1419,6 +1422,379 @@ def learning_curve_figure(series: Sequence[dict], track: str | None, window: int
         margin={"l": 20, "r": 20, "t": 60, "b": 20},
     )
     return fig
+
+
+#: metric label -> (record key, per-track key the holdout readers produce)
+TRAIN_EVAL_METRICS: dict[str, tuple[str, str]] = {
+    "clean": ("clean_completion_rate", "clean"),
+    "completion": ("completion_rate", "completion"),
+}
+
+#: columns of the TRAIN vs EVAL per-track table, in display order
+TRAIN_EVAL_COLUMNS = ("track", "episodes", "holdout", "in-loop", "gap")
+
+#: colours of the two populations on every TRAIN vs EVAL figure
+TRAIN_COLOR = "#1f77b4"
+EVAL_COLOR = "#d17b2a"
+
+
+def train_vs_eval_payload(ref: RunRef, metric: str = "clean") -> dict:
+    """One run's in-loop and holdout scores, per checkpoint and per track.
+
+    The in-loop side is read from the record's own eval history (run-level,
+    every periodic eval plus the final one); the holdout side only exists at
+    the final checkpoint, because that is when the evaluator runs it.
+
+    Args:
+        ref: The run to read.
+        metric: ``"clean"`` (clean-lap completion) or ``"completion"``.
+
+    Returns:
+        Dict with ``run``, ``metric``, ``steps``/``inloop`` (per checkpoint),
+        ``final_step``, ``inloop_final`` (same checkpoint as the holdout),
+        ``holdout`` rows (``track``, ``episodes``, ``value``, ``clean``,
+        ``completion``), ``holdout_mean``, ``train_tracks`` (in-loop per
+        training track at its last checkpoint) and ``gap``.
+    """
+    record_key, track_key = TRAIN_EVAL_METRICS.get(metric, TRAIN_EVAL_METRICS["clean"])
+    data = tbdash._as_dict(ref.record)
+    steps: list[int] = []
+    inloop: list[float] = []
+    for entry in data["eval_history"]:
+        frames = entry.get("frames")
+        value = tbdash._finite_float(entry.get(record_key))
+        if frames is None or value is None:
+            continue
+        steps.append(int(frames))
+        inloop.append(value)
+    final_step = _record_step(ref)
+    final_value = tbdash._finite_float(data["metrics"].get(record_key))
+    if final_value is None and inloop:
+        # a record whose last eval only lives in the history is still comparable
+        final_value, final_step = inloop[-1], steps[-1]
+    if final_value is not None and steps and final_step == steps[-1]:
+        # the final eval re-measures the same checkpoint; it is the headline number
+        inloop[-1] = final_value
+    elif final_value is not None and (not steps or final_step > steps[-1]):
+        steps.append(final_step)
+        inloop.append(final_value)
+    holdout: list[dict] = []
+    for row in holdout_outcomes(ref):
+        holdout.append(
+            {
+                "track": row["track"],
+                "episodes": int(row["episodes"]),
+                "value": tbdash._finite_float(row[track_key]),
+                "clean": row["clean"],
+                "completion": row["completion"],
+            }
+        )
+    if not holdout:
+        for track, entry in sorted(data["holdout"].items()):
+            holdout.append(
+                {
+                    "track": track,
+                    "episodes": int(entry.get("episodes", 0) or 0),
+                    "value": tbdash._finite_float(entry.get(record_key)),
+                    "clean": tbdash._finite_float(entry.get("clean_completion_rate")),
+                    "completion": tbdash._finite_float(entry.get("completion_rate")),
+                }
+            )
+    holdout_tracks = {row["track"] for row in holdout}
+    train_tracks: list[dict] = []
+    for track, rows in track_checkpoint_rows(ref).items():
+        if track in holdout_tracks or not rows:
+            continue
+        last = rows[-1]
+        value = tbdash._finite_float(last.get(track_key))
+        if value is None:
+            continue
+        train_tracks.append(
+            {
+                "track": track,
+                "episodes": int(last.get("episodes", 0) or 0),
+                "step": int(last.get("step", 0) or 0),
+                "value": value,
+                "clean": last.get("clean"),
+                "completion": last.get("completion"),
+            }
+        )
+    train_tracks.sort(key=lambda row: row["value"], reverse=True)
+    values = [row["value"] for row in holdout if row["value"] is not None]
+    holdout_mean = float(np.mean(values)) if values else float("nan")
+    gap = (
+        float(final_value - holdout_mean)
+        if final_value is not None and values
+        else float("nan")
+    )
+    return {
+        "run": ref.name,
+        "short": ref.name.rsplit("/", 1)[-1],
+        "metric": record_key,
+        "steps": steps,
+        "inloop": inloop,
+        "final_step": final_step,
+        "inloop_final": final_value,
+        "holdout": holdout,
+        "holdout_mean": holdout_mean,
+        "train_tracks": train_tracks,
+        "gap": gap,
+        "has_record": ref.has_record,
+    }
+
+
+def train_vs_eval_figure(payload: dict) -> go.Figure:
+    """In-loop clean completion through training, against the holdout level.
+
+    Args:
+        payload: A :func:`train_vs_eval_payload` result.
+
+    Returns:
+        The plotly figure; a message figure when the run recorded nothing.
+    """
+    if not payload["steps"]:
+        return _empty_fig(f"{payload['run']} recorded no periodic eval history")
+    clean = payload["metric"] == "clean_completion_rate"
+    label = "clean completion" if clean else "completion"
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=payload["steps"],
+            y=payload["inloop"],
+            mode="lines+markers",
+            name="in-loop (training tracks)",
+            line={"color": TRAIN_COLOR, "width": 2},
+            marker={"size": 5},
+        )
+    )
+    mean = payload["holdout_mean"]
+    if math.isfinite(mean):
+        fig.add_trace(
+            go.Scatter(
+                x=[payload["steps"][0], payload["steps"][-1]],
+                y=[mean, mean],
+                mode="lines",
+                name="holdout mean (12 unseen tracks)",
+                line={"color": EVAL_COLOR, "width": 2, "dash": "dash"},
+                hovertemplate="holdout %{y:.3f}<extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[payload["final_step"]],
+                y=[mean],
+                mode="markers",
+                name="holdout at the final checkpoint",
+                marker={"size": 12, "symbol": "diamond", "color": EVAL_COLOR},
+            )
+        )
+    fig.add_vline(
+        x=payload["final_step"], line_dash="dot", line_color="#999999", line_width=1
+    )
+    gap = payload["gap"]
+    note = (
+        f" · gap {gap:+.3f} (in-loop minus holdout)" if math.isfinite(gap) else ""
+    )
+    fig.update_layout(
+        title=(
+            f"{payload.get('short') or payload['run']} — in-loop vs holdout {label}"
+            f"<br><sup>the holdout is evaluated once, at the final checkpoint"
+            f"{note}</sup>"
+        ),
+        xaxis_title="env steps",
+        yaxis_title=label,
+        yaxis_range=[-0.02, 1.02],
+        height=380,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 70, "b": 20},
+    )
+    return fig
+
+
+def train_eval_gap_figure(payload: dict) -> go.Figure:
+    """Per-track gap: the in-loop score minus each holdout track's score.
+
+    Args:
+        payload: A :func:`train_vs_eval_payload` result.
+
+    Returns:
+        Horizontal bars, worst-served track at the bottom; a message figure
+        when the run has no holdout or no in-loop number.
+    """
+    inloop = payload["inloop_final"]
+    hold = [row for row in payload["holdout"] if row["value"] is not None]
+    if inloop is None or not hold:
+        return _empty_fig(
+            f"{payload['run']} has no in-loop/holdout pair to difference"
+        )
+    rows = sorted(hold, key=lambda row: inloop - row["value"], reverse=True)
+    gaps = [inloop - row["value"] for row in rows]
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=gaps,
+            y=[row["track"] for row in rows],
+            orientation="h",
+            marker={"color": ["#b2182b" if g >= 0 else "#2166ac" for g in gaps]},
+            text=[f"{g:+.3f}" for g in gaps],
+            textposition="outside",
+            cliponaxis=False,
+            customdata=[[row["value"], row["episodes"]] for row in rows],
+            hovertemplate=(
+                "%{y}<br>gap %{x:+.3f} · holdout %{customdata[0]:.3f} · "
+                "%{customdata[1]} eps<extra></extra>"
+            ),
+            showlegend=False,
+        )
+    )
+    fig.add_vline(x=0, line_color="#666666", line_width=1)
+    span = max(abs(min(gaps)), abs(max(gaps)), 0.05)
+    fig.update_xaxes(
+        title_text="in-loop minus holdout clean completion",
+        range=[min(min(gaps) - 0.18 * span, -0.02), max(max(gaps) + 0.18 * span, 0.02)],
+    )
+    fig.update_yaxes(automargin=True)
+    fig.update_layout(
+        title=(
+            f"{payload.get('short') or payload['run']} — per-track gap"
+            f"<br><sup>in-loop {inloop:.3f} minus each unseen track's score: red "
+            "= the run looks better in training than there</sup>"
+        ),
+        height=max(360, 26 * len(rows) + 150),
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 40, "t": 70, "b": 40},
+    )
+    return fig
+
+
+def train_eval_distribution_figure(payload: dict) -> go.Figure:
+    """ECDF of clean completion: training tracks against holdout tracks.
+
+    Args:
+        payload: A :func:`train_vs_eval_payload` result.
+
+    Returns:
+        Two step traces; a message figure when nothing was scored.
+    """
+    train = sorted(
+        row["value"] for row in payload["train_tracks"] if row["value"] is not None
+    )
+    hold = sorted(
+        row["value"] for row in payload["holdout"] if row["value"] is not None
+    )
+    if not train and not hold:
+        return _empty_fig(f"{payload['run']} has no per-track outcome to draw")
+    fig = go.Figure()
+    for values, colour, name in (
+        (train, TRAIN_COLOR, f"training tracks, in-loop (n={len(train)})"),
+        (hold, EVAL_COLOR, f"holdout tracks (n={len(hold)})"),
+    ):
+        if not values:
+            continue
+        xs = [0.0, *values, 1.0]
+        ys = [0.0, *[(i + 1) / len(values) for i in range(len(values))], 1.0]
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="lines",
+                line={"color": colour, "width": 2, "shape": "hv"},
+                name=name,
+                hovertemplate="clean %{x:.3f} · %{y:.0%} of tracks<extra></extra>",
+            )
+        )
+    fig.update_xaxes(title_text="clean completion", range=[-0.02, 1.02])
+    fig.update_yaxes(title_text="share of tracks at or below", range=[-0.02, 1.02])
+    fig.update_layout(
+        title=(
+            f"{payload.get('short') or payload['run']} — where the mass sits"
+            "<br><sup>a holdout curve to the left of the training one is the "
+            "generalisation gap</sup>"
+        ),
+        height=380,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 70, "b": 70},
+        legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0},
+    )
+    return fig
+
+
+def train_eval_rows(payload: dict) -> list[list]:
+    """The per-track holdout table: episodes, holdout value, in-loop, gap.
+
+    Args:
+        payload: A :func:`train_vs_eval_payload` result.
+
+    Returns:
+        One row per holdout track, worst holdout first.
+    """
+    inloop = payload["inloop_final"]
+    rows = []
+    for row in sorted(
+        payload["holdout"], key=lambda r: (r["value"] is None, r["value"] or 0.0)
+    ):
+        gap = (
+            inloop - row["value"]
+            if inloop is not None and row["value"] is not None
+            else None
+        )
+        rows.append(
+            [
+                row["track"],
+                row["episodes"],
+                _round(row["value"]),
+                _round(inloop),
+                _round(gap),
+            ]
+        )
+    return rows
+
+
+def _round(value: float | None, digits: int = 3) -> float | None:
+    """Round a rate for display, keeping None distinguishable from zero."""
+    if value is None or not math.isfinite(value):
+        return None
+    return round(float(value), digits)
+
+
+def train_eval_markdown(payload: dict) -> str:
+    """One sentence per number the TRAIN vs EVAL tab shows.
+
+    Args:
+        payload: A :func:`train_vs_eval_payload` result.
+
+    Returns:
+        Markdown block naming the run, the two means, the gap and the track
+        that loses the most in evaluation.
+    """
+    if not payload["has_record"]:
+        return f"**`{payload['run']}`** trained but wrote no eval record."
+    inloop = payload["inloop_final"]
+    mean = payload["holdout_mean"]
+    parts = [f"**`{payload['run']}`**"]
+    if inloop is not None:
+        parts.append(f"in-loop **{inloop:.3f}**")
+    if math.isfinite(mean):
+        parts.append(f"holdout mean **{mean:.3f}**")
+    else:
+        parts.append("holdout mean **n/a**")
+    if math.isfinite(payload["gap"]):
+        parts.append(f"gap **{payload['gap']:+.3f}**")
+    worst = [
+        row
+        for row in payload["holdout"]
+        if row["value"] is not None and inloop is not None
+    ]
+    if worst:
+        low = min(worst, key=lambda row: row["value"])
+        parts.append(
+            f"worst holdout track **{low['track']}** ({low['value']:.3f}, "
+            f"gap {inloop - low['value']:+.3f})"
+        )
+    parts.append(
+        f"{len(payload['train_tracks'])} training tracks read at their last checkpoint"
+    )
+    return " · ".join(parts)
 
 
 def _halt_sources(ref: RunRef, track: str | None = None) -> list[str]:
@@ -4612,6 +4988,7 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             panels["trajectory"],
             panels["holdout"],
             panels["caption"],
+            gr.update(choices=run_choices(state["index"]), value=None),
         )
 
     def _refresh(
@@ -4625,6 +5002,36 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             study, track, sort_by, sort_dir, methods, baseline, conditions, seeds,
             names, best_k, subset, top_k, picked, model_track, halt_k, window,
             panel_run, traj_track, traj_ckpt, traj_k,
+        )
+
+    def _render_train_eval(name, metric):
+        """TRAIN vs EVAL: one run's in-loop curve against its holdout.
+
+        Args:
+            name: Run name in the current study (the dropdown's value).
+            metric: ``"clean"`` or ``"completion"``.
+
+        Returns:
+            The curve figure, the per-track figure, the per-track table rows
+            and the caption, in that order.
+        """
+        ref = state["by_name"].get(name or "")
+        if ref is None:
+            empty = _empty_fig("pick a run")
+            return (
+                empty,
+                empty,
+                empty,
+                [],
+                "**Pick a run.** The list fills once a study is picked on MODELS.",
+            )
+        payload = train_vs_eval_payload(ref, metric or "clean")
+        return (
+            train_vs_eval_figure(payload),
+            train_eval_gap_figure(payload),
+            train_eval_distribution_figure(payload),
+            train_eval_rows(payload),
+            train_eval_markdown(payload),
         )
 
     def _status_outputs(name: str | None):
@@ -4876,6 +5283,41 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                 with gr.Row():
                     improve_fig = gr.Plot(value=initial[26])
                     strip_fig = gr.Plot(value=initial[27])
+            with gr.Tab("TRAIN vs EVAL"):
+                with gr.Row():
+                    tv_run_dd = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        label="Run (in the study picked on MODELS)",
+                        info="the tab reads this run's eval history and holdout telemetry",
+                        scale=4,
+                    )
+                    tv_metric_rd = gr.Radio(
+                        choices=[("clean completion", "clean"),
+                                 ("completion (halts allowed)", "completion")],
+                        value="clean",
+                        label="Metric",
+                        scale=2,
+                    )
+                gr.Markdown(
+                    "#### In-loop through training, holdout at the end\n"
+                    "The two series answer one question: does the score the run "
+                    "was tracked on in training survive on the twelve unseen "
+                    "tracks? The holdout is evaluated once, at the final "
+                    "checkpoint — that is when the trainer runs it, so a "
+                    "per-checkpoint holdout curve does not exist."
+                )
+                tv_curve_plot = gr.Plot(value=_empty_fig("pick a run"))
+                tv_gap_plot = gr.Plot(value=_empty_fig("pick a run"))
+                tv_dist_plot = gr.Plot(value=_empty_fig("pick a run"))
+                tv_md = gr.Markdown(
+                    "**Nothing selected.** Pick a study on MODELS, then a run here."
+                )
+                tv_table = gr.Dataframe(
+                    headers=list(TRAIN_EVAL_COLUMNS),
+                    interactive=False,
+                    label="Per holdout track: episodes, holdout score, in-loop, gap",
+                )
             with gr.Tab("RUNS"):
                 runs_df_ui = gr.Dataframe(
                     value=initial[28],
@@ -4901,7 +5343,7 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             strip_fig, runs_df_ui, run_summary, thumbs, conds_cbg, seeds_cbg,
             run_dd, best_k_sl, scope_md, summary_df_ui, scores_plot, bestk_df_ui,
             panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_plot, holdout_plot,
-            panels_md,
+            panels_md, tv_run_dd,
         ]
         panel_outputs = [panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_plot,
                          holdout_plot, panels_md]
@@ -4943,6 +5385,10 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         cond_cb.change(_render_compare, cmp_inputs, cmp_outputs)
         base_dd.change(_render_compare, cmp_inputs, cmp_outputs)
         runs_df_ui.select(_on_run_select, None, [thumbs, run_summary])
+        tv_inputs = [tv_run_dd, tv_metric_rd]
+        tv_outputs = [tv_curve_plot, tv_gap_plot, tv_dist_plot, tv_table, tv_md]
+        for control in tv_inputs:
+            control.change(_render_train_eval, tv_inputs, tv_outputs)
         refresh_btn.click(_refresh, scope_inputs, scope_outputs)
     return demo
 
