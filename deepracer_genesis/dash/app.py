@@ -43,6 +43,7 @@ import gradio as gr
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.colors import sample_colorscale
 from plotly.subplots import make_subplots
 
 from ..analysis import stats, tbdash, telemetry, trackplots
@@ -67,6 +68,21 @@ DEFAULT_HALT_SAMPLE = 50
 
 #: runs drawn on the combined per-track map; each one reads a telemetry parquet
 MAP_RUN_LIMIT = 24
+
+#: runs drawn when every checkpoint is overlaid (one parquet read per checkpoint)
+STEP_RUN_LIMIT = 8
+
+#: sequential colour scale encoding eval step, oldest (low) to newest (high)
+STEP_COLORSCALE = "Viridis"
+
+#: trajectory-checkpoint sentinel meaning "every checkpoint, coloured by step"
+TRAJ_ALL = "all"
+
+#: trajectory-checkpoint sentinel meaning "the run's latest checkpoint"
+TRAJ_LATEST = "latest"
+
+#: episodes drawn per panel of the best/worst-checkpoint comparison
+CHECKPOINT_DRAW_EPISODES = 8
 
 #: models drawn on the MODELS learning curve (each may read its eval parquets)
 CURVE_RUN_LIMIT = 25
@@ -160,6 +176,23 @@ _TRAJ_COLUMNS = (
 
 #: telemetry columns the holdout panel reads (a projected read)
 _HOLDOUT_COLUMNS = (
+    "track",
+    "env",
+    "episode",
+    "step",
+    "x",
+    "y",
+    "speed",
+    "progress_delta",
+    "track_len",
+    "dt",
+    "done",
+    "off_track",
+    "term_reason",
+)
+
+#: telemetry columns one checkpoint read needs: drawable poses plus outcome counts
+_CHECKPOINT_COLUMNS = (
     "track",
     "env",
     "episode",
@@ -720,11 +753,6 @@ def run_choices(rows: Sequence[RunRow]) -> list[tuple[str, str]]:
         seen.add(label)
         out.append((label, row.name))
     return out
-
-
-def _records_map(runs: Sequence[RunRef]) -> dict[str, EvalRecord | dict]:
-    """Run name -> record mapping, the shape tbdash's helpers expect."""
-    return {ref.name: ref.record for ref in runs}
 
 
 def study_rows(index: Sequence[RunRow]) -> list[dict]:
@@ -1958,8 +1986,29 @@ def _run_frames(ref: RunRef, track: str) -> pd.DataFrame | None:
     return df[df["track"] == track] if "track" in df.columns else df
 
 
-def _trajectory_trace(d: pd.DataFrame, color: str, name: str) -> go.Scatter | None:
-    """One run's episode polylines as a single plotly line trace."""
+def _trajectory_trace(
+    d: pd.DataFrame,
+    color: str,
+    name: str,
+    *,
+    hovertemplate: str | None = None,
+    dash: str = "solid",
+    width: float = 1.3,
+) -> go.Scatter | None:
+    """One run's episode polylines as a single plotly line trace.
+
+    Args:
+        d: Telemetry rows of one run on one track.
+        color: Line colour.
+        name: Trace name (the legend entry, and the hover text when no
+            ``hovertemplate`` is given).
+        hovertemplate: Optional hover template naming the eval step.
+        dash: Line dash pattern (a per-run key when colour encodes time).
+        width: Line width.
+
+    Returns:
+        The line trace, or None when the table has no drawable episode.
+    """
     try:
         segments = [
             s for s, _ in trackplots._episode_segments(d, "speed", tbdash._MAX_EPISODES)
@@ -1974,34 +2023,54 @@ def _trajectory_trace(d: pd.DataFrame, color: str, name: str) -> go.Scatter | No
         pts = seg.reshape(-1, 2)
         xs.extend(pts[:, 0].tolist() + [None])
         ys.extend(pts[:, 1].tolist() + [None])
-    return go.Scatter(
+    trace = go.Scatter(
         x=xs,
         y=ys,
         mode="lines",
-        line={"color": color, "width": 1.3},
+        line={"color": color, "width": width, "dash": dash},
         name=name,
         legendgroup=name,
-        hoverinfo="name",
     )
+    if hovertemplate is None:
+        trace.hoverinfo = "name"
+    else:
+        trace.hovertemplate = hovertemplate
+    return trace
 
 
-def _halt_trace(d: pd.DataFrame, color: str, name: str) -> go.Scatter | None:
-    """Off-track exit points (trackplots._crash_positions) as X markers."""
+def _halt_trace(
+    d: pd.DataFrame, color: str, name: str, *, hovertemplate: str | None = None
+) -> go.Scatter | None:
+    """Off-track exit points (trackplots._crash_positions) as X markers.
+
+    Args:
+        d: Telemetry rows of one run on one track.
+        color: Marker colour.
+        name: Trace name; also the hover text when no ``hovertemplate`` is given.
+        hovertemplate: Optional hover template naming the eval step.
+
+    Returns:
+        The marker trace, or None when the table recorded no off-track exit.
+    """
     try:
         pts = trackplots._crash_positions(d)
     except KeyError:
         return None
     if not len(pts):
         return None
-    return go.Scatter(
+    trace = go.Scatter(
         x=pts[:, 0],
         y=pts[:, 1],
         mode="markers",
         marker={"symbol": "x", "size": 7, "color": color, "line": {"width": 1.5}},
         name=f"{name} halts",
         showlegend=False,
-        hoverinfo="name",
     )
+    if hovertemplate is None:
+        trace.hoverinfo = "name"
+    else:
+        trace.hovertemplate = hovertemplate
+    return trace
 
 
 def _empty_fig(message: str) -> go.Figure:
@@ -2037,6 +2106,73 @@ def _map_layout(fig: go.Figure, title: str, height: int = 560) -> go.Figure:
     return fig
 
 
+def step_colors(steps: Sequence[int]) -> tuple[list[str], int, int]:
+    """Sequential colours for eval steps, plus the step range they span.
+
+    Args:
+        steps: Eval steps to colour, one per value in draw order.
+
+    Returns:
+        ``(colors, lo, hi)`` — one plotly colour per step, sampled from
+        :data:`STEP_COLORSCALE` at that step's position between ``lo`` and
+        ``hi`` (a single distinct step sits at the low end).
+    """
+    values = [int(step) for step in steps]
+    if not values:
+        return [], 0, 0
+    lo, hi = min(values), max(values)
+    span = hi - lo
+    positions = [0.0 if span == 0 else (value - lo) / span for value in values]
+    return list(sample_colorscale(STEP_COLORSCALE, positions)), lo, hi
+
+
+def _step_colorbar(lo: int, hi: int) -> go.Scatter:
+    """An invisible trace whose only job is drawing the eval-step colourbar."""
+    return go.Scatter(
+        x=[None],
+        y=[None],
+        mode="markers",
+        marker={
+            "color": [lo, hi],
+            "colorscale": STEP_COLORSCALE,
+            "cmin": lo,
+            "cmax": hi,
+            "showscale": True,
+            "colorbar": {
+                "title": {"text": "eval step"},
+                "thickness": 12,
+                "len": 0.6,
+                "tickformat": ",d",
+            },
+        },
+        name="eval step",
+        showlegend=False,
+        hoverinfo="skip",
+        meta={"kind": "colorbar"},
+    )
+
+
+def _checkpoint_mode(value: str | int | None) -> tuple[str, int | None]:
+    """Normalise a checkpoint-control value to ``("latest"|"all"|"step", step)``.
+
+    Args:
+        value: A control value: ``"latest"``, ``"all"``, an eval step as a
+            string or int, or None for the default.
+
+    Returns:
+        The mode and, for ``"step"``, the eval step it names.
+    """
+    text = str(value).strip().lower() if value is not None else TRAJ_LATEST
+    if text == TRAJ_ALL:
+        return TRAJ_ALL, None
+    if text in ("", "none", TRAJ_LATEST):
+        return TRAJ_LATEST, None
+    try:
+        return "step", int(text)
+    except ValueError:
+        return TRAJ_LATEST, None
+
+
 def _best_on_track(runs: Sequence[RunRef], track: str, limit: int) -> list[RunRef]:
     """The ``limit`` runs scoring best on ``track`` (unscored runs last)."""
 
@@ -2048,16 +2184,26 @@ def _best_on_track(runs: Sequence[RunRef], track: str, limit: int) -> list[RunRe
 
 
 def track_map_figure(
-    runs: Sequence[RunRef], track: str, limit: int | None = None
+    runs: Sequence[RunRef],
+    track: str,
+    limit: int | None = None,
+    checkpoints: str | int = TRAJ_LATEST,
 ) -> go.Figure:
-    """Combined per-track map: outline, one colored path per run, halt Xs.
+    """Combined per-track map with eval time carried by colour.
+
+    One path per run at its latest checkpoint by default; ``checkpoints="all"``
+    draws every checkpoint and colours the paths by eval step (oldest to
+    newest, with a colourbar, dashes keying the run); an int draws that eval
+    step for every run that recorded it.
 
     Args:
-        runs: Runs to overlay (sorted by name for stable colors).
+        runs: Runs to overlay (sorted by name for stable colours).
         track: Evaluation track name.
         limit: Draw at most this many runs, best on ``track`` first; None
-            draws every run. The dashboard passes :data:`MAP_RUN_LIMIT`, since
-            each drawn run reads one telemetry parquet.
+            draws every run. ``"all"`` uses :data:`STEP_RUN_LIMIT`, since each
+            drawn checkpoint reads one telemetry parquet.
+        checkpoints: ``"latest"`` (default), ``"all"``, or an eval step to
+            draw for every run.
 
     Returns:
         The plotly figure; annotations explain a missing route or missing
@@ -2070,27 +2216,65 @@ def track_map_figure(
     for trace in _outline_traces(route):
         fig.add_trace(trace)
     fig.add_trace(_start_trace(route))
+    mode, wanted = _checkpoint_mode(checkpoints)
     refs = list(runs)
     note = ""
-    if limit is not None and len(refs) > limit:
-        refs = _best_on_track(refs, track, limit)
-        note = f" — best {limit} of {len(runs):,}"
-    drawn = 0
-    for i, ref in enumerate(sorted(refs, key=lambda r: r.name)):
-        d = _run_frames(ref, track)
-        if d is None:
-            continue
-        color = _color(i)
-        line = _trajectory_trace(d, color, ref.name)
+    cap = STEP_RUN_LIMIT if mode == TRAJ_ALL else limit
+    if cap is not None and len(refs) > cap:
+        refs = _best_on_track(refs, track, cap)
+        scored = any(
+            math.isfinite(
+                tbdash._track_score(tbdash._as_dict(ref.record)["holdout"].get(track) or {})
+            )
+            for ref in runs
+        )
+        note = f" — {'best' if scored else 'first'} {cap} of {len(runs):,}"
+    refs = sorted(refs, key=lambda r: r.name)
+    drawn: list[tuple[RunRef, dict]] = []
+    for ref in refs:
+        entries = track_step_frames(ref, track)
+        if mode == "step":
+            entries = [entry for entry in entries if entry["step"] == wanted]
+        elif mode == TRAJ_LATEST:
+            entries = entries[-1:]
+        drawn.extend((ref, entry) for entry in entries)
+    dashes = ("solid", "dash", "dot", "dashdot", "longdash", "longdashdot")
+    run_index = {name: i for i, name in enumerate(sorted({r.name for r, _ in drawn}))}
+    ref_index = {ref.name: i for i, ref in enumerate(refs)}
+    colors: list[str] = []
+    lo = hi = 0
+    if mode == TRAJ_ALL:
+        drawn.sort(key=lambda pair: (pair[1]["step"], pair[0].name))
+        colors, lo, hi = step_colors([entry["step"] for _, entry in drawn])
+    else:
+        colors = [_color(ref_index[ref.name]) for ref, _ in drawn]
+    for (ref, entry), color in zip(drawn, colors):
+        label = f"{ref.name} · {entry['label']}"
+        hover = f"{label}<extra></extra>"
+        line = _trajectory_trace(
+            entry["frames"],
+            color,
+            label,
+            hovertemplate=hover,
+            dash=(
+                dashes[run_index[ref.name] % len(dashes)]
+                if mode == TRAJ_ALL
+                else "solid"
+            ),
+            width=1.2,
+        )
         if line is not None:
+            line.meta = {"kind": "path", "run": ref.name, "step": entry["step"]}
             fig.add_trace(line)
-            drawn += 1
-        halts = _halt_trace(d, color, ref.name)
+        halts = _halt_trace(entry["frames"], color, label, hovertemplate=hover)
         if halts is not None:
+            halts.meta = {"kind": "halts", "run": ref.name, "step": entry["step"]}
             fig.add_trace(halts)
+    if mode == TRAJ_ALL and len({entry["step"] for _, entry in drawn}) > 1:
+        fig.add_trace(_step_colorbar(lo, hi))
     if not drawn:
         fig.add_annotation(
-            text="no telemetry for this track",
+            text="no telemetry for this track at the chosen checkpoint",
             showarrow=False,
             xref="paper",
             yref="paper",
@@ -2098,70 +2282,280 @@ def track_map_figure(
             y=0.05,
             font={"size": 12, "color": "gray"},
         )
-    return _map_layout(
-        fig,
-        f"{track} — trajectories{note} (X = start/finish, × = off-track exit)",
-    )
-
-
-def _card_figure(row: dict, label: str) -> go.Figure:
-    """Best/worst track mini-card: outline, direction arrows, score title."""
-    track = row["track"]
-    route = _route_or_none(track)
-    if route is None:
-        return _empty_fig(f"{label} — {track} (no route)")
-    fig = go.Figure()
-    for trace in _outline_traces(route):
-        fig.add_trace(trace)
-    center = route[:, 0:2]
-    direction = np.roll(center, -1, axis=0) - center
-    length = 0.05 * float(np.ptp(center, axis=0).max())
-    norms = np.linalg.norm(direction, axis=1, keepdims=True)
-    unit = np.divide(direction, norms, out=np.zeros_like(direction), where=norms > 0)
-    stride = max(1, len(center) // 14)
-    xs: list[float | None] = []
-    ys: list[float | None] = []
-    for p, u in zip(center[::stride], unit[::stride]):
-        xs.extend([p[0], p[0] + u[0] * length, None])
-        ys.extend([p[1], p[1] + u[1] * length, None])
-    fig.add_trace(
-        go.Scatter(
-            x=xs,
-            y=ys,
-            mode="lines",
-            line={"color": "#1f77b4", "width": 1.5},
-            hoverinfo="skip",
-            showlegend=False,
+    if mode == TRAJ_ALL:
+        head = (
+            f"{track} — trajectories · every checkpoint{note}"
+            f"<br><sup>colour = eval step {lo:,}→{hi:,} · dash = run · "
+            "X = start/finish, × = off-track exit</sup>"
         )
-    )
-    score = row.get("score", float("nan"))
-    score_txt = "n/a" if not math.isfinite(score) else f"{score:.2f}"
-    fig = _map_layout(
-        fig,
-        f"{label} — {track}<br>{score_txt} clean-lap · "
-        f"{int(row.get('episodes', 0)):,} episodes",
-        height=340,
-    )
-    fig.update_layout(showlegend=False)
+    elif mode == "step":
+        head = (
+            f"{track} — trajectories · eval @ {wanted:,}{note}"
+            f"<br><sup>X = start/finish, × = off-track exit</sup>"
+        )
+    else:
+        head = (
+            f"{track} — trajectories · latest checkpoint per run{note}"
+            f"<br><sup>X = start/finish, × = off-track exit</sup>"
+        )
+    fig = _map_layout(fig, head)
+    if mode == TRAJ_ALL:
+        fig.update_layout(showlegend=False)
     return fig
 
 
-def best_worst_figures(runs: Sequence[RunRef]) -> tuple[go.Figure, go.Figure]:
-    """The best/worst track mini-cards side by side (tbdash.best_worst).
+def track_checkpoint_rows(ref: RunRef) -> dict[str, list[dict]]:
+    """Every drawable checkpoint of a run, grouped by track, oldest step first.
 
     Args:
-        runs: All discovered runs.
+        ref: The run whose ``eval_*.parquet`` / ``final.parquet`` checkpoints
+            and ``holdout_<track>.parquet`` recordings are read.
 
     Returns:
-        ``(best_fig, worst_fig)``; two placeholder figures when no run
-        carries per-track results.
+        Track name -> one row per distinct eval step: ``track``, ``step``,
+        ``label``, ``kind``, the outcome counts of
+        :func:`_holdout_counts` and ``frames`` (that step's rows on the
+        track). Empty when the run kept no eval telemetry.
     """
-    try:
-        best, worst = tbdash.best_worst(_records_map(runs))
-    except ValueError:
-        empty = _empty_fig("no per-track results to rank")
-        return empty, _empty_fig("no per-track results to rank")
-    return _card_figure(best, "BEST"), _card_figure(worst, "WORST")
+    out: dict[str, list[dict]] = {}
+    for checkpoint in trajectory_checkpoints(ref):
+        try:
+            df = telemetry.load_telemetry(checkpoint["path"], columns=_CHECKPOINT_COLUMNS)
+        except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
+            print(
+                f"[dash] checkpoint {checkpoint['path']} unreadable "
+                f"({type(e).__name__}: {e})"
+            )
+            continue
+        if "track" not in df.columns:
+            continue
+        for track, d in df.groupby("track", observed=True):
+            out.setdefault(str(track), []).append(
+                {
+                    "track": str(track),
+                    "step": int(checkpoint["step"]),
+                    "label": checkpoint["label"],
+                    "kind": checkpoint["kind"],
+                    **_holdout_counts(d),
+                    "frames": d,
+                }
+            )
+    step = _record_step(ref)
+    for path in sorted(glob.glob(os.path.join(ref.frames_dir or "", "holdout_*.parquet"))):
+        track = os.path.basename(path)[len("holdout_"):-len(".parquet")]
+        if track in out:
+            continue
+        try:
+            d = telemetry.load_telemetry(path, columns=_CHECKPOINT_COLUMNS)
+        except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
+            print(f"[dash] holdout {track!r} unreadable ({type(e).__name__}: {e})")
+            continue
+        if "track" in d.columns:
+            d = d[d["track"] == track]
+        if not len(d):
+            continue
+        out[track] = [
+            {
+                "track": track,
+                "step": step,
+                "label": f"final @ {step:,}" if step else "final",
+                "kind": "final",
+                **_holdout_counts(d),
+                "frames": d,
+            }
+        ]
+    for track, rows in out.items():
+        by_step: dict[int, dict] = {}
+        for row in rows:
+            prev = by_step.get(row["step"])
+            if prev is None or (row["kind"] == "final" and prev["kind"] != "final"):
+                by_step[row["step"]] = row
+        out[track] = [by_step[step] for step in sorted(by_step)]
+    return out
+
+
+def track_checkpoint_rank(
+    rows_by_track: dict[str, list[dict]],
+) -> list[tuple[str, float, int]]:
+    """Tracks ranked by mean clean-lap rate over their checkpoints, worst first.
+
+    Args:
+        rows_by_track: :func:`track_checkpoint_rows` output.
+
+    Returns:
+        ``(track, mean_clean, n_checkpoints)`` tuples, worst first; tracks
+        whose checkpoints all lack a finished episode are dropped.
+    """
+    ranked: list[tuple[str, float, int]] = []
+    for track, rows in rows_by_track.items():
+        values = [row["clean"] for row in rows if math.isfinite(row["clean"])]
+        if values:
+            ranked.append((track, float(np.mean(values)), len(values)))
+    return sorted(ranked, key=lambda row: (row[1], row[0]))
+
+
+def checkpoint_extremes(
+    rows: Sequence[dict],
+) -> tuple[dict | None, dict | None]:
+    """The best and worst clean-lap checkpoint of one track.
+
+    Ties break towards the ends of training — the latest step for the best, the
+    earliest for the worst — so the pair stays a training-time contrast instead
+    of collapsing onto the same checkpoint.
+
+    Args:
+        rows: One track's checkpoint rows from :func:`track_checkpoint_rows`.
+
+    Returns:
+        ``(best, worst)``; ``(None, None)`` when no checkpoint ever finished
+        an episode.
+    """
+    scored = [row for row in rows if math.isfinite(row["clean"])]
+    if not scored:
+        return None, None
+    best = max(scored, key=lambda row: (row["clean"], row["step"]))
+    worst = min(scored, key=lambda row: (row["clean"], row["step"]))
+    return best, worst
+
+
+def checkpoint_compare(ref: RunRef) -> dict:
+    """The run's worst and best track, each at its best and worst checkpoint.
+
+    Tracks are ranked by mean clean-lap rate over their own checkpoints, so a
+    track is never called worst because of one bad eval.
+
+    Args:
+        ref: The run whose eval telemetry is read.
+
+    Returns:
+        Dict with ``run``, ``rows`` (``label`` "worst track" / "best track",
+        ``track``, and the ``best`` / ``worst`` checkpoint rows) and ``error``
+        (a reason when nothing could be compared, else None).
+    """
+    by_track = track_checkpoint_rows(ref)
+    ranked = track_checkpoint_rank(by_track)
+    if not ranked:
+        return {
+            "run": ref.name,
+            "rows": [],
+            "error": "no eval telemetry to compare checkpoints",
+        }
+    contrasted = [row for row in ranked if row[2] >= 2] or ranked
+    rows = []
+    for label, track in (("worst track", contrasted[0][0]), ("best track", contrasted[-1][0])):
+        best, worst = checkpoint_extremes(by_track[track])
+        rows.append({"label": label, "track": track, "best": best, "worst": worst})
+    return {"run": ref.name, "rows": rows, "error": None}
+
+
+def _compare_titles(row: dict) -> list[str]:
+    """Subplot titles of one track row: best checkpoint, then worst checkpoint."""
+    titles = []
+    for label, entry in (("best checkpoint", row["best"]), ("worst checkpoint", row["worst"])):
+        if entry is None:
+            titles.append(f"{row['label']} · {row['track']}<br><sup>{label}: none</sup>")
+            continue
+        titles.append(
+            f"{row['label']} · {row['track']}<br><sup>{label} {entry['label']} · "
+            f"{_pct(entry['clean'])} clean · {entry['episodes']:,} eps</sup>"
+        )
+    return titles
+
+
+def checkpoint_compare_figure(ref: RunRef, view: dict | None = None) -> go.Figure:
+    """2x2: the run's worst and best track, each at its best and worst eval.
+
+    Row 1 is the worst track and row 2 the best; the left column is each
+    track's best eval and the right its worst, so a track that is bad only
+    early separates from one that is bad at every checkpoint.
+
+    Args:
+        ref: The run to draw.
+        view: Optional cached :func:`checkpoint_compare` result.
+
+    Returns:
+        The plotly figure, or the message figure when nothing is comparable.
+    """
+    view = checkpoint_compare(ref) if view is None else view
+    if view["error"]:
+        return _empty_fig(f"{ref.name} — {view['error']}")
+    fig = make_subplots(
+        rows=2,
+        cols=2,
+        subplot_titles=[title for row in view["rows"] for title in _compare_titles(row)],
+        horizontal_spacing=0.06,
+        vertical_spacing=0.12,
+    )
+    for i, row in enumerate(view["rows"]):
+        route = _route_or_none(row["track"])
+        for j, (key, accent) in enumerate((("best", "#2ca02c"), ("worst", "#d62728"))):
+            entry = row[key]
+            if entry is None:
+                continue
+            if route is not None:
+                for trace in _outline_traces(route):
+                    fig.add_trace(trace, row=i + 1, col=j + 1)
+                fig.add_trace(_start_trace(route), row=i + 1, col=j + 1)
+            d = entry["frames"]
+            try:
+                sample = _episode_subset(
+                    d,
+                    sample_episodes(_episode_keys(d), CHECKPOINT_DRAW_EPISODES, 0),
+                )
+                polylines = _polylines(sample)
+                exits = trackplots._crash_positions(sample)
+            except (KeyError, ValueError):
+                polylines, exits = [], np.zeros((0, 2))
+            if polylines:
+                xs, ys = _polyline_xy(polylines)
+                fig.add_trace(
+                    go.Scatter(
+                        x=xs,
+                        y=ys,
+                        mode="lines",
+                        line={"color": accent, "width": 1.0},
+                        showlegend=False,
+                        hovertemplate=f"{ref.name} · {entry['label']}<extra></extra>",
+                        meta={
+                            "kind": "path",
+                            "track": row["track"],
+                            "step": entry["step"],
+                            "which": key,
+                        },
+                    ),
+                    row=i + 1,
+                    col=j + 1,
+                )
+            if len(exits):
+                fig.add_trace(
+                    go.Scatter(
+                        x=exits[:, 0],
+                        y=exits[:, 1],
+                        mode="markers",
+                        marker={"symbol": "x", "size": 6, "color": "#111111"},
+                        showlegend=False,
+                        hovertemplate=f"{ref.name} · {entry['label']} exit<extra></extra>",
+                        meta={"kind": "halts", "track": row["track"], "step": entry["step"]},
+                    ),
+                    row=i + 1,
+                    col=j + 1,
+                )
+            axis = i * 2 + j + 1
+            anchor = "x" if axis == 1 else f"x{axis}"
+            fig.update_yaxes(scaleanchor=anchor, scaleratio=1, row=i + 1, col=j + 1)
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False)
+    fig.update_layout(
+        title=f"{ref.name}<br>worst track vs best track, at their best and worst eval"
+        "<br><sup>rows ranked by mean clean-lap over the run's eval checkpoints · "
+        "rates recomputed from the checkpoint telemetry "
+        "(holdout_&lt;track&gt;.parquet for the final holdout)</sup>",
+        height=720,
+        showlegend=False,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 100, "b": 20},
+    )
+    return fig
 
 
 def run_thumbnails_figure(ref: RunRef) -> go.Figure:
@@ -2217,6 +2611,24 @@ def run_thumbnails_figure(ref: RunRef) -> go.Figure:
     return fig
 
 
+def _record_step(ref: RunRef) -> int:
+    """The env-step a run's final recording belongs to (0 when unknown).
+
+    Args:
+        ref: The run whose record is read.
+
+    Returns:
+        ``train["total_env_steps"]``, else the spec's, else the last periodic
+        eval's frame count, else 0.
+    """
+    data = tbdash._as_dict(ref.record)
+    return int(
+        (ref.record.train or {}).get("total_env_steps")
+        or (data["spec"] or {}).get("total_env_steps")
+        or tbdash._eval_step(data)
+    )
+
+
 def trajectory_checkpoints(ref: RunRef) -> list[dict]:
     """The run's eval checkpoints that have telemetry on disk, in step order.
 
@@ -2248,12 +2660,7 @@ def trajectory_checkpoints(ref: RunRef) -> list[dict]:
         )
     final = os.path.join(directory, "final.parquet")
     if os.path.isfile(final):
-        data = tbdash._as_dict(ref.record)
-        step = int(
-            (ref.record.train or {}).get("total_env_steps")
-            or (data["spec"] or {}).get("total_env_steps")
-            or tbdash._eval_step(data)
-        )
+        step = _record_step(ref)
         out.append(
             {
                 "label": f"final @ {step:,}" if step else "final",
@@ -2264,6 +2671,82 @@ def trajectory_checkpoints(ref: RunRef) -> list[dict]:
         )
     out.sort(key=lambda c: (c["step"], c["kind"] != "eval"))
     return out
+
+
+def _checkpoint_frames(
+    ref: RunRef, track: str, checkpoint: dict
+) -> pd.DataFrame | None:
+    """One checkpoint's telemetry rows on one track, else None.
+
+    The final checkpoint prefers the run's ``holdout_<track>.parquet``: that
+    per-track recording is the same eval written for one track, and it is the
+    only place the holdout-only tracks appear at all.
+
+    Args:
+        ref: The run the checkpoint belongs to.
+        track: Track whose rows are kept.
+        checkpoint: A :func:`trajectory_checkpoints` entry.
+
+    Returns:
+        The track's rows, or None when the checkpoint recorded none there.
+    """
+    paths = []
+    if checkpoint.get("kind") == "final" and ref.frames_dir:
+        paths.append(os.path.join(ref.frames_dir, f"holdout_{track}.parquet"))
+    paths.append(checkpoint["path"])
+    for path in paths:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            df = telemetry.load_telemetry(path, columns=_CHECKPOINT_COLUMNS)
+        except Exception as e:  # noqa: BLE001 - an unreadable file is a view state
+            print(f"[dash] checkpoint {path} unreadable ({type(e).__name__}: {e})")
+            continue
+        d = df[df["track"] == track] if "track" in df.columns else df
+        if len(d):
+            return d
+    return None
+
+
+def track_step_frames(ref: RunRef, track: str) -> list[dict]:
+    """One run's drawable checkpoints on one track, oldest eval step first.
+
+    Args:
+        ref: The run to read.
+        track: Track whose rows are kept.
+
+    Returns:
+        One dict per distinct eval step: the :func:`trajectory_checkpoints`
+        entry plus ``frames`` (that step's telemetry on ``track``). A run that
+        only kept ``holdout_<track>.parquet`` contributes one
+        ``kind="holdout"`` entry. Empty when nothing was recorded on the track.
+    """
+    entries: list[dict] = []
+    for checkpoint in trajectory_checkpoints(ref):
+        frames = _checkpoint_frames(ref, track, checkpoint)
+        if frames is not None:
+            entries.append({**checkpoint, "frames": frames})
+    if not entries:
+        frames = _run_frames(ref, track)
+        if frames is not None:
+            step = _record_step(ref)
+            entries.append(
+                {
+                    "label": f"holdout @ {step:,}" if step else "holdout",
+                    "path": os.path.join(
+                        ref.frames_dir or "", f"holdout_{track}.parquet"
+                    ),
+                    "step": step,
+                    "kind": "holdout",
+                    "frames": frames,
+                }
+            )
+    by_step: dict[int, dict] = {}
+    for entry in entries:
+        prev = by_step.get(entry["step"])
+        if prev is None or (entry["kind"] == "final" and prev["kind"] != "final"):
+            by_step[entry["step"]] = entry
+    return [by_step[step] for step in sorted(by_step)]
 
 
 def checkpoint_tracks(path: str) -> list[str]:
@@ -2518,6 +3001,127 @@ def trajectory_figure(
         label = label or checkpoint["label"]
     payload = trajectory_payload(ref, path, track, k, seed)
     return _trajectory_figure(ref, payload, track, label)
+
+
+def trajectory_steps(ref: RunRef, track: str, k: int = 0, seed: int = 0) -> dict:
+    """Every checkpoint's sampled trajectories on one track, oldest step first.
+
+    Args:
+        ref: The run to read.
+        track: Track to draw.
+        k: Episodes sampled per checkpoint (``0`` keeps every episode).
+        seed: Sampling seed.
+
+    Returns:
+        Dict with ``steps`` (one entry per checkpoint: ``label``, ``step``,
+        ``episodes_total``, ``episodes_drawn``, ``polylines``, ``exits``),
+        ``colors`` (one colour per checkpoint, oldest first), ``lo``/``hi``
+        (the step range) and ``error`` (a reason when nothing is drawable).
+    """
+    entries = track_step_frames(ref, track)
+    if not entries:
+        return {
+            "steps": [],
+            "colors": [],
+            "lo": 0,
+            "hi": 0,
+            "error": f"no eval checkpoint recorded {track!r}",
+        }
+    steps = []
+    for entry in entries:
+        d = entry["frames"]
+        keys = _episode_keys(d)
+        drawn = _episode_subset(d, sample_episodes(keys, k, seed))
+        try:
+            polylines = _polylines(drawn)
+            exits = trackplots._crash_positions(drawn)
+        except (KeyError, ValueError):
+            polylines, exits = [], np.zeros((0, 2))
+        steps.append(
+            {
+                "label": entry["label"],
+                "step": entry["step"],
+                "episodes_total": len(keys),
+                "episodes_drawn": len(polylines),
+                "polylines": polylines,
+                "exits": exits,
+            }
+        )
+    colors, lo, hi = step_colors([entry["step"] for entry in steps])
+    error = None if any(entry["polylines"] for entry in steps) else (
+        f"no drawable episode at any checkpoint on {track!r}"
+    )
+    return {"steps": steps, "colors": colors, "lo": lo, "hi": hi, "error": error}
+
+
+def trajectory_steps_figure(
+    ref: RunRef, track: str, k: int = 0, seed: int = 0
+) -> go.Figure:
+    """One trace per eval checkpoint on a track, coloured by eval step.
+
+    Args:
+        ref: The run to draw.
+        track: Track to draw.
+        k: Episodes sampled per checkpoint (``0`` keeps every episode).
+        seed: Sampling seed.
+
+    Returns:
+        The plotly figure, or the message figure when nothing is drawable.
+    """
+    payload = trajectory_steps(ref, track, k, seed)
+    if payload["error"]:
+        return _empty_fig(f"{ref.name} — {payload['error']}")
+    route = _route_or_none(track)
+    if route is None:
+        return _empty_fig(f"no route in the catalog for {track!r}")
+    fig = go.Figure()
+    for trace in _outline_traces(route):
+        fig.add_trace(trace)
+    fig.add_trace(_start_trace(route))
+    total = 0
+    drawn = 0
+    for entry, color in zip(payload["steps"], payload["colors"]):
+        total += entry["episodes_total"]
+        drawn += entry["episodes_drawn"]
+        hover = f"{ref.name} · {entry['label']}<extra></extra>"
+        if entry["polylines"]:
+            xs, ys = _polyline_xy(entry["polylines"])
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines",
+                    line={"color": color, "width": 1.2},
+                    name=entry["label"],
+                    hovertemplate=hover,
+                    meta={"kind": "path", "run": ref.name, "step": entry["step"]},
+                )
+            )
+        exits = entry["exits"]
+        if len(exits):
+            fig.add_trace(
+                go.Scatter(
+                    x=exits[:, 0],
+                    y=exits[:, 1],
+                    mode="markers",
+                    marker={"symbol": "x", "size": 7, "color": color},
+                    name=f"{entry['label']} exits",
+                    showlegend=False,
+                    hovertemplate=hover,
+                    meta={"kind": "halts", "run": ref.name, "step": entry["step"]},
+                )
+            )
+    if len({entry["step"] for entry in payload["steps"]}) > 1:
+        fig.add_trace(_step_colorbar(payload["lo"], payload["hi"]))
+    fig = _map_layout(
+        fig,
+        f"{track} — {ref.name}<br>{len(payload['steps'])} checkpoints · colour = eval step "
+        f"{payload['lo']:,}→{payload['hi']:,}<br><sup>showing {drawn:,} of {total:,} "
+        f"episodes per checkpoint (seeded sample)</sup>",
+    )
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False)
+    return fig
 
 
 def _holdout_counts(df: pd.DataFrame) -> dict:
@@ -3263,26 +3867,79 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             cache[key] = learning_curve_series(ref, track, 0)
         return cache[key]
 
-    def _render_map(track: str | None) -> go.Figure:
-        """Map for one track, cached so a sort change never re-reads parquet."""
-        tracks = _tracks()
+    def _map_tracks() -> list[str]:
+        """Tracks the track map can draw: record holdout first, then eval tracks.
+
+        The per-track holdout is evaluated once, so a holdout track has a
+        single checkpoint per run; the tracks the periodic evals recorded carry
+        the whole training history, which is what the colour-by-eval-step view
+        needs. One telemetry read per run discovers them.
+        """
+        record = _tracks()
+        extra: set[str] = set()
+        for ref in state["runs"]:
+            checkpoints = trajectory_checkpoints(ref)
+            if not checkpoints:
+                continue
+            source = next(
+                (c for c in checkpoints if c["kind"] == "eval"), checkpoints[-1]
+            )
+            extra.update(_cached_tracks(source["path"]))
+        return record + sorted(extra - set(record))
+
+    def _render_map(track: str | None, checkpoint: str | None = TRAJ_LATEST) -> go.Figure:
+        """Map for one track and checkpoint mode, cached so a control change is cheap."""
+        tracks = _map_tracks()
         track = track if track in tracks else (tracks[0] if tracks else None)
         if track is None:
             return _empty_fig("select a study with per-track holdout results")
-        key = (track, tuple(ref.name for ref in state["runs"]))
+        mode, step = _checkpoint_mode(checkpoint)
+        wanted = str(step) if mode == "step" else mode
+        key = (track, wanted, tuple(ref.name for ref in state["runs"]))
         cache = state["map_cache"]
         if key not in cache:
             cache.clear()
-            cache[key] = track_map_figure(state["runs"], track, limit=MAP_RUN_LIMIT)
+            cache[key] = track_map_figure(
+                state["runs"], track, limit=MAP_RUN_LIMIT, checkpoints=wanted
+            )
         return cache[key]
+
+    def _map_ckpt_choices() -> list[tuple[str, str]]:
+        """Track-map checkpoint choices: latest (default), all, then each step."""
+        steps = sorted(
+            {
+                c["step"]
+                for ref in state["runs"]
+                for c in trajectory_checkpoints(ref)
+                if c["step"]
+            }
+        )
+        choices: list[tuple[str, str]] = [
+            ("latest — one path per run", TRAJ_LATEST),
+            ("all — colour = eval step", TRAJ_ALL),
+        ]
+        choices += [(f"eval @ {step:,}", str(step)) for step in steps]
+        return choices
+
+    def _checkpoint_subject() -> RunRef | None:
+        """The run the checkpoint comparison describes: the card's, else the first with telemetry."""
+        card = state["by_name"].get(state["best_name"] or "")
+        if card is not None and trajectory_checkpoints(card):
+            return card
+        for name in state["top_names"]:
+            ref = state["by_name"].get(name)
+            if ref is not None and trajectory_checkpoints(ref):
+                return ref
+        return card
 
     def _render_track_table(
         track: str | None, sort_by: str, sort_dir: str
     ) -> pd.DataFrame:
         """Leaderboard for the selected track and sort order (no parquet reads)."""
-        tracks = _tracks()
+        tracks = _map_tracks()
         track = track if track in tracks else (tracks[0] if tracks else None)
-        if track is None:
+        if track is None or track not in _tracks():
+            # an eval-only track has no record-level holdout metrics to rank
             return _track_df([])
         rows = track_table(state["runs"], track)
         if sort_by in TRACK_COLUMNS:
@@ -3457,6 +4114,30 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             cache[path] = checkpoint_tracks(path)
         return cache[path]
 
+    def _panel_tracks(ref: RunRef, checkpoint: dict) -> list[str]:
+        """Tracks the panel can draw: the checkpoint's own, plus holdout files.
+
+        The final checkpoint reads each holdout track from its own
+        ``holdout_<track>.parquet``, so those tracks count as drawable even
+        though ``final.parquet`` never carries them.
+        """
+        tracks = set(_cached_tracks(checkpoint["path"]))
+        if checkpoint["kind"] == "final" and ref.frames_dir:
+            for path in glob.glob(os.path.join(ref.frames_dir, "holdout_*.parquet")):
+                name = os.path.basename(path)[len("holdout_"):-len(".parquet")]
+                if name:
+                    tracks.add(name)
+        return sorted(tracks)
+
+    def _traj_ckpt_choices(checkpoints: Sequence[dict]) -> list[tuple[str, str]]:
+        """Trajectory-checkpoint choices: latest (default), all, then each step."""
+        choices: list[tuple[str, str]] = [
+            ("latest — the newest checkpoint", TRAJ_LATEST),
+            ("all checkpoints — colour = eval step", TRAJ_ALL),
+        ]
+        choices += [(c["label"], c["path"]) for c in checkpoints]
+        return choices
+
     def _panel_caption(
         ref: RunRef,
         checkpoint: dict | None,
@@ -3472,9 +4153,22 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                 "The holdout panel still reads `telemetry/holdout_*.parquet`."
             )
         elif trajectory.get("error"):
+            where = (
+                "every checkpoint"
+                if trajectory.get("checkpoints")
+                else f"the checkpoint {checkpoint['label']}"
+            )
             shown = (
-                f"**Trajectory — {track} at {checkpoint['label']}:** "
+                f"**Trajectory — {track} at {where}:** "
                 f"{trajectory['error']}."
+            )
+        elif trajectory.get("checkpoints"):
+            shown = (
+                f"**Trajectory — `{ref.name}` · {trajectory['checkpoints']} checkpoints "
+                f"· `{track}`:** colour = eval step, showing "
+                f"{trajectory['episodes_drawn']:,} of {trajectory['episodes_total']:,} "
+                f"episodes across the checkpoints (seeded sample) · "
+                f"{len(trajectory['exits']):,} off-track exits."
             )
         else:
             shown = (
@@ -3551,16 +4245,46 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         checkpoints = trajectory_checkpoints(ref)
         checkpoint: dict | None = None
         path: str | None = None
+        paths: list[str] = []
         tracks: list[str] = []
         track: str | None = None
+        all_steps = traj_ckpt == TRAJ_ALL
         if checkpoints:
             paths = [c["path"] for c in checkpoints]
             path = traj_ckpt if traj_ckpt in paths else paths[-1]
             assert isinstance(path, str)
             checkpoint = next(c for c in checkpoints if c["path"] == path)
-            tracks = _cached_tracks(path)
+            tracks = _panel_tracks(ref, checkpoint)
             track = traj_track if traj_track in tracks else (tracks[0] if tracks else None)
-        if checkpoint is None or track is None or path is None:
+        if all_steps:
+            trajectory = (
+                trajectory_steps(ref, track, k, 0)
+                if track
+                else {
+                    "steps": [],
+                    "colors": [],
+                    "lo": 0,
+                    "hi": 0,
+                    "error": "the run recorded no track to colour by eval step",
+                }
+            )
+            summary = {
+                "episodes_total": sum(s["episodes_total"] for s in trajectory["steps"]),
+                "episodes_drawn": sum(s["episodes_drawn"] for s in trajectory["steps"]),
+                "exits": (
+                    np.vstack([s["exits"] for s in trajectory["steps"] if len(s["exits"])])
+                    if any(len(s["exits"]) for s in trajectory["steps"])
+                    else np.zeros((0, 2))
+                ),
+                "error": trajectory["error"],
+                "checkpoints": len(trajectory["steps"]),
+            }
+            traj_fig = (
+                trajectory_steps_figure(ref, track, k, 0)
+                if track
+                else _empty_fig(f"{ref.name} — {summary['error']}")
+            )
+        elif checkpoint is None or track is None or path is None:
             trajectory = {
                 "episodes_total": 0,
                 "episodes_drawn": 0,
@@ -3572,26 +4296,34 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                     else f"checkpoint {checkpoint['label']} has no tracks"
                 ),
             }
+            summary = trajectory
             traj_fig = _empty_fig(
                 f"{ref.name} — {trajectory['error']} — no trajectory to draw"
             )
         else:
             trajectory = _cached_trajectory(ref, path, track, k)
+            summary = trajectory
             traj_fig = _trajectory_figure(ref, trajectory, track, checkpoint["label"])
         holdout = _cached_holdout(ref)
+        if traj_ckpt in (TRAJ_ALL, TRAJ_LATEST, None):
+            shown = traj_ckpt or TRAJ_LATEST
+        elif traj_ckpt in paths:
+            shown = traj_ckpt
+        else:
+            shown = checkpoint["path"] if checkpoint else None
         return {
             "run": gr.update(choices=choices, value=chosen),
             "track": gr.update(
                 choices=tracks, value=track, interactive=bool(tracks)
             ),
             "ckpt": gr.update(
-                choices=[(c["label"], c["path"]) for c in checkpoints],
-                value=checkpoint["path"] if checkpoint else None,
+                choices=_traj_ckpt_choices(checkpoints),
+                value=shown,
                 interactive=bool(checkpoints),
             ),
             "trajectory": traj_fig,
             "holdout": holdout_figure(ref, holdout),
-            "caption": _panel_caption(ref, checkpoint, track, trajectory, holdout),
+            "caption": _panel_caption(ref, checkpoint, track, summary, holdout),
         }
 
     def _render_panels(panel_run, traj_track, traj_ckpt, traj_k):
@@ -3790,7 +4522,8 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         window = int(window) if window is not None else 0
         model_track = model_track if model_track in _tracks() else None
         tracks = _tracks()
-        track = track if track in tracks else (tracks[0] if tracks else None)
+        map_tracks = _map_tracks()
+        track = track if track in map_tracks else (map_tracks[0] if map_tracks else None)
         cond_labels, seed_values = _condition_labels(), _seed_values()
         kept_conditions = [c for c in (conditions or []) if c in cond_labels]
         kept_seeds = [s for s in (seeds or []) if s in set(seed_values)]
@@ -3801,8 +4534,13 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         largest = max(
             (row["runs"] for row in condition_summary(state["index"])), default=0
         )
-        best_fig, worst_fig = best_worst_figures(state["runs"])
         models = _models_values(top_k, subset, kept_picked, model_track, halt_k, window)
+        subject = _checkpoint_subject()
+        compare_fig = (
+            checkpoint_compare_figure(subject)
+            if subject is not None
+            else _empty_fig("no model in the selection to compare checkpoints for")
+        )
         panels = _panel_values(
             state["top_names"], panel_run, traj_track, traj_ckpt, traj_k
         )
@@ -3845,11 +4583,11 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             gr.update(choices=_models_picked_choices(), value=kept_picked),
             gr.update(choices=[ALL_TRACKS, *tracks], value=model_track or ALL_TRACKS),
             gr.update(maximum=max(DEFAULT_TOP_K, len(state["index"])), value=top_k),
-            gr.update(choices=tracks, value=track),
-            _render_map(track),
+            gr.update(choices=map_tracks, value=track),
+            gr.update(choices=_map_ckpt_choices(), value=TRAJ_LATEST),
+            _render_map(track, TRAJ_LATEST),
             _render_track_table(track, sort_by, sort_dir),
-            best_fig,
-            worst_fig,
+            compare_fig,
             gr.update(choices=cond_labels, value=methods),
             gr.update(choices=cond_labels, value=baseline),
             note,
@@ -4088,8 +4826,16 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                     label="Best k runs per condition (seed shown)",
                 )
             with gr.Tab("TRACKS"):
-                track_dd = gr.Dropdown(choices=[], value=None, label="Track")
-                track_map = gr.Plot(value=initial[17])
+                with gr.Row():
+                    track_dd = gr.Dropdown(choices=[], value=None, label="Track", scale=3)
+                    map_ckpt_dd = gr.Dropdown(
+                        choices=[(c[0], c[1]) for c in _map_ckpt_choices()],
+                        value=TRAJ_LATEST,
+                        label="Track map checkpoint",
+                        info="latest per run by default; all colours the paths by eval step",
+                        scale=3,
+                    )
+                track_map = gr.Plot(value=initial[18])
                 with gr.Row():
                     sort_by = gr.Dropdown(
                         choices=list(TRACK_COLUMNS),
@@ -4101,14 +4847,19 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                         ["desc", "asc"], value="desc", label="Order", scale=1
                     )
                 track_df_ui = gr.Dataframe(
-                    value=initial[18],
+                    value=initial[19],
                     headers=list(TRACK_COLUMNS),
                     interactive=False,
                     label="Per-track leaderboard",
                 )
-                with gr.Row():
-                    best_plot = gr.Plot(value=initial[19])
-                    worst_plot = gr.Plot(value=initial[20])
+                gr.Markdown(
+                    "#### Worst track vs best track, at their best and worst eval\n"
+                    "For the best model of the MODELS selection: row 1 is its worst "
+                    "track and row 2 its best; the left column is each track's best "
+                    "clean-lap checkpoint and the right its worst — a track that is "
+                    "only bad early separates from one that is bad at every eval."
+                )
+                checkpoint_plot = gr.Plot(value=initial[20])
             with gr.Tab("Analysis"):
                 analysis_md = gr.Markdown(initial[23])
                 with gr.Row():
@@ -4145,7 +4896,7 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             header, study_dd, models_scope, model_card, status_group, status_md,
             status_table, top_df, iqm_plot, curve_plot, halt_plot, halt_md,
             halt_k_sl, picked_dd, model_track_dd, top_k_sl,
-            track_dd, track_map, track_df_ui, best_plot, worst_plot,
+            track_dd, map_ckpt_dd, track_map, track_df_ui, checkpoint_plot,
             cond_cb, base_dd, analysis_md, iqm_fig, profile_fig, improve_fig,
             strip_fig, runs_df_ui, run_summary, thumbs, conds_cbg, seeds_cbg,
             run_dd, best_k_sl, scope_md, summary_df_ui, scores_plot, bestk_df_ui,
@@ -4180,7 +4931,8 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         for control in cond_inputs:
             control.change(_render_conditions, cond_inputs, cond_outputs)
         clear_btn.click(_clear_selection, None, [conds_cbg, seeds_cbg, run_dd])
-        track_dd.change(_render_map, [track_dd], [track_map])
+        track_dd.change(_render_map, [track_dd, map_ckpt_dd], [track_map])
+        map_ckpt_dd.change(_render_map, [track_dd, map_ckpt_dd], [track_map])
         track_inputs = [track_dd, sort_by, sort_dir]
         track_dd.change(_render_track_table, track_inputs, [track_df_ui])
         sort_by.change(_render_track_table, track_inputs, [track_df_ui])

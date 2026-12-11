@@ -170,6 +170,52 @@ def _write_telemetry(
     pd.DataFrame(rows).to_parquet(os.path.join(run_dir, "telemetry", name))
 
 
+def _write_checkpoint(
+    run_dir: str, name: str, tracks: dict[str, tuple[int, int]]
+) -> None:
+    """Write one eval checkpoint parquet covering several tracks.
+
+    Args:
+        run_dir: Run directory (``telemetry/`` is created).
+        name: File name inside ``telemetry/`` (``eval_<frames>.parquet`` or
+            ``final.parquet``).
+        tracks: Track name -> ``(halts, episodes)``; each episode completes and
+            the first ``halts`` episodes leave the track.
+    """
+    os.makedirs(os.path.join(run_dir, "telemetry"), exist_ok=True)
+    rows = []
+    step = 0
+    for track, (halts, episodes) in tracks.items():
+        for episode in range(episodes):
+            for k in range(4):
+                last = k == 3
+                rows.append(
+                    {
+                        "step": step,
+                        "env": 0,
+                        "episode": episode,
+                        "track": track,
+                        "x": float(episode + k),
+                        "y": float(k),
+                        "speed": 1.5,
+                        "reward": 1.0,
+                        "progress_delta": 1.0,
+                        "progress_m": float(k),
+                        "track_len": 4.0,
+                        "dt": 0.02,
+                        "done": bool(last),
+                        "off_track": bool(last and episode < halts),
+                        "term_reason": (
+                            "off_track"
+                            if last and episode < halts
+                            else "timeout"
+                        ),
+                    }
+                )
+                step += 1
+    pd.DataFrame(rows).to_parquet(os.path.join(run_dir, "telemetry", name))
+
+
 @pytest.fixture()
 def campaign_tree(tmp_path):
     """Nine runs: three conditions x three seeds under one study."""
@@ -403,8 +449,8 @@ def test_figures_are_plotly(two_run_tree):
     assert isinstance(map_fig, go.Figure)
     # 2 border loops + start X + one trajectory line per run
     assert len(map_fig.data) >= 5
-    best, worst = app.best_worst_figures(refs)
-    assert isinstance(best, go.Figure) and isinstance(worst, go.Figure)
+    compare = app.checkpoint_compare_figure(refs[0])
+    assert isinstance(compare, go.Figure)
     thumbs = app.run_thumbnails_figure(refs[0])
     assert isinstance(thumbs, go.Figure)
     cmp = app.compare_data(refs, ["safe", "wide"], "wide")
@@ -945,10 +991,163 @@ def test_checkpoint_selector_is_bounded_by_records(telemetry_tree):
     demo = app.build_app(telemetry_tree)
     _scope_out(demo, "study")
     out = _handler(demo, "_render_panels")(ref.name, None, None, 25)
-    assert [os.path.basename(c[1]) for c in out[2]["choices"]] == [
-        os.path.basename(c["path"]) for c in checkpoints
-    ]
-    assert len(out[2]["choices"]) == len(checkpoints)  # nothing invented
+    assert [c[1] for c in out[2]["choices"][:2]] == [app.TRAJ_LATEST, app.TRAJ_ALL]
+    assert [c[1] for c in out[2]["choices"][2:]] == [c["path"] for c in checkpoints]
+    assert out[2]["value"] == app.TRAJ_LATEST  # latest is the default
+    assert len(out[2]["choices"]) == len(checkpoints) + 2  # nothing invented
+
+
+def _luminance(color: str) -> float:
+    """Perceived brightness of a plotly ``rgb(r, g, b)`` colour string."""
+    parts = [int(float(v)) for v in color[color.index("(") + 1:color.index(")")].split(",")]
+    return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+
+@pytest.fixture()
+def step_tree(tmp_path):
+    """One run whose clean-lap rate climbs on TRACK_A and falls on TRACK_B.
+
+    Three checkpoints cover both tracks with different clean rates, so the
+    best/worst checkpoint of each track differs and a selection that mixed the
+    two dimensions would pick the wrong pair.
+    """
+    root = str(tmp_path / "runs")
+    _write_run(root, "study", "cond", 0, 0.5)
+    run_dir = os.path.join(root, "study", "cond", "seed_0")
+    _write_checkpoint(
+        run_dir, "eval_0000000100.parquet", {TRACK_A: (8, 8), TRACK_B: (0, 8)}
+    )
+    _write_checkpoint(
+        run_dir, "eval_0000000200.parquet", {TRACK_A: (4, 8), TRACK_B: (6, 8)}
+    )
+    _write_checkpoint(run_dir, "final.parquet", {TRACK_A: (2, 8), TRACK_B: (4, 8)})
+    record = EvalRecord.load(os.path.join(run_dir, "eval_record.json"))
+    record.holdout = {
+        TRACK_A: {
+            "episodes": 24,
+            "completion_rate": 1.0,
+            "clean_completion_rate": 0.42,
+            "halts": 14,
+            "halt_rate": 14 / 24,
+            "mean_speed_mps": 1.5,
+        },
+        TRACK_B: {
+            "episodes": 24,
+            "completion_rate": 1.0,
+            "clean_completion_rate": 0.58,
+            "halts": 10,
+            "halt_rate": 10 / 24,
+            "mean_speed_mps": 1.5,
+        },
+    }
+    record.save(run_dir)
+    return root
+
+
+def test_track_map_colours_paths_by_eval_step(step_tree):
+    ref = app.list_runs(step_tree)[0]
+    fig = app.track_map_figure([ref], TRACK_A, checkpoints="all")
+    paths = [t for t in fig.data if (t.meta or {}).get("kind") == "path"]
+    # exactly one trace per checkpoint, oldest eval step first
+    assert [t.meta["step"] for t in paths] == [100, 200, 1000]
+    colors, lo, hi = app.step_colors([100, 200, 1000])
+    assert (lo, hi) == (100, 1000)
+    assert [t.line.color for t in paths] == colors
+    brightness = [_luminance(color) for color in colors]
+    assert brightness == sorted(brightness)
+    assert len(set(colors)) == 3
+    # the eval step rides in the hover text, not only in the legend
+    assert all("@" in t.hovertemplate for t in paths)
+    assert "final @ 1,000" in paths[-1].hovertemplate
+
+    bars = [t for t in fig.data if (t.meta or {}).get("kind") == "colorbar"]
+    assert len(bars) == 1
+    assert bars[0].marker.showscale is True
+    assert bars[0].marker.colorbar.title.text == "eval step"
+    assert (bars[0].marker.cmin, bars[0].marker.cmax) == (100, 1000)
+    assert "colour = eval step" in fig.layout.title.text
+
+
+def test_models_trajectory_all_checkpoints_colours_by_step(step_tree):
+    ref = app.list_runs(step_tree)[0]
+    fig = app.trajectory_steps_figure(ref, TRACK_A, k=2, seed=0)
+    paths = [t for t in fig.data if (t.meta or {}).get("kind") == "path"]
+    assert [t.meta["step"] for t in paths] == [100, 200, 1000]
+    assert [t.line.color for t in paths] == app.step_colors([100, 200, 1000])[0]
+    assert "colour = eval step" in fig.layout.title.text
+
+    demo = app.build_app(step_tree)
+    _scope_out(demo, "study")
+    out = _handler(demo, "_render_panels")(ref.name, TRACK_A, app.TRAJ_ALL, 2)
+    assert out[2]["value"] == app.TRAJ_ALL
+    assert "colour = eval step" in out[3].layout.title.text
+    assert "3 checkpoints" in out[5]
+
+
+def test_checkpoint_compare_separates_track_from_checkpoint(step_tree):
+    ref = app.list_runs(step_tree)[0]
+    view = app.checkpoint_compare(ref)
+    assert [row["label"] for row in view["rows"]] == ["worst track", "best track"]
+    worst, best = view["rows"]
+    assert worst["track"] == TRACK_A and best["track"] == TRACK_B
+    assert (worst["best"]["step"], worst["worst"]["step"]) == (1000, 100)
+    assert (best["best"]["step"], best["worst"]["step"]) == (100, 200)
+    assert worst["best"]["clean"] == pytest.approx(0.75)
+    assert worst["worst"]["clean"] == pytest.approx(0.0)
+    assert best["best"]["clean"] == pytest.approx(1.0)
+    assert best["worst"]["clean"] == pytest.approx(0.25)
+    assert worst["best"]["episodes"] == 8
+
+    fig = app.checkpoint_compare_figure(ref, view)
+    titles = " | ".join(a.text for a in fig.layout.annotations)
+    assert f"worst track · {TRACK_A}" in titles
+    assert f"best track · {TRACK_B}" in titles
+    assert "best checkpoint final @ 1,000 · 75% clean · 8 eps" in titles
+    assert "worst checkpoint eval @ 100 · 0% clean · 8 eps" in titles
+    assert "best checkpoint eval @ 100 · 100% clean · 8 eps" in titles
+    assert "worst checkpoint eval @ 200 · 25% clean · 8 eps" in titles
+    paths = [t for t in fig.data if (t.meta or {}).get("kind") == "path"]
+    assert {(p.meta["which"], p.meta["track"]) for p in paths} == {
+        ("best", TRACK_A),
+        ("worst", TRACK_A),
+        ("best", TRACK_B),
+        ("worst", TRACK_B),
+    }
+    assert "worst track vs best track" in fig.layout.title.text
+
+    demo = app.build_app(step_tree)
+    out = _scope_out(demo, "study")
+    assert "worst track vs best track" in out[20].layout.title.text
+
+
+def test_track_map_defaults_to_the_latest_checkpoint(step_tree):
+    ref = app.list_runs(step_tree)[0]
+    fig = app.track_map_figure([ref], TRACK_A)
+    paths = [t for t in fig.data if (t.meta or {}).get("kind") == "path"]
+    assert len(paths) == 1
+    assert paths[0].meta["step"] == 1000
+    assert "final @ 1,000" in paths[0].name
+    assert "latest checkpoint per run" in fig.layout.title.text
+
+    picked = app.track_map_figure([ref], TRACK_A, checkpoints=200)
+    picked_paths = [t for t in picked.data if (t.meta or {}).get("kind") == "path"]
+    assert [t.meta["step"] for t in picked_paths] == [200]
+    assert "eval @ 200" in picked.layout.title.text
+
+    assert app._checkpoint_mode(None) == (app.TRAJ_LATEST, None)
+    assert app._checkpoint_mode("all") == (app.TRAJ_ALL, None)
+    assert app._checkpoint_mode("400") == ("step", 400)
+    assert app._checkpoint_mode("latest") == (app.TRAJ_LATEST, None)
+
+    demo = app.build_app(step_tree)
+    out = _scope_out(demo, "study")
+    assert out[17]["value"] == app.TRAJ_LATEST
+    assert [c[1] for c in out[17]["choices"][:2]] == [app.TRAJ_LATEST, app.TRAJ_ALL]
+    assert ("eval @ 100", "100") in out[17]["choices"]
+    drops = {b.label: b for b in demo.blocks.values() if isinstance(b, gr.Dropdown)}
+    assert drops["Track map checkpoint"].value == app.TRAJ_LATEST
+    all_fig = _handler(demo, "_render_map")(TRACK_A, app.TRAJ_ALL)
+    assert "colour = eval step" in all_fig.layout.title.text
 
 
 def test_sample_episodes_is_seeded_and_stable():
