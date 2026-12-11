@@ -11,20 +11,25 @@ so the build-time learnability check (K.5) can verify the critic can see them.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+
+from . import rules
 
 if TYPE_CHECKING:
     from .base_env import DeepRacerEnv
 
 __all__ = [
     "REWARD_TERMS",
+    "SPEED_BAND_DEFAULTS",
     "RewardFn",
     "cost_reads",
     "deepracer",
     "reads",
     "reward_reads",
+    "speed_band",
     "speed_target",
 ]
 
@@ -166,3 +171,196 @@ def speed_target(env: DeepRacerEnv) -> dict[str, torch.Tensor]:
     target = float(env.reward_params["target_speed"])
     terms["speed"] = -(env.v_forward - target).abs() * env.dt
     return terms
+
+
+# ---------------------------------------------------------------------------
+# speed_band: the owner's trapezoid speed band, weighted inside the formula
+# ---------------------------------------------------------------------------
+
+#: Every constant :func:`speed_band` reads, with the owner's defaults. All of
+#: them live in ``reward_params`` (hence in the spec hash and the HPO space);
+#: nothing is a module-level constant the reward silently closes over.
+SPEED_BAND_DEFAULTS: dict[str, float] = {
+    "v_ref": 2.0,       # m/s: progress is worth 1 per step at or above this
+    "w_prog": 1.0,      # per-metre progress, capped at 1 per control step
+    "w_band": 0.5,      # trapezoid speed-band weight
+    "w_centre": 0.3,    # track-relative centring weight
+    "w_grip": 1.0,      # corner-entry grip-excess weight
+    "w_rate": 0.05,     # longitudinal jerk (|a_t - a_{t-1}|) weight
+    "w_lap": 10.0,      # bonus per clean completed lap
+    "w_off": 10.0,      # terminal off-track penalty
+    "a_max": 9.81,      # m/s^2: lateral grip the tyres can supply
+    "v_lo": 1.5,        # m/s: bottom of the band plateau
+    "v_hi": 2.5,        # m/s: top of the band plateau
+    "v_cap": 3.0,       # m/s: above this the band pays nothing
+    "band_floor": 0.3,  # band value at standstill and at v_cap
+}
+
+
+def speed_band_params(env: DeepRacerEnv) -> dict[str, float]:
+    """Return the preset's constants from ``env.reward_params``, all required.
+
+    Args:
+        env: The live env holding ``reward_params``.
+
+    Returns:
+        Every name in :data:`SPEED_BAND_DEFAULTS` mapped to its float value.
+
+    Raises:
+        ValueError: If ``reward_params`` omits a name (so a preset can never
+            fall back to a hidden constant).
+    """
+    missing = sorted(set(SPEED_BAND_DEFAULTS) - set(env.reward_params))
+    if missing:
+        raise ValueError(
+            f"the speed_band reward needs reward_params missing {missing}; "
+            f"every constant is an argument (see SPEED_BAND_DEFAULTS)")
+    return {name: float(env.reward_params[name]) for name in SPEED_BAND_DEFAULTS}
+
+
+def band_speed_value(v: torch.Tensor, *, v_lo: float, v_hi: float,
+                     v_cap: float, floor: float) -> torch.Tensor:
+    """Evaluate the trapezoid band ``r_speed(v)`` the preset's second term uses.
+
+    Flat-topped: rises linearly from 0 at standstill to 1 at ``v_lo``, holds 1
+    through ``v_hi``, tapers linearly to ``floor`` at ``v_cap``, and pays 0
+    above ``v_cap`` (the hard "too fast" regime the taper warns about).
+
+    Args:
+        v: Forward speed (m/s), any shape.
+        v_lo: Bottom of the plateau (m/s).
+        v_hi: Top of the plateau (m/s).
+        v_cap: Speed above which the band pays nothing (m/s).
+        floor: Band value at standstill and at ``v_cap`` (fraction of 1).
+
+    Returns:
+        The band value, same shape as ``v``, in ``[0, 1]``.
+
+    Raises:
+        ValueError: If the band edges are not ordered ``0 < v_lo <= v_hi < v_cap``.
+    """
+    if not 0.0 < v_lo <= v_hi < v_cap:
+        raise ValueError(
+            f"speed_band needs 0 < v_lo <= v_hi < v_cap, got "
+            f"v_lo={v_lo}, v_hi={v_hi}, v_cap={v_cap}")
+    rise = floor * (v / v_lo).clamp(min=0.0, max=1.0)
+    taper = floor + (1.0 - floor) * ((v_cap - v) / (v_cap - v_hi)).clamp(0.0, 1.0)
+    value = torch.where(v < v_lo, rise, torch.where(v <= v_hi, torch.ones_like(v), taper))
+    return torch.where(v <= v_cap, value, torch.zeros_like(v))
+
+
+@dataclass
+class _BandHistory:
+    """One-step history ``speed_band`` needs and cannot read off the env.
+
+    The env exposes the current step only, so the jerk term and the lap bonus
+    need the previous control step's speed/acceleration and lap count. The
+    buffers live on the env (one per env object) and are refreshed every call.
+
+    Attributes:
+        v_prev: Forward speed (m/s) at the previous control step.
+        a_prev: Longitudinal acceleration (m/s^2) at the previous control step.
+        laps_prev: Completed-lap count at the previous control step.
+        n: Batch size the buffers were allocated for.
+        device: Device the buffers live on.
+    """
+
+    v_prev: torch.Tensor
+    a_prev: torch.Tensor
+    laps_prev: torch.Tensor
+    n: int
+    device: torch.device
+
+
+def _band_history(env: DeepRacerEnv) -> _BandHistory:
+    """Return the per-env history buffers, allocating them on first use.
+
+    Args:
+        env: The live env the preset is being evaluated against.
+
+    Returns:
+        The env's :class:`_BandHistory`, reset when the batch or device changed.
+    """
+    n = int(env.v_forward.shape[0])
+    device = env.v_forward.device
+    hist = getattr(env, "_speed_band_history", None)
+    if hist is None or hist.n != n or hist.device != device:
+        hist = _BandHistory(
+            v_prev=env.v_forward.detach().clone(),
+            a_prev=torch.zeros_like(env.v_forward).detach(),
+            laps_prev=env.laps.detach().clone(),
+            n=n, device=device)
+        env._speed_band_history = hist
+    return hist
+
+
+@reads("d_progress", "v_forward", "lateral", "half_width", "curvature_ahead",
+       "off_track", "up_z")
+def speed_band(env: DeepRacerEnv) -> torch.Tensor:
+    """The owner's trapezoid speed-band reward, weighted inside the formula.
+
+    One step is the sum of six terms: capped per-metre progress, the flat-top
+    speed band, track-relative centring, a corner-entry grip-excess penalty, a
+    longitudinal-jerk penalty and a per-clean-lap bonus, minus a terminal
+    off-track penalty. Every weight and every envelope edge comes from
+    ``reward_params`` (see :data:`SPEED_BAND_DEFAULTS`), so the reward is
+    searched through ``reward_params`` and needs no ``reward_scales``.
+
+    The jerk term reads the env's previous control step through
+    :class:`_BandHistory`; a row's first step after a respawn reports zero jerk
+    (the respawn is not a manoeuvre). The lap bonus pays once on the step the
+    count increments, and only if that step is on track. The off-track penalty
+    fires on the step the car leaves the road (the same predicate
+    ``mdp.check_termination`` uses), so a spec running this preset should set
+    ``crash_penalty=0`` to avoid charging the exit twice.
+
+    Args:
+        env: The live env, providing ``d_progress``, ``v_forward``, ``lateral``,
+            ``half_width``, ``half_width_term``, ``curvature_ahead``, ``laps``,
+            ``episode_length_buf``, ``dt``, ``cfg`` and ``reward_params``.
+
+    Returns:
+        The (N,) step reward itself (verbatim: no ``reward_scales`` involved).
+
+    Raises:
+        ValueError: If ``reward_params`` is missing a constant, or the band
+            edges are not ordered ``0 < v_lo <= v_hi < v_cap``.
+    """
+    p = speed_band_params(env)
+    v = env.v_forward
+    dt = env.dt
+
+    progress = torch.minimum(env.d_progress / (p["v_ref"] * dt),
+                             torch.ones_like(env.d_progress))
+    band = band_speed_value(v, v_lo=p["v_lo"], v_hi=p["v_hi"],
+                           v_cap=p["v_cap"], floor=p["band_floor"])
+    centre = torch.exp(-((env.lateral / env.half_width.clamp(min=0.1)) ** 2))
+
+    curvature = env.signals["curvature_ahead"] if hasattr(env, "signals") else (
+        getattr(env, "curvature_ahead", None))
+    if curvature is None:
+        curvature = env.track.curvature[env.track._ev, env.wp_idx]
+    grip_excess = (v ** 2 * curvature.abs() / p["a_max"] - 1.0).clamp(min=0.0)
+
+    hist = _band_history(env)
+    fresh = env.episode_length_buf <= 1          # first step after a respawn
+    accel = (v.detach() - hist.v_prev) / dt
+    jerk = (accel - hist.a_prev).abs() * (~fresh).float()
+    accel = accel * (~fresh).float()
+    lap_done = ((env.laps.detach() - hist.laps_prev) > 0.5) & (~fresh)
+
+    margin = float(env.cfg["termination"].get("off_track_margin", 0.0))
+    off = rules.is_off_track(env.lateral, env.half_width_term, margin)
+    clean_lap = lap_done & (~off)
+
+    hist.v_prev = v.detach().clone()
+    hist.a_prev = accel.detach().clone()
+    hist.laps_prev = env.laps.detach().clone()
+
+    return (p["w_prog"] * progress
+            + p["w_band"] * band
+            + p["w_centre"] * centre
+            - p["w_grip"] * grip_excess
+            - p["w_rate"] * jerk
+            + p["w_lap"] * clean_lap.float()
+            - p["w_off"] * off.float())
