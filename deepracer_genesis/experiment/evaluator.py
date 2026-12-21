@@ -50,6 +50,10 @@ class EvalRecord:
         scenario_bank: The CRN scenario bank this run replayed when
             ``spec.crn`` was on: ``{hash, path, episodes, version}`` (empty
             otherwise — "no bank", not "bank with an unknown hash").
+        episode_guard: The episode caps this run evaluated under: the lap
+            target, the pace floor, whether the time cap was derived, and the
+            per-track cap in seconds and whole control steps (empty when no
+            lap target was set).
         eval_conditions: The conditions the two eval paths actually ran under —
             ``{"periodic": {"sim", "active_knobs"}, "holdout": {"policy",
             "keep_dr", "active_knobs", "random_direction", "random_start"}}``.
@@ -72,6 +76,7 @@ class EvalRecord:
     determinism: dict = field(default_factory=dict)  # see docstring
     scenario_bank: dict = field(default_factory=dict)  # {hash, path, episodes, version}
     eval_conditions: dict = field(default_factory=dict)  # see docstring
+    episode_guard: dict = field(default_factory=dict)    # see docstring
     created_at: str = ""
 
     def save(self, run_dir: str) -> str:
@@ -162,7 +167,7 @@ def evaluate_policy(sim: DeepRacerEnv,
         Scalar metrics dict from aggregate_episodes(), plus ``scenario_hash``
         when a bank drove the rollout.
     """
-    steps = steps or sim.max_episode_length + 300
+    steps = steps or int(torch.as_tensor(sim.max_episode_length).max()) + 300
     n = sim.num_envs
     device = sim.device
     if scenarios is not None:
@@ -185,6 +190,7 @@ def evaluate_policy(sim: DeepRacerEnv,
     use_cost = cost_budget is not None and hasattr(sim, "cost_buf")
     streams = {k: [] for k in ("reward", "done", "progress_delta", "offtrack",
                                "flipped")}
+    timeouts = []
     # v3: the four termination predicates per step, apart from `streams` (which
     # feeds aggregate_episodes by name) so the per-episode term_reason counts
     # reach the eval record without the parquet. `time_out`/`nonfinite` are read
@@ -248,6 +254,9 @@ def evaluate_policy(sim: DeepRacerEnv,
             streams["progress_delta"].append(info["progress_delta"])
             streams["offtrack"].append(info["offtrack"] | info["flipped"])
             streams["flipped"].append(info["flipped"])
+            to = info.get("time_out")
+            timeouts.append(to if to is not None else torch.zeros(n, dtype=torch.bool,
+                                                                  device=device))
             term["off_track_raw"].append(info["offtrack"])
             term["flipped"].append(info["flipped"])
             term["nonfinite"].append(info.get("nonfinite"))
@@ -266,13 +275,25 @@ def evaluate_policy(sim: DeepRacerEnv,
             print(f"[telemetry] flush failed ({e}); eval metrics unaffected")
 
     stacked = {k: torch.stack(v) for k, v in streams.items()}
+    laps_target = getattr(sim, "laps_target", None)
     metrics = aggregate_episodes(
         control_dt=sim.dt,
         track_length=sim.track.total_len_env,
         cost=torch.stack(costs) if use_cost else None,
         cost_budget=cost_budget,
         term_reason=_term_reason_codes(term, device),
+        timeout=torch.stack(timeouts),
+        laps_target=laps_target,
         **stacked)
+    # The caps this rollout actually ran under: the record's per-track guard
+    # must be the sim's own number, not a re-derivation in the report.
+    guard = getattr(sim, "episode_time_guard_s", None)
+    if guard is not None:
+        metrics["episode_time_guard_s"] = float(torch.as_tensor(guard).max())
+        metrics["episode_time_guard_steps"] = int(
+            torch.as_tensor(sim.max_episode_length).max())
+    if laps_target is not None:
+        metrics["laps_target"] = int(laps_target)
     if bank is not None:
         # Identifies the exact episode list this eval replayed, so a record's
         # numbers can be re-derived and a comparison's arms checked for the
@@ -321,6 +342,8 @@ def aggregate_episodes(
     cost_budget: float | None = None,
     flipped: torch.Tensor | None = None,  # (T, N) bool: flip termination event
     term_reason: torch.Tensor | None = None,  # (T, N) uint8 telemetry.TERM_* codes
+    timeout: torch.Tensor | None = None,  # (T, N) bool: time-cap truncation
+    laps_target: int | None = None,        # success threshold for clean_completion
 ) -> dict:
     """Fold per-step streams into scalar metrics, counting only completed
     episodes and deriving laps from cumulative progress / track_length.
@@ -363,6 +386,13 @@ def aggregate_episodes(
             episode count per reason, so a summary can attribute halts
             without opening the parquet. Absent for callers that predate it,
             and no term key is emitted then.
+        timeout: Optional (T, N) bool; the time-cap truncation predicate. Adds
+            ``timeout_rate`` — an episode that ran out of time is reported as
+            a timeout, never folded into ``offtrack_rate`` or ``halt_rate``.
+        laps_target: Optional lap target an episode had to complete cleanly.
+            Sets ``clean_completion_rate`` to "at least this many clean laps"
+            and adds ``laps_completed`` (mean WHOLE laps driven). None keeps
+            the historical one-lap clean rule byte-identical.
 
     Returns:
         Metrics dict: episodes, mean_return, mean_progress_m, mean_episode_s,
@@ -384,7 +414,7 @@ def aggregate_episodes(
     ep_cost = torch.zeros(N, device=device)
 
     returns, progresses, lengths, lap_counts, offs, costs = ([] for _ in range(6))
-    halts, flips, terms = [], [], []
+    halts, flips, terms, timeouts = [], [], [], []
 
     for t in range(T):
         ep_return += reward[t]
@@ -410,6 +440,8 @@ def aggregate_episodes(
                 halts.append(offtrack[t][idx].float())
             if term_reason is not None:
                 terms.append(term_reason[t][idx])
+            if timeout is not None:
+                timeouts.append(timeout[t][idx].float())
             if cost is not None:
                 costs.append(ep_cost[idx])
             ep_return[idx] = 0
@@ -458,7 +490,12 @@ def aggregate_episodes(
     metrics["flip_rate"] = float(metrics["flips"] / episodes)
     # Clean laps (proposal.typ:1418): completed AND not halted. A subset of
     # `completed` by construction, so the rate is always <= completion_rate.
-    clean_completed = completed & (ep_halts == 0)
+    # With a lap target the bar is N clean laps (the same progress/track_length
+    # quantity the env terminates on); without one it stays the historical 1 lap.
+    if laps_target is None:
+        clean_completed = completed & (ep_halts == 0)
+    else:
+        clean_completed = (lap_counts >= float(laps_target) - 1e-6) & (ep_halts == 0)
     metrics["clean_completion_rate"] = float(clean_completed.float().mean())
     # Per-episode termination reasons (schema-v3 telemetry), flat int keys so
     # every consumer that filters metrics by isinstance(int|float) keeps
@@ -470,7 +507,56 @@ def aggregate_episodes(
         ep_terms = torch.cat(terms)
         for code, name in enumerate(TERM_REASONS):
             metrics[f"term_{name}"] = int((ep_terms == code).sum())
+    # Timeout visibility + whole-lap count, appended after every pre-existing
+    # key. A timeout is a time-cap truncation; an off-track exit is a halt.
+    # They are separate rates and must never be added together into one
+    # "failure" number.
+    if timeouts:
+        ep_timeouts = torch.cat(timeouts)
+        metrics["timeout_rate"] = float(ep_timeouts.mean())
+    else:
+        metrics["timeout_rate"] = 0.0
+    metrics["laps_completed"] = float(lap_counts.clamp(min=0.0).floor().mean())
     return metrics
+
+
+def episode_guard_block(spec: ExperimentSpec, holdout: dict | None = None) -> dict:
+    """Describe the episode caps a run evaluated under, per holdout track.
+
+    Reads the caps back off the holdout metrics (the sim's own numbers) rather
+    than re-deriving them, so a record can never claim a guard the rollout did
+    not run. Returns ``{}`` when the env has no lap target, which is what keeps
+    pre-existing records' ``episode_guard`` empty.
+
+    Args:
+        spec: The evaluated experiment spec.
+        holdout: ``{track: metrics}`` from :func:`evaluate_on_tracks`, or None.
+
+    Returns:
+        ``{"laps_target", "v_floor", "time_cap_derived", "per_track": {...}}``,
+        with each track's cap in seconds and control steps, or ``{}``.
+    """
+    env = spec.env
+    laps_target = getattr(env, "laps_target", None) if env is not None else None
+    if laps_target is None:
+        return {}
+    v_floor = getattr(env, "v_floor", None)
+    per_track = {}
+    for track, m in (holdout or {}).items():
+        if m.get("episode_time_guard_s") is None:
+            continue
+        per_track[track] = {
+            "time_cap_s": float(m["episode_time_guard_s"]),
+            "time_cap_steps": int(m.get("episode_time_guard_steps", 0)),
+            "laps_completed": float(m.get("laps_completed", 0.0)),
+            "timeout_rate": float(m.get("timeout_rate", 0.0)),
+        }
+    return {
+        "laps_target": int(laps_target),
+        "v_floor": float(v_floor) if v_floor is not None else None,
+        "time_cap_derived": getattr(env, "episode_length_s", None) is None,
+        "per_track": per_track,
+    }
 
 
 # ---------------------------------------------------------------------------

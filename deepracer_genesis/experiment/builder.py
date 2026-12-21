@@ -90,8 +90,16 @@ class Builder:
             cfg["termination"]["crash_penalty"] = env.crash_penalty
         if env.episode_length_s is not None:
             cfg["sim"]["episode_length_s"] = env.episode_length_s
+        elif env.laps_target is not None:
+            # No explicit cap: derive one per track from the lap target (the
+            # env resolves it per env; None here is the "derive" sentinel).
+            cfg["sim"]["episode_length_s"] = None
         if env.max_laps is not None:
             cfg["termination"]["max_laps"] = env.max_laps
+        if env.laps_target is not None:
+            cfg["termination"]["laps_target"] = env.laps_target
+        if env.v_floor is not None:
+            cfg["termination"]["v_floor"] = float(env.v_floor)
         # Control timing (ADR 0005): the decision period is dt * decimation,
         # so the spec's period becomes an integer decimation; the frame
         # interval becomes an integer stride over control steps. Rewards

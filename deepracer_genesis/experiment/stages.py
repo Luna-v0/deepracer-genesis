@@ -218,6 +218,12 @@ class FeatureEnvironment(Stage):
             30 s default (long tracks need more to be completable).
         max_laps: Truncate the episode after N completed laps (bootstrapped,
             no penalty), or None for endless episodes.
+        laps_target: End the episode SUCCESSFULLY once N full lap lengths have
+            been driven cleanly, or None for off. An off-track exit still ends
+            it early; an unset ``episode_length_s`` derives a per-track time
+            guard sized to make N laps achievable.
+        v_floor: Conservative pace floor (m/s) the derived guard divides by,
+            or None for the 1.2 m/s default.
         control_dt_s: Policy decision period in seconds (a whole multiple of
             the 0.01 s physics step), or None for the 0.02 s / 50 Hz default.
         KIND: Stage category tag (environment).
@@ -239,6 +245,8 @@ class FeatureEnvironment(Stage):
     max_speed: float | None = None     # action-cap speed in m/s
     episode_length_s: float | None = None   # None -> the 30 s config default
     max_laps: int | None = None        # truncate after N laps (None = endless)
+    laps_target: int | None = None     # end SUCCESSFULLY after N clean laps
+    v_floor: float | None = None       # pace floor for the derived time guard
     control_dt_s: float | None = None  # decision period (None -> 0.02 s)
 
     KIND = "environment"
@@ -259,6 +267,8 @@ class FeatureEnvironment(Stage):
             max_speed=self.max_speed,
             episode_length_s=self.episode_length_s,
             max_laps=self.max_laps,
+            laps_target=self.laps_target,
+            v_floor=self.v_floor,
             control_dt_s=self.control_dt_s,
             backend=self.backend, view=self.view,
             realtime_factor=self.realtime_factor,
@@ -296,6 +306,12 @@ class CameraEnvironment(Stage):
             30 s default (long tracks need more to be completable).
         max_laps: Truncate the episode after N completed laps (bootstrapped,
             no penalty), or None for endless episodes.
+        laps_target: End the episode SUCCESSFULLY once N full lap lengths have
+            been driven cleanly, or None for off. An off-track exit still ends
+            it early; an unset ``episode_length_s`` derives a per-track time
+            guard sized to make N laps achievable.
+        v_floor: Conservative pace floor (m/s) the derived guard divides by,
+            or None for the 1.2 m/s default.
         control_dt_s: Policy decision period in seconds (a whole multiple of
             the 0.01 s physics step), or None for the 0.02 s / 50 Hz default.
         frame_interval_s: Spacing of the stacked frames in seconds (a whole
@@ -328,6 +344,8 @@ class CameraEnvironment(Stage):
     max_speed: float | None = None     # action-cap speed in m/s
     episode_length_s: float | None = None   # None -> the 30 s config default
     max_laps: int | None = None        # truncate after N laps (None = endless)
+    laps_target: int | None = None     # end SUCCESSFULLY after N clean laps
+    v_floor: float | None = None       # pace floor for the derived time guard
     control_dt_s: float | None = None  # decision period (None -> 0.02 s)
     frame_interval_s: float | None = None   # stack spacing (None -> control period)
     obs_routing: dict | None = None    # Part K.3 vectors beside the frames
@@ -350,6 +368,8 @@ class CameraEnvironment(Stage):
             max_speed=self.max_speed,
             episode_length_s=self.episode_length_s,
             max_laps=self.max_laps,
+            laps_target=self.laps_target,
+            v_floor=self.v_floor,
             control_dt_s=self.control_dt_s,
             frame_interval_s=self.frame_interval_s,
             obs_routing=dict(self.obs_routing) if self.obs_routing is not None else None,

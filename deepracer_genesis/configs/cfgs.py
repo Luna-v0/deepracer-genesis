@@ -87,6 +87,8 @@ def get_env_cfg(vision: bool = False, track: str | list[str] = "reinvent_base",
             "crash_penalty": -10.0,
             "overspeed_limit": 3.5,     # m/s, for the offtrack_or_overspeed cost
             "max_laps": None,           # end the episode after N laps (None = endless)
+            "laps_target": None,        # end SUCCESSFULLY after N clean laps
+            "v_floor": 1.2,             # m/s pace floor the derived guard uses
         },
         "obs": {
             "lookahead_k": 10,

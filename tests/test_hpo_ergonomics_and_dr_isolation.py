@@ -100,6 +100,7 @@ def _stub_env(
     env.episode_length_buf = torch.zeros(num_envs, dtype=torch.long)
     env.laps = torch.zeros(num_envs)
     env.progress_m = torch.zeros(num_envs)
+    env.episode_progress_m = torch.zeros(num_envs)
     env.actions = torch.zeros(num_envs, 2)
     env.last_actions = torch.zeros(num_envs, 2)
     env.applied_actions = env.actions

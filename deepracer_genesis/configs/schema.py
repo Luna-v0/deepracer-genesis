@@ -15,7 +15,7 @@ class SimConfig(TypedDict):
 
     dt: float
     decimation: int
-    episode_length_s: float
+    episode_length_s: float | None   # None = derive a per-track guard from laps_target
     seed: int       # seeds the env-owned generators (actuation timing DR)
     track: str | list[str] | tuple[str, ...]   # name(s); list/tuple = multi-track
     backend: Literal["gpu", "cpu"]   # Genesis compute backend (Part M)
@@ -61,6 +61,8 @@ class TerminationConfig(TypedDict):
     crash_penalty: float
     overspeed_limit: float
     max_laps: int | None   # truncate the episode after N laps (None = endless)
+    laps_target: int | None   # SUCCESS terminal after N clean laps (None = off)
+    v_floor: float   # conservative pace floor (m/s) for the derived time guard
 
 
 class ObsConfig(TypedDict):

@@ -158,14 +158,18 @@ def compute_reward(env: DeepRacerEnv) -> None:
 def check_termination(env: DeepRacerEnv) -> None:
     """Set the termination (and, under the CMDP framing, cost) buffers for the step.
 
-    Evaluates the off-track and flipped predicates and writes the per-env termination buffers.
+    Evaluates the off-track, flipped, time-cap and lap-target predicates and
+    writes the per-env termination buffers. The time cap is always a TIMEOUT;
+    reaching ``laps_target`` is a separate SUCCESS terminal, so the two are
+    never conflated in the metrics or in the runner's bootstrapping.
 
     Args:
         env: The live DeepRacer env; reads ``lateral``, ``half_width``,
             ``half_width_term``, ``up_z``,
-            ``v_forward``, ``laps``, ``episode_length_buf``,
-            ``max_episode_length``, ``emit_cost``, ``cost_fn``, and ``cfg``,
-            and writes the termination (and cost) buffers listed above.
+            ``v_forward``, ``laps``, ``episode_progress_m``, ``track``,
+            ``episode_length_buf``, ``max_episode_length``, ``emit_cost``,
+            ``cost_fn``, and ``cfg``, and writes the termination (and cost)
+            buffers listed above.
     """
     cfg = env.cfg
     off = rules.is_off_track(env.lateral, env.half_width_term, cfg["termination"]["off_track_margin"])
@@ -179,6 +183,17 @@ def check_termination(env: DeepRacerEnv) -> None:
         # terminal-no-bootstrap end would pay the policy to hover short of the
         # line and keep farming per-step bonuses.
         env.time_out_buf = env.time_out_buf | (env.laps >= max_laps)
+    laps_target = cfg["termination"].get("laps_target")
+    if laps_target is not None:
+        # The owner's lap target: N full lap LENGTHS driven from the spawn (the
+        # same progress/track_length quantity the holdout calls mean_laps), a
+        # true success terminal — no bootstrap, no crash penalty. An off-track
+        # or flipped step that happens to reach the distance is a failure, not
+        # a clean finish, so those win the tie.
+        reached = env.episode_progress_m >= laps_target * env.track.total_len_env
+        env.success_buf = reached & (~off) & (~flipped)
+    else:
+        env.success_buf = torch.zeros_like(off)
     if env.emit_cost:
         # CMDP framing: offtrack is a COST, not a termination — declare
         # "violate at most `budget`" instead of hand-tuning a penalty.
@@ -186,7 +201,7 @@ def check_termination(env: DeepRacerEnv) -> None:
         hard_off = rules.is_off_track(env.lateral, env.half_width_term,
                                       cfg["termination"]["off_track_margin"] + 0.4)
         env.offtrack_buf = hard_off
-        env.reset_buf = hard_off | flipped | env.time_out_buf
+        env.reset_buf = hard_off | flipped | env.time_out_buf | env.success_buf
         cost = off.float() + flipped.float()
         if env.cost_fn == "offtrack_or_overspeed":
             cost += (env.v_forward > cfg["termination"].get("overspeed_limit", 3.5)).float()
@@ -196,7 +211,7 @@ def check_termination(env: DeepRacerEnv) -> None:
         env.cost_episode_sum += cost
     else:
         env.offtrack_buf = off
-        env.reset_buf = off | flipped | env.time_out_buf
+        env.reset_buf = off | flipped | env.time_out_buf | env.success_buf
         # terminal penalty for genuine failures (not timeouts). Accumulated
         # into episode_sums under the reserved `crash_penalty` key (P11) so
         # the per-term TB breakdown sums to the reward the learner saw.

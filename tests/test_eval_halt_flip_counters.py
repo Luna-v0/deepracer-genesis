@@ -22,7 +22,8 @@ L = 10.0   # track length used throughout
 # additive keys trailing the 2026-11-20 legacy golden values; the clean-lap
 # rate (2026-11-22) joins them so the byte-identical guards below keep
 # comparing only the pre-existing metrics.
-NEW_KEYS = ("halts", "halt_rate", "flips", "flip_rate", "clean_completion_rate")
+NEW_KEYS = ("halts", "halt_rate", "flips", "flip_rate", "clean_completion_rate",
+            "timeout_rate", "laps_completed")
 
 
 def _streams(T: int, N: int, ends, halt_at=(), flip_at=()) -> dict:

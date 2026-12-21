@@ -18,7 +18,7 @@ import torch
 
 from ..physics.limits import MAX_SPEED
 from ..seeding import seed_everything
-from .evaluator import EvalRecord, evaluate_policy
+from .evaluator import EvalRecord, episode_guard_block, evaluate_policy
 from .spec import control_period_s
 
 if TYPE_CHECKING:
@@ -809,21 +809,28 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
         ckpt = ""
     keeper.finish(ckpt)
 
-    holdout = _holdout_eval(spec, policy, runner, run_dir, frames)
-
     record = EvalRecord(
         spec_id=spec.id(), spec=spec.to_dict(), seed=spec.seed,
         group=spec.group, variant=spec.variant,
-        metrics=metrics, eval_history=eval_history, holdout=holdout,
+        metrics=metrics, eval_history=eval_history, holdout={},
         onboard_feature_caps=_onboard_feature_caps(sim),
         determinism=det_block,
         eval_conditions=_eval_conditions(spec),
+        episode_guard=episode_guard_block(spec, {}),
         train={"wall_clock_s": round(wall, 1),
                "total_env_steps": done_iters * per_iter,
                "steps_per_s": round(done_iters * per_iter / max(wall, 1e-9), 1),
                "checkpoint": ckpt, "backend": "rsl_rl",
                "early_stopped": early_stopped, **keeper.summary()},
     )
+    # Written BEFORE the holdout: that eval builds a second simulator beside the
+    # training one, and at the camera VRAM ceiling the extra context can fail to
+    # map (a CUDA OOM aborts the process — not a Python exception the holdout's
+    # own guard can catch), which would otherwise lose a finished run's record.
+    record.save(run_dir)
+
+    record.holdout = _holdout_eval(spec, policy, runner, run_dir, frames)
+    record.episode_guard = episode_guard_block(spec, record.holdout)
     record.save(run_dir)
 
     # per-track scalars (track/<track>/...): the dashboard group only exists in
@@ -1085,6 +1092,7 @@ def run_distill(
         onboard_feature_caps=_onboard_feature_caps(sim),
         determinism=det_block,
         eval_conditions=_eval_conditions(spec),
+        episode_guard=episode_guard_block(spec, holdout),
         train={"wall_clock_s": round(wall, 1),
                "total_env_steps": done_iters * per_iter,
                "steps_per_s": round((done_iters - start_iter) * per_iter

@@ -168,6 +168,7 @@ def test_kept_direction_drives_reset_sampling(monkeypatch):
     env.episode_length_buf = torch.zeros(n, dtype=torch.long)
     env.laps = torch.zeros(n)
     env.progress_m = torch.zeros(n)
+    env.episode_progress_m = torch.zeros(n)
     env.actions = torch.zeros(n, 2)
     env.last_actions = torch.zeros(n, 2)
     env.applied_actions = env.actions

@@ -255,7 +255,12 @@ class DeepRacerEnv:
 
         sim = env_cfg["sim"]
         self.dt = sim["dt"] * sim["decimation"]  # control dt
-        self.max_episode_length = math.ceil(sim["episode_length_s"] / self.dt)
+        # Episode step budget. ``None`` seconds means "derive one per track"
+        # from ``termination.laps_target``: the guard is resolved AFTER the
+        # track is built, because it needs each env's own lap length.
+        self.laps_target = env_cfg["termination"].get("laps_target")
+        episode_length_s = sim["episode_length_s"]
+        self.episode_time_guard_s: torch.Tensor | None = None
 
         track = sim["track"]
         names = track if isinstance(track, (list, tuple)) else [track]
@@ -265,6 +270,23 @@ class DeepRacerEnv:
         tiling = self.vision and len(names) > 1
         grid_spacing = sim.get("track_grid_spacing", 100.0) if tiling else 0.0
         self.track = MultiTrack(names, num_envs, self.device, grid_spacing=grid_spacing)
+
+        if episode_length_s is None and self.laps_target is not None:
+            # Per-env guard sized so ``laps_target`` laps are comfortably
+            # achievable at ``v_floor`` (configs/lap_guard.py is the one source
+            # of the formula, so eval and the record derive the same number).
+            from ..configs.lap_guard import V_FLOOR_DEFAULT, lap_guard_s, lap_guard_steps
+            v_floor = env_cfg["termination"].get("v_floor", V_FLOOR_DEFAULT)
+            self.episode_time_guard_s = lap_guard_s(
+                self.track.total_len_env, self.laps_target, v_floor)
+            self.max_episode_length = lap_guard_steps(self.episode_time_guard_s, self.dt)
+        else:
+            if episode_length_s is None:       # defensive: no lap target either
+                episode_length_s = 30.0
+            self.max_episode_length = math.ceil(episode_length_s / self.dt)
+            self.episode_time_guard_s = torch.full(
+                (num_envs,), float(episode_length_s),
+                device=self.device, dtype=torch.float32)
 
         # view="gui" opens the interactive Genesis viewer window (Part M); the
         # explicit show_viewer arg still works and either one enables it.
@@ -445,6 +467,13 @@ class DeepRacerEnv:
         self.reset_buf = torch.ones(N, device=self.device, dtype=torch.bool)
         self.rew_buf = torch.zeros(N, device=self.device)
         self.time_out_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
+        # a SUCCESS terminal (laps_target reached) is its own buffer: it must
+        # never be folded into time_out_buf, or the metrics cannot tell "too
+        # slow to finish" from "finished the race".
+        self.success_buf = torch.zeros(N, device=self.device, dtype=torch.bool)
+        # metres driven since the episode's own spawn: the lap-target quantity
+        # (progress/track_length), identical to the evaluator's mean_laps.
+        self.episode_progress_m = torch.zeros(N, device=self.device)
         self.actions = torch.zeros(N, 2, device=self.device)
         self.last_actions = torch.zeros(N, 2, device=self.device)
         if self._act_delay > 0:      # ring buffer of the last k commands (action DR)
@@ -733,6 +762,8 @@ class DeepRacerEnv:
             "offtrack": self.offtrack_buf.clone(),
             "flipped": self.flipped_buf.clone(),
             "time_out": self.time_out_buf.clone(),
+            "success": self.success_buf.clone(),
+            "laps_done": self.episode_progress_m.clone() / self.track.total_len_env.clamp(min=1e-6),
             "nonfinite": self.nonfinite_buf.clone(),
             "terminal_state": self.state_buf.clone(),
         }
@@ -836,6 +867,9 @@ class DeepRacerEnv:
             self.dir_sign, max_step)
         if env_ids is not None and len(env_ids) > 0:
             self.d_progress[env_ids] = 0.0
+        # cumulative distance from this episode's spawn (the lap-target score);
+        # fresh resets contribute zero because their d_progress was just zeroed
+        self.episode_progress_m += self.d_progress
         # wrap through the finish line while moving forward = one lap completed
         self.laps += (crossed & (self.d_progress > 0)).float()
         self.progress_m = new_progress
@@ -970,6 +1004,7 @@ class DeepRacerEnv:
 
         self.episode_length_buf[env_ids] = 0
         self.laps[env_ids] = 0.0
+        self.episode_progress_m[env_ids] = 0.0
         self.actions[env_ids] = 0.0
         self.last_actions[env_ids] = 0.0
         if self._timing is None and self.applied_actions is not self.actions:

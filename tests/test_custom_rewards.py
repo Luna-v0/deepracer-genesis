@@ -163,6 +163,8 @@ def test_empty_reward_params_keep_pre_p12_content_hashes():
     for key in ("telemetry_envs", "keep_checkpoints", "best_metric"):
         payload["eval"].pop(key)                     # ADR 0004: output-only
     payload["eval"]["charts"] = True    # canonicalised: output-only, not identity
+    if not payload["eval"].get("keep_dr"):
+        payload["eval"].pop("keep_dr", None)   # nominal holdout: absent from id()
     if not payload.get("crn"):
         payload.pop("crn", None)
         payload.pop("crn_episodes", None)

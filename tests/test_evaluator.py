@@ -170,4 +170,5 @@ def test_clean_leq_completion_on_random_streams():
         m = aggregate_episodes(control_dt=0.02, track_length=L, **s)
         assert "clean_completion_rate" in m
         assert m["clean_completion_rate"] <= m["completion_rate"] + 1e-9
-        assert list(m)[-1] == "clean_completion_rate"
+        # still additive: only the laps_target-era keys are appended after it
+        assert list(m)[-3:] == ["clean_completion_rate", "timeout_rate", "laps_completed"]

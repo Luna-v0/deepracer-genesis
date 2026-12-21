@@ -415,6 +415,7 @@ _OUTPUT_ONLY_EVAL = ("telemetry_envs", "keep_checkpoints", "best_metric")
 #: ``EnvSpec`` fields added after launch: absent from ``id()`` while None, so
 #: pre-existing hashes and run dirs stay valid (absent == the old default)
 HASH_EXEMPT_ENV_WHEN_NONE = ("crash_penalty", "episode_length_s", "max_laps",
+                             "laps_target", "v_floor",
                              "control_dt_s", "frame_interval_s",
                              "camera_tilt_deg", "look", "obs_noise")
 #: ``ActionDRSpec`` timing fields: absent from ``id()`` while unset (falsy)
@@ -460,6 +461,10 @@ class EnvSpec:
         crash_penalty: terminal off-track/flip penalty override (None = -10.0).
         episode_length_s: episode time limit override in seconds (None = 30.0).
         max_laps: truncate the episode after N completed laps (None = endless).
+        laps_target: terminate SUCCESSFULLY once N full lap lengths have been
+            driven cleanly (None = off; an off-track exit still ends early).
+        v_floor: conservative pace floor (m/s) for the per-track time guard a
+            ``laps_target`` derives (None = 1.2 m/s).
         control_dt_s: policy decision period in seconds, a whole multiple of
             the 0.01 s physics step (None = the 0.02 s / 50 Hz default).
         frame_interval_s: spacing of the stacked camera frames in seconds, a
@@ -544,6 +549,14 @@ class EnvSpec:
     # bootstrapped truncation like the time cap — no penalty), None keeps the
     # endless default. Excluded from id() when None (hash-stable).
     max_laps: int | None = None
+    # lap-target episode end (success): N terminates the episode once N full
+    # lap lengths have been driven cleanly — a true terminal, never a timeout.
+    # An off-track exit still ends the episode early. Excluded from id() when
+    # None (hash-stable).
+    laps_target: int | None = None
+    # pace floor (m/s) the derived per-track time guard divides by; None keeps
+    # the 1.2 m/s default and is excluded from id() (hash-stable).
+    v_floor: float | None = None
     # control timing (ADR 0005): the decision period the policy acts at, and
     # the spacing of the frames it sees stacked. Both are whole multiples of
     # their base (physics step / control period) and both are excluded from
@@ -1093,6 +1106,21 @@ class ExperimentSpec:
             raise SpecError(
                 "max_laps must be an int >= 1 (or None for endless episodes); "
                 "got %r" % (env.max_laps,))
+        laps_target = getattr(env, "laps_target", None)
+        if laps_target is not None and (
+                not isinstance(laps_target, int)
+                or isinstance(laps_target, bool) or laps_target < 1):
+            raise SpecError(
+                "laps_target must be an int >= 1 (or None for no lap target); "
+                "got %r" % (laps_target,))
+        v_floor = getattr(env, "v_floor", None)
+        if v_floor is not None and (
+                isinstance(v_floor, bool)
+                or not isinstance(v_floor, (int, float))
+                or not math.isfinite(v_floor) or v_floor <= 0.0):
+            raise SpecError(
+                "v_floor must be a finite number > 0 m/s (or None for the "
+                "1.2 default); got %r" % (v_floor,))
         # an inverted or empty action range: the stock navigation node rejects
         # the exported metadata at load ("Incorrect action space values") and
         # training would see a degenerate (reversed/zero-width) speed command.
