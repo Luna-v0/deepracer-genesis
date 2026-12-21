@@ -1926,3 +1926,35 @@ def test_server_serves_the_models_view(campaign_tree):
         assert "Analysis" in json.dumps(config)
     finally:
         demo.close()
+
+
+def test_telemetry_rates_follow_the_record_rule(tmp_path):
+    run = _write_run(str(tmp_path), "p", "c", 1, 0.5, reward=1)
+    for name in ("final.parquet", "holdout_track_0.parquet"):
+        _write_telemetry(run, "track_0", halts=1, episodes=3, name=name)
+    ref = app.load_run(run)
+    assert app.holdout_outcomes(ref)[0]["episodes"] == 3
+    assert app.learning_curve_series(ref, "track_0")["y"] == [pytest.approx(2 / 3)]
+    ref.record.metrics["episode_rule"] = "first_per_env"
+    assert app.holdout_outcomes(ref)[0]["episodes"] == 1
+    assert app.final_outcomes(ref)[0]["clean"] == 0
+    assert app.learning_curve_series(ref, "track_0")["y"] == [0]
+    assert app.halt_points(ref)[1]["track_0"] == {"episodes": 1, "halts": 1}
+    assert app.track_checkpoint_rows(ref)["track_0"][0]["episodes"] == 1
+    _write_telemetry(run, "track_0", halts=0, episodes=3)
+    ref.record.metrics["laps_target"] = 2
+    assert app.learning_curve_series(ref, "track_0")["y"] == [0]
+
+
+def test_physics_failure_in_first_episode_is_a_dashboard_halt(tmp_path):
+    run = _write_run(str(tmp_path), "p", "c", 1, 0.5, reward=1)
+    _write_telemetry(run, "track_0", halts=0, episodes=2)
+    path = os.path.join(run, "telemetry", "final.parquet")
+    df = pd.read_parquet(path)
+    df.loc[df["done"] & (df["episode"] == 0), "term_reason"] = "nan"
+    df.to_parquet(path)
+    ref = app.load_run(run)
+    ref.record.metrics["episode_rule"] = "first_per_env"
+    assert app.final_outcomes(ref)[0]["halts"] == 1
+    assert app.learning_curve_series(ref, "track_0")["y"] == [0]
+    assert app.halt_points(ref)[1]["track_0"]["halts"] == 1

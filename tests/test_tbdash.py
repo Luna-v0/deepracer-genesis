@@ -474,3 +474,11 @@ def test_track_detail_marks_only_episodes_that_ended():
     fig = tbdash._track_detail_figure(df.drop(index=last), TRACK_A)
     marks = [t for t in fig.data if t.mode == "markers"]
     assert sum(len(t.x) for t in marks) == n_ep - 1
+
+
+def test_mixed_episode_rules_warn():
+    old = {"holdout": HOLDOUT["R1"]}
+    new = {"metrics": {"episodes": 64, "episode_rule": "first_per_env"}}
+    assert not tbdash.episode_rule_warning([old, old])
+    assert not tbdash.episode_rule_warning([new, new])
+    assert "Mixed episode counting rules" in tbdash.episode_rule_warning([old, new])

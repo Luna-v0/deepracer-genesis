@@ -821,7 +821,7 @@ class EvalConfig:
         real_tracks: out-of-loop holdout tracks evaluated INDEPENDENTLY (a fresh
             single-track sim per track); empty = no holdout eval.
         eval_num_envs: parallel envs for each eval rollout.
-        eval_episodes: episodes per eval (None = derive from the rollout window).
+        eval_episodes: Reserved for compatibility. Each env scores one attempt.
         charts: whether to render eval figures — periodic/holdout trajectory
             images and the run's ``charts/`` folder (matplotlib, optional
             extra). Output only: False changes no record, metric or checkpoint.

@@ -106,6 +106,7 @@ _COUNT_COLUMNS = (
     "dt",
     "done",
     "off_track",
+    "term_reason",
 )
 
 #: models drawn on the MODELS learning curve (each may read its eval parquets)
@@ -171,17 +172,6 @@ _HALT_COLUMNS = (
     "done",
     "off_track",
     "term_reason",
-)
-
-#: telemetry columns the per-track learning curve aggregates
-_CURVE_COLUMNS = (
-    "track",
-    "env",
-    "episode",
-    "progress_delta",
-    "track_len",
-    "done",
-    "off_track",
 )
 
 #: telemetry columns the trajectory panel reads (a projected read)
@@ -1292,25 +1282,25 @@ def status_markdown(payload: dict) -> str:
     return "\n".join(lines)
 
 
-def _track_curve_rate(path: str, track: str) -> float | None:
-    """One eval's clean-completion rate on one track, from its telemetry.
+def _eval_frames(ref: RunRef, path: str, columns: Sequence[str]) -> pd.DataFrame:
+    """Select the attempts scored by this run, preserving legacy telemetry."""
+    df = telemetry.load_telemetry(path, columns=columns)
+    metrics = ref.record.metrics
+    if metrics.get("episode_rule") == "first_per_env":
+        df = df[df["episode"] == 0]
+        if "term_reason" in df and "off_track" in df:
+            # Legacy off_track already includes flips. Include physics failures
+            # in the dashboard halt mask without changing the stored parquet.
+            df = df.assign(halt=df["off_track"] | df["term_reason"].eq("nan"))
+        df.attrs["first_per_env"] = True
+        df.attrs["laps_target"] = metrics.get("laps_target")
+    return df
 
-    The periodic eval history records run-level rates only; a per-track
-    training point has to be re-derived from that eval's telemetry. The
-    definition matches the evaluator's: an episode completed when its lap
-    progress reaches one track length, and clean when it never left the
-    corridor.
 
-    Args:
-        path: The eval's telemetry parquet.
-        track: Track to score.
-
-    Returns:
-        The clean-completion rate, or None when the file is unreadable, has
-        no rows for the track, or records no finished episode.
-    """
+def _track_curve_rate(ref: RunRef, path: str, track: str) -> float | None:
+    """Recompute a per-track point from the recorded subset of environments."""
     try:
-        df = telemetry.load_telemetry(path, columns=_CURVE_COLUMNS)
+        df = _eval_frames(ref, path, _COUNT_COLUMNS)
     except Exception as e:  # noqa: BLE001
         print(f"[dash] no per-track curve for {path} ({type(e).__name__}: {e})")
         return None
@@ -1321,6 +1311,10 @@ def _track_curve_rate(path: str, track: str) -> float | None:
     d = df[df["track"] == track]
     if d.empty:
         return None
+    if d.attrs.get("first_per_env"):
+        if not {"off_track", "dt"} <= set(d.columns):
+            return None
+        return _holdout_counts(d)["clean"]
     grouped = d.groupby(["env", "episode"], observed=True)
     laps = grouped["progress_delta"].sum() / max(float(d["track_len"].iloc[0]), 1e-9)
     done = grouped["done"].any()
@@ -1376,7 +1370,7 @@ def learning_curve_series(
             # a holdout eval is only ever the final per-track point
             hold = os.path.join(directory, f"holdout_{track}.parquet")
             path = hold if os.path.isfile(hold) else path
-        value = _track_curve_rate(path, track) if os.path.isfile(path) else None
+        value = _track_curve_rate(ref, path, track) if os.path.isfile(path) else None
         if value is None:
             missing.append(int(frames))
             continue
@@ -1866,7 +1860,7 @@ def halt_points(ref: RunRef, track: str | None = None) -> tuple[list[dict], dict
     frames = []
     for path in _halt_sources(ref, track):
         try:
-            frames.append(telemetry.load_telemetry(path, columns=_HALT_COLUMNS))
+            frames.append(_eval_frames(ref, path, _HALT_COLUMNS))
         except Exception as e:  # noqa: BLE001
             print(f"[dash] no halts for {ref.name} ({type(e).__name__}: {e})")
     if not frames:
@@ -1882,12 +1876,17 @@ def halt_points(ref: RunRef, track: str | None = None) -> tuple[list[dict], dict
         labels.append("(unknown)")
         codes[codes < 0] = len(labels) - 1
     done_values = done.to_numpy(dtype=bool)
-    episodes = np.bincount(codes, weights=done_values.astype(float))
+    scored = (df["step"].to_numpy() == 0 if df.attrs.get("first_per_env")
+              else done_values)
+    episodes = np.bincount(codes, weights=scored.astype(float))
     totals = {
         str(label): {"halts": 0, "episodes": int(episodes[i])}
         for i, label in enumerate(labels)
     }
-    if "term_reason" in df.columns:
+    if df.attrs.get("first_per_env"):
+        halt = done_values & df.get("halt", df["off_track"]).to_numpy(dtype=bool)
+        exits = df.loc[halt, ["x", "y"]].astype(float)
+    elif "term_reason" in df.columns:
         halt = done_values & (df["term_reason"].to_numpy() == "off_track")
         exits = df.loc[halt, ["x", "y"]].astype(float)
     elif "off_track" in df.columns:
@@ -2717,7 +2716,7 @@ def track_checkpoint_rows(ref: RunRef) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for checkpoint in trajectory_checkpoints(ref):
         try:
-            df = telemetry.load_telemetry(checkpoint["path"], columns=_CHECKPOINT_COLUMNS)
+            df = _eval_frames(ref, checkpoint["path"], _CHECKPOINT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
             print(
                 f"[dash] checkpoint {checkpoint['path']} unreadable "
@@ -2740,7 +2739,7 @@ def track_checkpoint_rows(ref: RunRef) -> dict[str, list[dict]]:
     step = _record_step(ref)
     for path in sorted(glob.glob(os.path.join(ref.frames_dir or "", "holdout_*.parquet"))):
         try:
-            d = telemetry.load_telemetry(path, columns=_CHECKPOINT_COLUMNS)
+            d = _eval_frames(ref, path, _CHECKPOINT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
             print(
                 f"[dash] holdout {_track_from_path(path)!r} unreadable "
@@ -3302,7 +3301,7 @@ def _checkpoint_frames(
         if not path or not os.path.isfile(path):
             continue
         try:
-            df = telemetry.load_telemetry(path, columns=_CHECKPOINT_COLUMNS)
+            df = _eval_frames(ref, path, _CHECKPOINT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - an unreadable file is a view state
             print(f"[dash] checkpoint {path} unreadable ({type(e).__name__}: {e})")
             continue
@@ -3467,7 +3466,7 @@ def trajectory_payload(
         "error": None,
     }
     try:
-        df = telemetry.load_telemetry(path, columns=_TRAJ_COLUMNS)
+        df = _eval_frames(ref, path, _TRAJ_COLUMNS)
     except Exception as e:  # noqa: BLE001 - the panel states the failure
         return {**empty, "error": f"telemetry unreadable ({type(e).__name__}: {e})"}
     d = df[df["track"] == track] if "track" in df.columns else df
@@ -3812,11 +3811,8 @@ def _telemetry_tracks(path: str, df: pd.DataFrame) -> list[str]:
 def _holdout_counts(df: pd.DataFrame) -> dict:
     """Evaluator-shaped outcome counts from one holdout telemetry table.
 
-    The definitions match ``experiment.evaluator.aggregate_episodes``: only
-    episodes that ended inside the window count, completion is cumulative
-    progress reaching one track length, a halt is the terminal row's
-    ``off_track`` (the recorder's ``offtrack | flipped``), clean is completed
-    and not halted, and mean speed is the mean of progress / episode time.
+    Legacy files count finished episodes. First-attempt files retain every
+    recorded environment, including any cut short by the rollout window.
 
     Args:
         df: A ``holdout_<track>.parquet`` telemetry table.
@@ -3833,7 +3829,8 @@ def _holdout_counts(df: pd.DataFrame) -> dict:
     if missing:
         raise ValueError(f"missing columns {sorted(missing)}")
     done = df["done"].astype(bool)
-    if not done.any():
+    first = df.attrs.get("first_per_env", False)
+    if not first and not done.any():
         return {
             "episodes": 0,
             "completion": float("nan"),
@@ -3844,20 +3841,32 @@ def _holdout_counts(df: pd.DataFrame) -> dict:
     keys = ["env", "episode"]
     grouped = df.groupby(keys, observed=True)
     ended = grouped["done"].any()
-    progress = grouped["progress_delta"].sum()
+    if first:
+        # Match the evaluator's float32 addition order at lap boundaries.
+        progress = grouped["progress_delta"].agg(
+            lambda x: x.to_numpy(dtype=np.float32).cumsum()[-1]
+        )
+    else:
+        progress = grouped["progress_delta"].sum()
     track_len = grouped["track_len"].first()
     steps = grouped.size()
     dt = grouped["dt"].first()
-    terminal = df[done].groupby(keys, observed=True)["off_track"].max()
+    flag = "halt" if "halt" in df else "off_track"
+    terminal = df[done].groupby(keys, observed=True)[flag].max()
     halt = terminal.reindex(ended.index, fill_value=False).astype(bool)
     completed = (progress >= track_len) & ended
-    episodes = int(ended.sum())
+    target = df.attrs.get("laps_target")
+    reached = completed if target is None else (
+        (progress / track_len >= target - 1e-6) & ended
+    )
+    episodes = len(ended) if first else int(ended.sum())
+    speed = progress / (steps * dt)
     return {
         "episodes": episodes,
         "completion": float(completed.sum() / episodes),
-        "clean": float((completed & ~halt).sum() / episodes),
+        "clean": float((reached & ~halt).sum() / episodes),
         "halts": int(halt.sum()),
-        "mean_speed": float((progress / (steps * dt))[ended].mean()),
+        "mean_speed": float(speed.mean() if first else speed[ended].mean()),
     }
 
 
@@ -3887,7 +3896,7 @@ def holdout_payload(ref: RunRef) -> dict:
     found: list[str] = []
     for path in files:
         try:
-            df = telemetry.load_telemetry(path, columns=_HOLDOUT_COLUMNS)
+            df = _eval_frames(ref, path, _HOLDOUT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad track never hides the rest
             print(
                 f"[dash] holdout telemetry {_track_from_path(path)!r} unreadable "
@@ -3973,7 +3982,7 @@ def final_outcomes(ref: RunRef) -> list[dict]:
     final = os.path.join(directory, "final.parquet")
     if os.path.isfile(final):
         try:
-            df = telemetry.load_telemetry(final, columns=_COUNT_COLUMNS)
+            df = _eval_frames(ref, final, _COUNT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - an unreadable file is a view state
             print(f"[dash] final checkpoint unreadable ({type(e).__name__}: {e})")
             df = None
@@ -3990,7 +3999,7 @@ def final_outcomes(ref: RunRef) -> list[dict]:
                 }
     for path in sorted(glob.glob(os.path.join(directory, "holdout_*.parquet"))):
         try:
-            d = telemetry.load_telemetry(path, columns=_COUNT_COLUMNS)
+            d = _eval_frames(ref, path, _COUNT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
             print(
                 f"[dash] holdout {_track_from_path(path)!r} unreadable "
@@ -4803,9 +4812,11 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         """Header line: the study in scope, the counts, and the root path."""
         total = len(state["scan"])
         if state["study"]:
+            warning = tbdash.episode_rule_warning(ref.record for ref in state["runs"])
             return (
                 f"**`{state['study']}`** · {len(state['runs']):,} of {total:,} runs"
                 f" · root `{root}`"
+                + (f"\n\n{warning}" if warning else "")
             )
         return (
             f"**No study selected** · {total:,} runs in "

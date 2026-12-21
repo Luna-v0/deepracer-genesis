@@ -40,7 +40,7 @@ import numpy as np
 from . import stats
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     import pandas as pd
     import plotly.graph_objects as go
@@ -231,6 +231,19 @@ def _eval_step(data: dict) -> int:
             return int(frames)
     total = (data["spec"] or {}).get("total_env_steps")
     return int(total) if total is not None else 0
+
+
+def episode_rule_warning(records: Iterable[EvalRecord | dict]) -> str:
+    """Flag comparisons between legacy and first-attempt scores."""
+    rules = set()
+    for record in records:
+        data = _as_dict(record)
+        for metrics in data["holdout"].values() or [data["metrics"]]:
+            if "episodes" in metrics or "episode_rule" in metrics:
+                rules.add(metrics.get("episode_rule", "all_finished"))
+    if len(rules) > 1:
+        return "**Warning** Mixed episode counting rules can bias comparisons."
+    return ""
 
 
 def tracks_leaderboard(runs: dict[str, EvalRecord | dict]) -> list[dict]:
@@ -1723,6 +1736,9 @@ def write_dashboard(runs: dict[str, EvalRecord | dict], logdir: str, *,
         with SummaryWriter(os.path.join(logdir, run_name)) as w:
             log_run(w, record, run_name=run_name,
                     track_frames_dir=frames_dirs.get(run_name), step=step)
+    warning = episode_rule_warning(runs.values())
+    if warning:
+        print(f"[tbdash] {warning}")
     rows = tracks_leaderboard(runs)
     track_names = [r["track"] for r in rows]
     dash_step = (step if step is not None else
@@ -1735,6 +1751,8 @@ def write_dashboard(runs: dict[str, EvalRecord | dict], logdir: str, *,
         layout = _custom_scalars_layout(track_names)
         if layout["tracks"]:
             w.add_custom_scalars(layout)
+        if warning:
+            w.add_text("leaderboard/warning", warning, 0)
         w.add_text("leaderboard/tracks", _tracks_leaderboard_md(runs), 0)
         w.add_text("leaderboard/runs", _runs_leaderboard_md(runs), 0)
         for track in track_names:
