@@ -86,6 +86,17 @@ V3_COLUMNS = ("roll", "pitch", "up_z", "ang_vel_x", "ang_vel_y", "ang_vel_z",
 #: ``state28`` is the full proprio ``state`` vector as a flat list column.
 COLUMNS = V1_COLUMNS + V2_COLUMNS + V3_COLUMNS
 
+#: The optional output-controller block. Written ONLY when the env carries a
+#: controller (``env.control``): ``steer``/``throttle`` stay the applied
+#: command, ``cmd_steer``/``cmd_throttle`` are what the policy chose, and the
+#: rest are the loops' integral terms, outputs, saturation flags and the
+#: deadband-compensation counter. Absent on a controller-free run, so those
+#: files keep exactly the v3 column set they had.
+CONTROL_COLUMNS = ("cmd_steer", "cmd_throttle", "pid_i_steer", "pid_i_speed",
+                   "pid_u_steer", "pid_u_speed", "pid_v_ref", "pid_d_steer",
+                   "pid_d_speed", "pid_ff_steer", "pid_sat_steer",
+                   "pid_sat_speed", "pid_deadband", "pid_db_events")
+
 #: ---------------------------------------------------------------------------
 #: Stall thresholds — the ONE documented place they are defined. Every parquet
 #: records them in its key-value metadata beside :data:`SCHEMA_KEY`, so a file
@@ -418,6 +429,9 @@ class TelemetryRecorder:
         # flush() resolves `term_reason` from these plus off_track_raw/flipped
         self._timeout: list[np.ndarray] = []
         self._nonfinite: list[np.ndarray] = []
+        # an env with an output controller also records the policy's own command
+        # and the loops' internals (the CONTROL_COLUMNS block)
+        self._control = getattr(env, "control", None) is not None
         self.rows = 0
 
     def step(self, reward: torch.Tensor, done: torch.Tensor,
@@ -559,6 +573,31 @@ class TelemetryRecorder:
             # state is that step's own (the next row starts the next episode)
             "is_terminal": done_np,
         })
+        if self._control:
+            chosen_all = snap.get("chosen_actions")
+            if chosen_all is None:
+                chosen_all = getattr(env, "actions", applied_all)
+            chosen = chosen_all[i]
+            self._frames[-1].update({
+                "cmd_steer": _np(chosen[:, 0]),
+                "cmd_throttle": _np(chosen[:, 1]),
+                "pid_i_steer": _np(_snap_slice(snap, env, "pid_i_steer", i)),
+                "pid_i_speed": _np(_snap_slice(snap, env, "pid_i_speed", i)),
+                "pid_u_steer": _np(_snap_slice(snap, env, "pid_u_steer", i)),
+                "pid_u_speed": _np(_snap_slice(snap, env, "pid_u_speed", i)),
+                "pid_v_ref": _np(_snap_slice(snap, env, "pid_v_ref", i)),
+                "pid_d_steer": _np(_snap_slice(snap, env, "pid_d_steer", i)),
+                "pid_d_speed": _np(_snap_slice(snap, env, "pid_d_speed", i)),
+                "pid_ff_steer": _np(_snap_slice(snap, env, "pid_ff_steer", i)),
+                "pid_sat_steer": _np(_snap_slice(snap, env, "pid_sat_steer", i)
+                                     ).astype(bool),
+                "pid_sat_speed": _np(_snap_slice(snap, env, "pid_sat_speed", i)
+                                     ).astype(bool),
+                "pid_deadband": _np(_snap_slice(snap, env, "pid_deadband", i)
+                                    ).astype(bool),
+                "pid_db_events": _np(_snap_slice(snap, env, "pid_db_events", i)
+                                     ).astype(np.float32),
+            })
         self._timeout.append(timeout if timeout is not None
                              else np.zeros(n_rec, dtype=bool))
         self._nonfinite.append(nonfinite if nonfinite is not None
@@ -640,7 +679,8 @@ class TelemetryRecorder:
         array = pa.array(np.asarray(cols["state28"], dtype=np.float32).tolist(),
                          type=pa.list_(pa.float32()))
         cols["state28"] = array
-        table = pa.table({c: cols[c] for c in COLUMNS})
+        names = COLUMNS + (CONTROL_COLUMNS if self._control else ())
+        table = pa.table({c: cols[c] for c in names})
         # schema version + the thresholds in force, so an archived file states
         # the rule its stall/term_reason columns were computed under
         meta = {SCHEMA_KEY: SCHEMA_VERSION,

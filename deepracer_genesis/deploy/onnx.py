@@ -118,16 +118,21 @@ def state_dim(spec: ExperimentSpec) -> int:
     is genesis-free and safe in the export process.
     """
     from ..envs.features import feature_dim
-    return feature_dim(spec.env.feature_set, lookahead_k=spec.env.lookahead_k,
+    base = feature_dim(spec.env.feature_set, lookahead_k=spec.env.lookahead_k,
                        params=spec.env.feature_params)
+    extra = 3 if (spec.control.active and spec.control.observe_state) else 0
+    return base + extra
 
 
 def state_layout(spec: ExperimentSpec) -> str:
     """Channel-by-channel description of the state vector."""
     from ..envs.features import feature_layout
-    return feature_layout(spec.env.feature_set,
-                          lookahead_k=spec.env.lookahead_k,
-                          params=spec.env.feature_params)
+    layout = feature_layout(spec.env.feature_set,
+                            lookahead_k=spec.env.lookahead_k,
+                            params=spec.env.feature_params)
+    if spec.control.active and spec.control.observe_state:
+        layout += ", pid_i_speed/i_clamp, pid_v_meas/max_speed, pid_v_ref/max_speed"
+    return layout
 
 
 def model_metadata(spec: ExperimentSpec) -> dict:
@@ -338,7 +343,7 @@ def export_policy(target, *, root: str = "runs", ckpt: str | None = None,
     """Export ``target``'s trained actor to ONNX + model card + car bundle.
 
     Args:
-        target: Any experiment handle accepted by ``experiment.run.build``.
+        target (Any): Any experiment handle accepted by ``experiment.run.build``.
         root: Runs directory the run dir resolves under.
         ckpt: Checkpoint path; defaults to ``model.pt`` in the run dir.
         out: Output directory; defaults to ``<run_dir>/export``.
@@ -346,7 +351,7 @@ def export_policy(target, *, root: str = "runs", ckpt: str | None = None,
             ONNX importer is known to accept (proven by the dr-gym gates).
         bundle_name: Name for the car bundle tar.gz; defaults to the variant
             or "agent".
-        **overrides: Keyword overrides forwarded to ``build(target)``.
+        **overrides (Any): Keyword overrides forwarded to ``build(target)``.
 
     Returns:
         The export directory (contains ``policy.onnx``, ``model_card.json``,
