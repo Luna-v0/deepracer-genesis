@@ -5,6 +5,20 @@
 also pins the GPU kernel stack and returns the ``determinism`` block that
 every ``eval_record.json`` records — E34 found same-seed camera runs
 irreproducible with no trace of the switch's state in any artifact.
+
+**Stream split (common random numbers).** One global stream means the env's
+spawn/DR draws sit downstream of every policy draw, so two arms sharing a seed
+compare different episodes. :mod:`deepracer_genesis.crn` splits them:
+
+* the *environment stream* is keyed by ``(seed, episode)`` and materialized as
+  a persisted scenario bank (``<run>/scenarios_<seed>.json``); a reset consumes
+  its env's next entry instead of calling the global RNG;
+* the *policy stream* is whatever the trainer samples from — rsl-rl keeps the
+  global torch RNG (unchanged default), while the categorical trainer takes a
+  dedicated generator from :func:`policy_generator`.
+
+``spec.crn = True`` turns the bank on; the default (False) leaves both the
+draws and every pre-existing checkpoint bit-identical.
 """
 
 from __future__ import annotations
@@ -174,3 +188,25 @@ def seed_everything(seed: int, *, deterministic: bool | None = None) -> dict[str
         deterministic = determinism_requested()
     apply_determinism(deterministic)
     return determinism_state(deterministic)
+
+
+def policy_generator(seed: int, device: str = "cpu") -> torch.Generator:
+    """A policy-stream generator kept out of every env stream's key space.
+
+    Trainers that own their sampling loop (the categorical PPO) draw actions
+    from this generator, so turning CRN on never hands the policy the numbers
+    an env episode drew for its spawn/DR. rsl-rl has no such hook and keeps the
+    global torch stream, which is why the split lives at the bank boundary.
+
+    Args:
+        seed: Experiment seed.
+        device: Device the generator produces for.
+
+    Returns:
+        A torch generator seeded from :func:`deepracer_genesis.crn.policy_stream_seed`.
+    """
+    from .crn import policy_stream_seed
+
+    gen = torch.Generator(device=device)
+    gen.manual_seed(policy_stream_seed(seed))
+    return gen
