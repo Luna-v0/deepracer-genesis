@@ -93,10 +93,12 @@ def evaluate_policy(sim: DeepRacerEnv,
     costs = [] if use_cost else None
     ep_return = torch.zeros(n, device=device)
     ep_progress = torch.zeros(n, device=device)
-    # The bank entry each env's CURRENT episode started from: reset_idx
-    # increments the ordinal, so the entry consumed is (ordinal - 1).
+    # The restart ordinal each env's CURRENT episode started from: reset_idx
+    # increments scenario_ordinal, so the consumed ordinal is (ordinal - 1).
     start_ord = (sim.scenario_ordinal.clone() - 1) if bank is not None else None
-    n_bank = int(bank.episodes) if bank is not None else 0
+    slots = getattr(sim, "_scenario_slots", None) if bank is not None else None
+    track_names = getattr(getattr(sim, "track", None), "names", None)
+    track_variants = getattr(getattr(sim, "track", None), "variant_idx", None)
 
     with torch.no_grad():
         for t in range(steps):
@@ -130,11 +132,21 @@ def evaluate_policy(sim: DeepRacerEnv,
                         reason = "timeout"
                     else:
                         reason = "none"
+                    if start_ord is not None:
+                        ord_j = int(start_ord[j])
+                        if (slots is not None and track_names is not None
+                                and track_variants is not None):
+                            tname = track_names[int(track_variants[j])]
+                            scen_key: str | int = f"{tname}:{slots[j]}:{ord_j}"
+                        else:
+                            scen_key = ord_j
+                    else:
+                        ord_j = -1
+                        scen_key = -1
                     episode_log.append({
                         "env": j,
-                        "ordinal": int(start_ord[j]) if start_ord is not None else -1,
-                        "scenario": (int(start_ord[j]) % n_bank
-                                     if start_ord is not None else -1),
+                        "ordinal": ord_j,
+                        "scenario": scen_key,
                         "step": t,
                         "return": float(ep_return[j]),
                         "progress_m": float(ep_progress[j]),
@@ -424,36 +436,41 @@ def evaluate_on_tracks(actor: Callable[[TensorDict], TensorDict],
                        telemetry_envs: int | None = None,
                        scenarios_seed: int | None = None,
                        scenario_episodes: int = 64,
-                       scenario_dir: str | None = None) -> dict:
+                       scenario_dir: str | None = None,
+                       eval_seed: int | None = None) -> dict:
     """Evaluate ``actor`` on each track INDEPENDENTLY; return {track: metrics}.
+
+    When ``eval_seed`` (or ``scenarios_seed``) is given, RNGs are reseeded per
+    track from ``(seed, track)`` before building the sim so results never depend
+    on prior training length or track ordering.
 
     Args:
         actor: Deterministic policy module (see :func:`evaluate_policy`).
-        tracks: The array of track names to evaluate on (e.g. the real/printed
-            holdout tracks).
-        sim_factory: ``track -> sim`` builder (e.g. a partial over
-            :func:`build_single_track_sim`); called once per track so each gets
-            a fresh scene.
+        tracks: Track names to evaluate on.
+        sim_factory: ``track -> sim`` builder called once per track.
         obs_transform: Optional obs transform applied before the policy.
         cost_budget: Per-episode cost budget (enables cost metrics).
-        telemetry_dir: Optional directory — records per-step trajectory
-            telemetry per track as ``holdout_<track>.parquet``.
-        teacher_fn: Optional DAgger-teacher callable threaded to
-            :func:`evaluate_policy` for v2 telemetry capture.
+        telemetry_dir: Optional directory for per-track telemetry parquets.
+        teacher_fn: Optional DAgger-teacher callable for v2 telemetry capture.
         state_key: Observation group the teacher reads (default ``"state"``).
         telemetry_envs: Envs recorded per track (None = all).
         scenarios_seed: When set, build a CRN scenario bank per track from this
-            seed (each track's own geometry) and persist it under
-            ``scenario_dir``; None keeps the plain RNG path.
+            seed and persist it under ``scenario_dir``; None keeps plain RNG.
         scenario_episodes: Minimum bank size, raised to cover all envs.
-        scenario_dir: Directory the per-track banks are written to.
+        scenario_dir: Directory where per-track banks are written.
+        eval_seed: Optional seed used to reseed each holdout track cleanly
+            before ``sim_factory(track)`` (defaults to ``scenarios_seed``).
 
     Returns:
-        ``{track: metrics}`` — per-track metrics from :func:`evaluate_policy`,
-        the clean per-track breakdown the aggregate path cannot produce.
+        ``{track: metrics}`` from :func:`evaluate_policy`.
     """
+    reseed = eval_seed if eval_seed is not None else scenarios_seed
     out = {}
     for track in tracks:
+        if reseed is not None:
+            from ..crn import eval_stream_seed
+            from ..seeding import seed_everything
+            seed_everything(eval_stream_seed(reseed, f"holdout:{track}"))
         sim = sim_factory(track)
         path = (os.path.join(telemetry_dir, f"holdout_{track}.parquet")
                 if telemetry_dir else None)

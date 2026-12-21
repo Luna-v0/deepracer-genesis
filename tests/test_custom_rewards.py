@@ -165,6 +165,8 @@ def test_empty_reward_params_keep_pre_p12_content_hashes():
     payload["eval"]["charts"] = True    # canonicalised: output-only, not identity
     if not payload["eval"].get("keep_dr"):
         payload["eval"].pop("keep_dr", None)   # nominal holdout: absent from id()
+    if payload["eval"].get("eval_seed") is None:
+        payload["eval"].pop("eval_seed", None)
     if not payload.get("crn"):
         payload.pop("crn", None)
         payload.pop("crn_episodes", None)

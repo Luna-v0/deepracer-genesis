@@ -289,7 +289,7 @@ def run_categorical(spec, root: str = "runs", on_eval=None,
     from ..experiment.evaluator import evaluate_policy
     from ..experiment.provenance import capture_provenance
     from ..experiment.records import EvalRecord
-    from ..experiment.rsl_backend import _early_stop_hit
+    from ..experiment.rsl_backend import _early_stop_hit, _setup_crn
 
     if spec.policy is None or not spec.policy.actions:
         raise ValueError("run_categorical needs spec.policy.actions (a table)")
@@ -311,17 +311,7 @@ def run_categorical(spec, root: str = "runs", on_eval=None,
                                activation=(spec.policy.mlp or {})
                                .get("activation", "elu"))
 
-    crn_bank = None
-    crn_meta: dict = {}
-    if spec.crn:
-        from ..crn import BANK_FILENAME, SCHEMA_VERSION, build_scenario_bank
-        crn_bank = build_scenario_bank(
-            spec.seed, max(int(spec.crn_episodes), int(spec.env.num_envs)), sim)
-        path = os.path.join(run_dir, BANK_FILENAME.format(seed=spec.seed))
-        crn_bank.save(path)
-        sim.attach_scenarios(crn_bank)
-        crn_meta = {"hash": crn_bank.digest(), "path": os.path.abspath(path),
-                    "episodes": crn_bank.episodes, "version": SCHEMA_VERSION}
+    train_bank, crn_bank, crn_meta = _setup_crn(spec, sim, run_dir, tag="cat")
 
     obs = sim.get_observations()
     model = CategoricalActorCritic(obs["state"].shape[-1], sim.num_actions,
@@ -362,8 +352,17 @@ def run_categorical(spec, root: str = "runs", on_eval=None,
         done_iters += chunk
         frames = done_iters * per_iter
         if eval_iters:
+            saved_ord = (
+                sim.scenario_ordinal.clone()
+                if train_bank is not None and hasattr(sim, "scenario_ordinal")
+                else None
+            )
             metrics = evaluate_policy(sim, DiscretePolicy(model),
                                       scenarios=crn_bank)
+            if train_bank is not None:
+                sim.attach_scenarios(train_bank)
+                if saved_ord is not None:
+                    sim.scenario_ordinal.copy_(saved_ord)
             metrics["train_mean_ep_return"] = (ep_rew_sum / ep_count
                                                if ep_count else float("nan"))
             eval_history.append({"frames": frames, **metrics})

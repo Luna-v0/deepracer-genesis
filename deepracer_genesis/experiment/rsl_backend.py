@@ -584,15 +584,47 @@ def _eval_conditions(spec: ExperimentSpec) -> dict:
     }
 
 
+def _eval_seed(spec: ExperimentSpec) -> int:
+    """Return the evaluation seed for ``spec`` (``eval.eval_seed`` or ``spec.seed``)."""
+    return spec.seed if spec.eval.eval_seed is None else int(spec.eval.eval_seed)
+
+
+def _setup_crn(spec: ExperimentSpec, sim: DeepRacerEnv, run_dir: str, *,
+               tag: str = "rsl") -> tuple:
+    """Build, persist, and attach the CRN bank(s) when ``spec.crn`` is enabled.
+
+    Returns ``(train_bank, eval_bank, crn_meta)``; all empty/None when CRN is off.
+    """
+    if not spec.crn:
+        return None, None, {}
+    from ..crn import BANK_FILENAME, SCHEMA_VERSION, build_scenario_bank
+
+    eval_seed = _eval_seed(spec)
+    train_bank = build_scenario_bank(spec.seed, int(spec.crn_episodes), sim)
+    eval_bank = (
+        train_bank
+        if eval_seed == spec.seed
+        else build_scenario_bank(eval_seed, int(spec.crn_episodes), sim)
+    )
+    path = os.path.join(run_dir, BANK_FILENAME.format(seed=eval_seed))
+    eval_bank.save(path)
+    sim.attach_scenarios(train_bank)
+    crn_meta = {
+        "hash": eval_bank.digest(),
+        "path": os.path.abspath(path),
+        "episodes": eval_bank.episodes,
+        "version": SCHEMA_VERSION,
+    }
+    print(f"[{tag}] CRN bank {eval_bank.episodes} eps/track hash={crn_meta['hash'][:12]}")
+    return train_bank, eval_bank, crn_meta
+
+
 def _holdout_eval(spec: ExperimentSpec, policy: Callable[[TensorDict], torch.Tensor],
                   runner, run_dir: str, frames: int) -> dict:
     """Per-track holdout eval after training, under the spec's eval condition.
 
-    Builds one single-track sim per ``spec.eval.real_tracks`` entry, rolls the
-    trained policy on it, records telemetry, and logs each track's trajectory
-    figure to TensorBoard. Knobs named in ``spec.eval.keep_dr`` stay active
-    (the study's condition); everything else runs nominal. Guarded so a
-    finished run is never lost if a scene can't rebuild in-process.
+    Reseeds per track from the evaluation seed so holdout starts never depend on
+    training length or track list order.
 
     Args:
         spec: The trained experiment spec.
@@ -608,6 +640,7 @@ def _holdout_eval(spec: ExperimentSpec, policy: Callable[[TensorDict], torch.Ten
         return {}
     try:
         from .evaluator import build_single_track_sim, evaluate_on_tracks
+        eval_seed = _eval_seed(spec)
         with torch.inference_mode():
             view = "gui" if spec.eval.gui else "none"
             holdout = evaluate_on_tracks(
@@ -615,9 +648,10 @@ def _holdout_eval(spec: ExperimentSpec, policy: Callable[[TensorDict], torch.Ten
                 sim_factory=lambda t: build_single_track_sim(
                     spec, t, spec.eval.eval_num_envs, view=view),
                 telemetry_dir=os.path.join(run_dir, "telemetry"),
-                scenarios_seed=(spec.seed if spec.crn else None),
+                scenarios_seed=(eval_seed if spec.crn else None),
                 scenario_episodes=spec.crn_episodes,
-                scenario_dir=run_dir)
+                scenario_dir=run_dir,
+                eval_seed=eval_seed)
         if spec.eval.charts:
             for track in spec.eval.real_tracks:
                 _log_eval_figures(
@@ -730,20 +764,9 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     run_dir = spec.run_dir(root)
     os.makedirs(run_dir, exist_ok=True)
     # CRN: build and persist the scenario bank BEFORE training, then attach it
-    # so training resets and every eval replay the same episode list. Empty
-    # (None) on the default path, which leaves the RNG draws untouched.
-    crn_bank = None
-    crn_meta: dict = {}
-    if spec.crn:
-        from ..crn import BANK_FILENAME, SCHEMA_VERSION, build_scenario_bank
-        crn_bank = build_scenario_bank(
-            spec.seed, max(int(spec.crn_episodes), int(spec.env.num_envs)), sim)
-        path = os.path.join(run_dir, BANK_FILENAME.format(seed=spec.seed))
-        crn_bank.save(path)
-        sim.attach_scenarios(crn_bank)
-        crn_meta = {"hash": crn_bank.digest(), "path": os.path.abspath(path),
-                    "episodes": crn_bank.episodes, "version": SCHEMA_VERSION}
-        print(f"[rsl] CRN bank {crn_bank.episodes} eps hash={crn_meta['hash'][:12]}")
+    # so training resets and every eval replay per-track episodes. Empty (None)
+    # on the default path, which leaves the RNG draws untouched.
+    train_bank, crn_bank, crn_meta = _setup_crn(spec, sim, run_dir, tag="rsl")
     tracker = _MlflowTracker(spec, run_dir)
 
     train_cfg = spec_to_train_cfg(spec)
@@ -780,9 +803,18 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
         if eval_iters:
             policy = runner.get_inference_policy(device=device)
             tel = _telemetry_path(run_dir, f"eval_{frames:010d}.parquet")
+            saved_ord = (
+                sim.scenario_ordinal.clone()
+                if train_bank is not None and hasattr(sim, "scenario_ordinal")
+                else None
+            )
             metrics = _eval(sim, policy, telemetry=tel,
                             telemetry_envs=spec.eval.telemetry_envs,
                             scenarios=crn_bank)
+            if train_bank is not None:
+                sim.attach_scenarios(train_bank)
+                if saved_ord is not None:
+                    sim.scenario_ordinal.copy_(saved_ord)
             if spec.eval.charts:      # figures are output-only; off by launch
                 _log_eval_figures(runner, tel, frames)
             tracker.log_eval(frames, metrics)
@@ -1000,8 +1032,7 @@ def run_distill(
     device = str(sim.device)
     run_dir = spec.run_dir(root)
     os.makedirs(run_dir, exist_ok=True)
-    # CRN is wired for the PPO path only; distillation keeps the RNG draws.
-    crn_bank = None
+    train_bank, crn_bank, crn_meta = _setup_crn(spec, sim, run_dir, tag="distill")
     tracker = _MlflowTracker(spec, run_dir)
 
     train_cfg = distill_train_cfg(spec, **distill_kwargs)
@@ -1056,9 +1087,18 @@ def run_distill(
         if eval_iters:
             policy = runner.get_inference_policy(device=device)
             tel = _telemetry_path(run_dir, f"eval_{frames:010d}.parquet")
+            saved_ord = (
+                sim.scenario_ordinal.clone()
+                if train_bank is not None and hasattr(sim, "scenario_ordinal")
+                else None
+            )
             metrics = _eval(sim, policy, telemetry=tel,
                             telemetry_envs=spec.eval.telemetry_envs,
                             scenarios=crn_bank)
+            if train_bank is not None:
+                sim.attach_scenarios(train_bank)
+                if saved_ord is not None:
+                    sim.scenario_ordinal.copy_(saved_ord)
             if spec.eval.charts:      # figures are output-only; off by launch
                 _log_eval_figures(runner, tel, frames)
             tracker.log_eval(frames, metrics)
@@ -1098,7 +1138,7 @@ def run_distill(
         metrics=metrics, eval_history=eval_history, holdout=holdout,
         onboard_feature_caps=_onboard_feature_caps(sim),
         kind="run_distill", provenance=provenance,
-        determinism=det_block,
+        determinism=det_block, scenario_bank=crn_meta,
         eval_conditions=_eval_conditions(spec),
         episode_guard=episode_guard_block(spec, holdout),
         train={"wall_clock_s": round(wall, 1),

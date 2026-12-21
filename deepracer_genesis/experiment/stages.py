@@ -1006,6 +1006,8 @@ class Evaluation(Stage):
             holdout; ``("*",)`` = the whole training condition). A study whose
             condition is a randomised knob must name it here, or the holdout
             scores the policy where the treatment is absent.
+        eval_seed: optional evaluation seed shared across training seeds (None
+            falls back to ``spec.seed``).
         KIND: Stage category tag (eval).
     """
 
@@ -1018,6 +1020,7 @@ class Evaluation(Stage):
     keep_checkpoints: str = "best_last"
     best_metric: str = "mean_progress_m"
     keep_dr: tuple[str, ...] = ()
+    eval_seed: int | None = None
 
     KIND = "eval"
 
@@ -1031,7 +1034,8 @@ class Evaluation(Stage):
             telemetry_envs=self.telemetry_envs,
             keep_checkpoints=self.keep_checkpoints,
             best_metric=self.best_metric,
-            keep_dr=tuple(self.keep_dr)))
+            keep_dr=tuple(self.keep_dr),
+            eval_seed=self.eval_seed))
 
 
 # ----------------------------------------------------------------------

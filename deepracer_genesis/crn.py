@@ -1,68 +1,75 @@
-"""Common random numbers (CRN): a replayable, versioned scenario bank.
+"""Common random numbers (CRN): a replayable, per-track scenario bank.
 
-The problem this solves: :func:`~deepracer_genesis.seeding.seed_everything`
-pins ONE process-wide RNG stream, so every consumer -- net init, the policy's
-action sampling, the env's spawn draws -- pulls from the same sequence. Two
-arms of an A/B given the same ``spec.seed`` therefore diverge on the first
-policy draw and their subsequent spawn poses and DR draws come from different
-places: "paired by seed" pairs a LABEL, not an episode.
-
-The split this module implements:
-
-* the **environment stream** (start pose, direction, per-episode DR vector) is
-  drawn from ``SeedSequence([SCHEMA_VERSION, seed, episode])`` -- one
-  independent generator per episode index, never touched by policy sampling;
-* the **policy stream** stays the ordinary torch RNG the trainer samples from.
-
-Because the env stream is keyed by ``(seed, episode)`` and materialized up
-front, a comparison can REPLAY the exact same episodes in both arms and
-persist them beside the run (``scenarios_<seed>.json``) for audit.
+Each environment on track T has a 0-based per-track slot and restart counter k;
+its k-th episode is keyed by (seed, T, slot, k) in track-local coordinates.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass, field
 
 import numpy as np
 
-#: Bumped whenever the per-episode draw order or the entry schema changes; it
-#: is part of every entry's seed sequence, so a bank from an older version is
-#: detectably different rather than silently re-interpreted.
-SCHEMA_VERSION = 1
+#: Bumped whenever the draw order or schema changes; v1 mixed tracks with baked
+#: tile offsets and no per-env slot, so v2 refuses v1 files cleanly.
+SCHEMA_VERSION = 2
 
 #: File name a bank is persisted under, beside its run's ``eval_record.json``.
 BANK_FILENAME = "scenarios_{seed}.json"
 
 
-def _seed_sequence(seed: int, episode: int) -> np.random.SeedSequence:
-    """Independent, reproducible seed for one ``(seed, episode)`` pair.
+def _track_tag(track: str) -> int:
+    """Return a stable 32-bit integer tag for a track name."""
+    digest = hashlib.sha256(track.encode()).digest()
+    return int.from_bytes(digest[:4], "little")
+
+
+def eval_stream_seed(seed: int, stream: str) -> int:
+    """Return a deterministic 32-bit seed for one named evaluation RNG stream.
 
     Args:
-        seed: Experiment seed.
-        episode: Per-env episode ordinal.
+        seed: Evaluation seed.
+        stream: Stream label (e.g. ``"actuation_timing"`` or ``"holdout:Monaco"``).
 
     Returns:
-        A SeedSequence keyed by the schema version, the seed and the ordinal,
-        so adding a bank entry never shifts an existing episode's draws.
+        An unsigned 32-bit integer independent of Python hash randomization.
     """
-    return np.random.SeedSequence([SCHEMA_VERSION, int(seed) & 0xFFFFFFFF, int(episode)])
+    payload = f"{SCHEMA_VERSION}:{int(seed)}:{stream}".encode()
+    return int.from_bytes(hashlib.sha256(payload).digest()[:4], "little")
+
+
+def _seed_sequence(
+    seed: int, track: str, env_slot: int, episode: int
+) -> np.random.SeedSequence:
+    """Return an independent SeedSequence for one ``(seed, track, slot, k)``."""
+    return np.random.SeedSequence([
+        SCHEMA_VERSION,
+        int(seed) & 0xFFFFFFFF,
+        _track_tag(track),
+        int(env_slot),
+        int(episode),
+    ])
 
 
 @dataclass(frozen=True)
 class Scenario:
-    """One replayable episode: where the car starts and how the world is drawn.
+    """One replayable episode in track-local coordinates.
 
     Attributes:
-        episode: Episode ordinal this entry was generated for.
-        track: Track name the episode is pinned to.
-        track_index: Index into the env's track variant list.
+        episode: Per-env restart counter ``k`` (0 = first episode, 1 = first restart).
+        track: Track name the episode belongs to.
+        track_index: Index of ``track`` in the bank's track tuple.
         waypoint: Centerline waypoint index the spawn sits on.
-        pos_x: World-frame spawn x (metres, tile offset included).
-        pos_y: World-frame spawn y (metres, tile offset included).
+        pos_x: Track-local spawn x in metres (tile offset added at spawn).
+        pos_y: Track-local spawn y in metres (tile offset added at spawn).
         yaw: Spawn heading in radians, direction flip already applied.
         direction: ``+1`` follows waypoint order, ``-1`` drives it reversed.
-        dr: Per-episode DR vector, ``None`` where the knob is inactive.
+        dr: Per-episode DR vector, ``None`` where a knob is inactive.
+        env_slot: 0-based index of this environment among those on ``track``.
     """
 
     episode: int
@@ -74,18 +81,19 @@ class Scenario:
     yaw: float
     direction: int
     dr: dict
+    env_slot: int = 0
 
 
 @dataclass(frozen=True)
 class ScenarioBank:
-    """A deterministic, versioned list of :class:`Scenario` for one seed.
+    """A deterministic, versioned, per-track bank of :class:`Scenario`.
 
     Attributes:
         seed: Seed the bank was generated from.
+        episodes: Materialized entries per track.
+        tracks: Track names covered by the bank, in variant order.
+        entries: Materialized scenarios across all tracks.
         version: :data:`SCHEMA_VERSION` at generation time.
-        episodes: Number of entries; ordinals index modulo this length.
-        tracks: Track names the bank covers, in variant order.
-        entries: The per-episode scenarios, in ordinal order.
         env_sig: Hashable signature of the env config that shaped the draws.
     """
 
@@ -96,24 +104,84 @@ class ScenarioBank:
     version: int = SCHEMA_VERSION
     env_sig: dict = field(default_factory=dict)
 
-    def entry(self, ordinal: int) -> Scenario:
-        """Return the scenario an episode ordinal replays (wraps at ``episodes``).
+    def __post_init__(self) -> None:
+        index = {
+            (e.track, int(e.env_slot), int(e.episode)): e for e in self.entries
+        }
+        object.__setattr__(self, "_by_key", index)
+
+    def scenario(
+        self,
+        track: str,
+        env_slot: int,
+        episode: int,
+        *,
+        track_geom=None,
+    ) -> Scenario:
+        """Return the ``episode``-th scenario for ``env_slot`` on ``track``.
+
+        Returns the materialized entry when present, or generates the identical
+        scenario past the materialized prefix when ``track_geom`` is supplied.
 
         Args:
-            ordinal: The env's per-episode ordinal (0-based).
+            track: Track name the environment is pinned to.
+            env_slot: 0-based environment index on ``track``.
+            episode: 0-based restart counter ``k`` for that environment.
+            track_geom: Optional ``MultiTrack`` providing geometry for ``k``
+                beyond the materialized prefix.
+
+        Returns:
+            The :class:`Scenario` for ``(track, env_slot, episode)``.
+
+        Raises:
+            ValueError: If ``track`` is not covered by this bank.
+            KeyError: If the entry is beyond the materialized prefix and
+                ``track_geom`` or ``env_sig`` is unavailable.
+        """
+        if track not in self.tracks:
+            raise ValueError(
+                f"track {track!r} is not in scenario bank tracks {list(self.tracks)}"
+            )
+        key = (track, int(env_slot), int(episode))
+        hit = self._by_key.get(key)
+        if hit is not None:
+            return hit
+        if track_geom is None or not self.env_sig:
+            raise KeyError(
+                f"scenario {key} is beyond the materialized bank ({self.episodes} "
+                "per track) and no track geometry was provided to generate it"
+            )
+        geom_ti = list(track_geom.names).index(track)
+        return _resolve_from_sig(
+            self.seed,
+            track,
+            int(env_slot),
+            int(episode),
+            self.env_sig,
+            track_geom,
+            geom_ti,
+        )
+
+    def entry(self, ordinal: int) -> Scenario:
+        """Return an entry by flat index on a single-track bank.
+
+        Args:
+            ordinal: 0-based flat entry index (wraps modulo ``len(entries)``).
 
         Returns:
             The :class:`Scenario` at ``ordinal % len(entries)``.
+
+        Raises:
+            ValueError: If called on a multi-track bank (use :meth:`scenario`).
         """
-        return self.entries[int(ordinal) % self.episodes]
+        if len(self.tracks) != 1:
+            raise ValueError(
+                "multi-track banks must be indexed with bank.scenario(track, slot, k)"
+            )
+        return self.entries[int(ordinal) % len(self.entries)]
 
     def to_dict(self) -> dict:
-        """JSON-shaped dump used for persistence and hashing.
-
-        Returns:
-            ``{version, seed, episodes, tracks, env_sig, entries}`` as plain
-            Python values.
-        """
+        """Return a JSON-safe dict dump used for persistence and hashing."""
         return {
             "version": self.version,
             "seed": int(self.seed),
@@ -124,101 +192,103 @@ class ScenarioBank:
         }
 
     def digest(self) -> str:
-        """SHA-256 over the canonical dump; this is what ``eval_record`` stores.
-
-        Returns:
-            Hex digest that changes if ANY entry, seed, version or env knob
-            changes.
-        """
+        """Return the SHA-256 hex digest of the canonical bank dump."""
         payload = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def save(self, path: str) -> str:
-        """Persist the bank as JSON (pretty-printed; it is an audit artifact).
-
-        Args:
-            path: Destination path (parent directories are created).
-
-        Returns:
-            The written path.
-        """
+        """Persist the bank as pretty-printed JSON and return the written path."""
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, "w") as f:
             json.dump(self.to_dict(), f, indent=1)
         return path
 
     @staticmethod
-    def load(path: str) -> "ScenarioBank":
-        """Load a bank written by :meth:`save`.
+    def load(path: str) -> ScenarioBank:
+        """Load a scenario bank written by :meth:`save`.
 
         Args:
             path: Path to a ``scenarios_<seed>.json`` file.
 
         Returns:
-            The reconstructed bank (entries as :class:`Scenario` objects).
+            The reconstructed :class:`ScenarioBank`.
 
         Raises:
-            ValueError: If the file's schema version is not :data:`SCHEMA_VERSION`.
+            ValueError: If the file's schema version is not :data:`SCHEMA_VERSION`
+                or the payload is malformed.
         """
         with open(path) as f:
             payload = json.load(f)
-        if int(payload.get("version", 0)) != SCHEMA_VERSION:
+        ver = payload.get("version")
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver != SCHEMA_VERSION:
             raise ValueError(
-                f"{path} is scenario schema v{payload.get('version')}; this "
-                f"code reads v{SCHEMA_VERSION} (regenerate the bank)")
-        entries = tuple(Scenario(**e) for e in payload["entries"])
-        return ScenarioBank(seed=int(payload["seed"]),
-                            episodes=int(payload["episodes"]),
-                            tracks=tuple(payload["tracks"]),
-                            entries=entries, version=int(payload["version"]),
-                            env_sig=dict(payload.get("env_sig") or {}))
+                f"{path} is scenario schema v{ver}; this code requires "
+                f"v{SCHEMA_VERSION} (v1 banks mixed tracks with baked tile "
+                "offsets and cannot be replayed per track; regenerate the bank)"
+            )
+        try:
+            tracks = tuple(payload["tracks"])
+            raw_entries = payload["entries"]
+            if any("env_slot" not in e for e in raw_entries):
+                raise KeyError("env_slot")
+            entries = tuple(Scenario(**e) for e in raw_entries)
+            seed = int(payload["seed"])
+            episodes = int(payload["episodes"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{path} is not a valid v{SCHEMA_VERSION} scenario bank: {exc}"
+            ) from exc
+        if any(e.track not in tracks for e in entries):
+            raise ValueError(
+                f"{path} contains a scenario whose track is not in {list(tracks)}"
+            )
+        return ScenarioBank(
+            seed=seed,
+            episodes=episodes,
+            tracks=tracks,
+            entries=entries,
+            version=ver,
+            env_sig=dict(payload.get("env_sig") or {}),
+        )
 
 
-def _draws(seed: int, episode: int, *, random_start: bool,
-           random_direction: bool | float,
-           lateral_noise: float, yaw_noise: float, n_tracks: int,
-           width_range: tuple, steer_asym: dict | None,
-           latency_range: tuple | None,
-           obs_noise_range: tuple | None = None) -> dict:
-    """Draw one episode's uniforms and DR values from its own generator.
-
-    Args:
-        seed: Experiment seed.
-        episode: Episode ordinal.
-        random_start: Draw a uniform waypoint fraction (else waypoint 0).
-        random_direction: ``bool`` (``True`` -> 0.5) or flip probability in ``[0, 1]``.
-        lateral_noise: Max metres of uniform lateral jitter.
-        yaw_noise: Max radians of uniform heading jitter.
-        n_tracks: Number of track variants to pick among.
-        width_range: ``(lo, hi)`` track-width scale range.
-        steer_asym: Steering-asymmetry knobs, or None when inactive.
-        latency_range: ``(lo, hi)`` per-episode latency in ms, or None.
-        obs_noise_range: Optional ``(lo, hi)`` per-episode obs-noise std range.
-
-    Returns:
-        Dict of raw draws: the waypoint fraction, lateral/yaw offsets, the
-        track index, direction, and the resolved DR vector.
-    """
-    g = np.random.Generator(np.random.PCG64(_seed_sequence(seed, episode)))
+def _draws(
+    seed: int,
+    track: str,
+    env_slot: int,
+    episode: int,
+    *,
+    random_start: bool,
+    random_direction: bool | float,
+    lateral_noise: float,
+    yaw_noise: float,
+    width_range: tuple,
+    steer_asym: dict | None,
+    latency_range: tuple | None,
+    obs_noise_range: tuple | None = None,
+) -> dict:
+    """Draw one ``(track, env_slot, episode)`` tuple's spawn and DR values."""
+    g = np.random.Generator(
+        np.random.PCG64(_seed_sequence(seed, track, env_slot, episode))
+    )
     u = g.random(12)
-    track_index = int(u[0] * n_tracks) if n_tracks > 1 else 0
     wp_frac = float(u[1]) if random_start else 0.0
     lat = (2.0 * u[2] - 1.0) * float(lateral_noise)
     yaw = (2.0 * u[3] - 1.0) * float(yaw_noise)
-    flip_p = ((0.5 if random_direction else 0.0)
-              if isinstance(random_direction, bool) else float(random_direction))
+    flip_p = (
+        (0.5 if random_direction else 0.0)
+        if isinstance(random_direction, bool)
+        else float(random_direction)
+    )
     direction = -1 if (flip_p > 0.0 and u[4] < flip_p) else 1
     lo, hi = width_range
     dr: dict = {"track_width_scale": float(lo + (hi - lo) * u[5])}
     if steer_asym is not None:
         rlo, rhi = steer_asym["ratio_range"]
-        # log-uniform, exactly as randomization.steer_asym.sample_steer_asym
-        # draws it, so a banked ratio means the same pull as a live draw
+        # Log-uniform, matching randomization.steer_asym.sample_steer_asym.
         ratio = float(np.exp(np.log(rlo) + (np.log(rhi) - np.log(rlo)) * u[6]))
         trim = float(steer_asym["trim"]) * (2.0 * u[7] - 1.0)
         symmetric = bool(u[8] < steer_asym["symmetric_frac"])
-        # A symmetric draw pins gains at 1 and trim at 0, keeping the frac's
-        # meaning identical to the live sampler.
         if symmetric:
             ratio, trim = 1.0, 0.0
         dr.update({"steer_ratio": ratio, "steer_trim": trim})
@@ -232,8 +302,13 @@ def _draws(seed: int, episode: int, *, random_start: bool,
     if obs_noise_range is not None:
         olo, ohi = obs_noise_range
         dr["obs_noise"] = float(olo + (ohi - olo) * u[10])
-    return {"track_index": track_index, "wp_frac": wp_frac, "lateral_m": lat,
-            "yaw_off_rad": yaw, "direction": direction, "dr": dr}
+    return {
+        "wp_frac": wp_frac,
+        "lateral_m": lat,
+        "yaw_off_rad": yaw,
+        "direction": direction,
+        "dr": dr,
+    }
 
 
 def _obs_noise_cfg(env_cfg: dict) -> tuple[float, float] | None:
@@ -249,34 +324,21 @@ def _obs_noise_cfg(env_cfg: dict) -> tuple[float, float] | None:
 
 
 def _steer_asym_cfg(env_cfg: dict) -> dict | None:
-    """Extract the active steering-asymmetry knobs from an env config.
-
-    Args:
-        env_cfg: The nested env config (``action_dr`` section).
-
-    Returns:
-        ``{"ratio_range", "trim", "symmetric_frac"}`` when the per-episode
-        asymmetry is active, else None (matching ``base_env``'s own switch).
-    """
+    """Extract active steering-asymmetry knobs from ``env_cfg``, or None."""
     dr = env_cfg.get("action_dr", {}) or {}
     ratio = dr.get("steer_asym_ratio_range")
     trim = float(dr.get("steer_asym_trim") or 0.0)
     if not ratio and trim <= 0:
         return None
-    return {"ratio_range": (tuple(ratio) if ratio else (1.0, 1.0)),
-            "trim": trim,
-            "symmetric_frac": float(dr.get("steer_asym_symmetric_frac") or 0.0)}
+    return {
+        "ratio_range": list(ratio) if ratio else [1.0, 1.0],
+        "trim": trim,
+        "symmetric_frac": float(dr.get("steer_asym_symmetric_frac") or 0.0),
+    }
 
 
-def _latency_range(env_cfg: dict) -> tuple | None:
-    """The per-episode latency range the env draws from, or None when inactive.
-
-    Args:
-        env_cfg: The nested env config (``action_dr`` section).
-
-    Returns:
-        ``(lo, hi)`` in milliseconds when timing DR is active, else None.
-    """
+def _latency_range(env_cfg: dict) -> tuple[float, float] | None:
+    """Return the active per-episode latency range in ms, or None."""
     dr = env_cfg.get("action_dr", {}) or {}
     lat = dr.get("latency_ms")
     jitter = float(dr.get("latency_jitter_ms") or 0.0)
@@ -290,95 +352,160 @@ def _latency_range(env_cfg: dict) -> tuple | None:
     return (float(lat[0]), float(lat[1]))
 
 
-def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
-    """Materialize the scenario bank for ``env``'s current config and geometry.
+def _local_center(track_geom, ti: int, wp: int):
+    """Return track-local centerline position (tile offset removed)."""
+    tracks_objs = getattr(track_geom, "tracks", None)
+    if tracks_objs is not None:
+        return tracks_objs[ti].center[wp]
+    center = track_geom.center[ti, wp]
+    variant_offset = getattr(track_geom, "variant_offset", None)
+    if variant_offset is not None:
+        return center - variant_offset[ti]
+    return center
 
-    The start pose is resolved against the live track geometry (centerline
-    waypoint, normal offset, heading), so the persisted JSON holds actual
-    world-frame poses a different process can replay -- not just uniforms.
-    Camera-only appearance DR is NOT banked (it is drawn on the render path);
-    the vector-path per-episode DR (track width, steering asymmetry, actuation
-    latency) and the spawn pose/direction are.
+
+def _resolve_from_sig(
+    seed: int,
+    track: str,
+    env_slot: int,
+    episode: int,
+    env_sig: dict,
+    track_geom,
+    ti: int,
+) -> Scenario:
+    """Resolve one ``(track, env_slot, episode)`` scenario against track geometry."""
+    spawn = env_sig["spawn"]
+    raw_dir = spawn["random_direction"]
+    rand_dir = raw_dir if isinstance(raw_dir, bool) else float(raw_dir)
+    width_range = tuple(env_sig.get("track_width_scale", (1.0, 1.0)))
+    asym = env_sig.get("steer_asym")
+    lat = env_sig.get("latency_ms")
+    lat_range = tuple(lat) if lat is not None else None
+    noise = env_sig.get("obs_noise")
+    noise_range = tuple(noise) if noise is not None else None
+
+    d = _draws(
+        seed,
+        track,
+        env_slot,
+        episode,
+        random_start=bool(spawn["random_start"]),
+        random_direction=rand_dir,
+        lateral_noise=float(spawn["spawn_lateral_noise"]),
+        yaw_noise=float(spawn["spawn_yaw_noise"]),
+        width_range=width_range,
+        steer_asym=asym,
+        latency_range=lat_range,
+        obs_noise_range=noise_range,
+    )
+    n_wps = int(track_geom.n_wps_v[ti])
+    wp = min(int(d["wp_frac"] * n_wps), n_wps - 1)
+    center = _local_center(track_geom, ti, wp)
+    normal = track_geom.normal[ti, wp]
+    pos = center + normal * d["lateral_m"]
+    yaw = float(track_geom.track_yaw[ti, wp]) + float(d["yaw_off_rad"])
+    if d["direction"] < 0:
+        yaw += math.pi
+    return Scenario(
+        episode=int(episode),
+        track=track,
+        track_index=int(ti),
+        waypoint=wp,
+        pos_x=float(pos[0]),
+        pos_y=float(pos[1]),
+        yaw=yaw,
+        direction=int(d["direction"]),
+        dr=dict(d["dr"]),
+        env_slot=int(env_slot),
+    )
+
+
+def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
+    """Materialize a per-track scenario bank for ``env``'s config and geometry.
+
+    Each track gets at least ``max(episodes, envs_on_track)`` entries in
+    track-local coordinates, ordered by ``(episode, env_slot)``.
 
     Args:
-        seed: Experiment seed.
-        episodes: Number of entries to generate (must be >= 1).
-        env: A built ``DeepRacerEnv`` (its ``cfg`` and ``track`` geometry are
-            read; nothing is stepped).
+        seed: Evaluation or experiment seed.
+        episodes: Minimum entries materialized per track (must be >= 1).
+        env: A built ``DeepRacerEnv`` (or stub with ``cfg`` and ``track``).
 
     Returns:
         The generated :class:`ScenarioBank`.
 
     Raises:
-        ValueError: If ``episodes`` is not positive or the env has no track.
+        ValueError: If ``episodes < 1`` or ``env`` has no tracks.
     """
     if int(episodes) < 1:
         raise ValueError(f"episodes must be >= 1; got {episodes}")
     cfg = env.cfg
     spawn = cfg["spawn"]
     rand = cfg["rand"]
-    tracks = list(env.track.names)
-    n_tracks = len(tracks)
+    tracks = tuple(env.track.names)
+    if not tracks:
+        raise ValueError("env has no tracks")
     width_range = tuple(rand.get("track_width_scale", (1.0, 1.0)))
     asym = _steer_asym_cfg(cfg)
     lat_range = _latency_range(cfg)
     noise_range = _obs_noise_cfg(cfg)
-    raw_dir = spawn["random_direction"]
-    rand_dir = raw_dir if isinstance(raw_dir, bool) else float(raw_dir)
-    entries = []
-    for episode in range(int(episodes)):
-        d = _draws(seed, episode,
-                   random_start=bool(spawn["random_start"]),
-                   random_direction=rand_dir,
-                   lateral_noise=float(spawn["spawn_lateral_noise"]),
-                   yaw_noise=float(spawn["spawn_yaw_noise"]),
-                   n_tracks=n_tracks, width_range=width_range,
-                   steer_asym=asym, latency_range=lat_range,
-                   obs_noise_range=noise_range)
-        ti = d["track_index"]
-        n_wps = int(env.track.n_wps_v[ti])
-        wp = min(int(d["wp_frac"] * n_wps), n_wps - 1)
-        center = env.track.center[ti, wp]
-        normal = env.track.normal[ti, wp]
-        pos = center + normal * d["lateral_m"]
-        yaw = float(env.track.track_yaw[ti, wp]) + float(d["yaw_off_rad"])
-        if d["direction"] < 0:
-            yaw += 3.141592653589793
-        entries.append(Scenario(
-            episode=episode, track=tracks[ti], track_index=ti, waypoint=wp,
-            pos_x=float(pos[0]), pos_y=float(pos[1]), yaw=yaw,
-            direction=int(d["direction"]), dr=dict(d["dr"])))
     env_sig: dict = {
-        "spawn": {k: spawn[k] for k in
-                  ("random_start", "random_direction",
-                   "spawn_lateral_noise", "spawn_yaw_noise",
-                   "spawn_height")},
+        "spawn": {
+            k: spawn[k]
+            for k in (
+                "random_start",
+                "random_direction",
+                "spawn_lateral_noise",
+                "spawn_yaw_noise",
+                "spawn_height",
+            )
+        },
         "track_width_scale": list(width_range),
-        "steer_asym": asym, "latency_ms": lat_range,
+        "steer_asym": asym,
+        "latency_ms": list(lat_range) if lat_range is not None else None,
     }
     if noise_range is not None:
         env_sig["obs_noise"] = list(noise_range)
+
+    variant_idx = getattr(env.track, "variant_idx", None)
+    if variant_idx is not None:
+        per_track_slots = [
+            max(int((variant_idx == ti).sum()), 1) for ti in range(len(tracks))
+        ]
+    elif len(tracks) == 1 and hasattr(env, "num_envs"):
+        per_track_slots = [max(int(env.num_envs), 1)]
+    else:
+        per_track_slots = [int(episodes)] * len(tracks)
+
+    per_track = max(int(episodes), max(per_track_slots))
+    entries = []
+    for ti, name in enumerate(tracks):
+        slots = per_track_slots[ti]
+        for idx in range(per_track):
+            ep, slot = divmod(idx, slots)
+            entries.append(
+                _resolve_from_sig(seed, name, slot, ep, env_sig, env.track, ti)
+            )
     return ScenarioBank(
-        seed=int(seed), episodes=int(episodes), tracks=tuple(tracks),
+        seed=int(seed),
+        episodes=per_track,
+        tracks=tracks,
         entries=tuple(entries),
-        env_sig=env_sig)
+        env_sig=env_sig,
+    )
 
 
 def policy_stream_seed(seed: int) -> int:
-    """Seed for the policy stream, disjoint from every env stream's key space.
-
-    Env streams are keyed by ``SeedSequence([SCHEMA_VERSION, seed, episode])``;
-    XOR-ing a fixed tag keeps the policy stream out of that family, so turning
-    CRN on does not hand the policy the same numbers an env episode drew.
-
-    Args:
-        seed: Experiment seed.
-
-    Returns:
-        A 32-bit seed for the policy/torch RNG.
-    """
+    """Return a 32-bit policy-stream seed disjoint from env streams."""
     return (int(seed) ^ 0x9E3779B1) & 0xFFFFFFFF
 
 
-__all__ = ["BANK_FILENAME", "SCHEMA_VERSION", "Scenario", "ScenarioBank",
-           "build_scenario_bank", "policy_stream_seed"]
+__all__ = [
+    "BANK_FILENAME",
+    "SCHEMA_VERSION",
+    "Scenario",
+    "ScenarioBank",
+    "build_scenario_bank",
+    "eval_stream_seed",
+    "policy_stream_seed",
+]

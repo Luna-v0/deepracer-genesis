@@ -18,6 +18,43 @@ from .scene import build_scene
 from .track import MultiTrack
 
 
+def _scenario_slots_for(variant_idx: torch.Tensor) -> list[int]:
+    """Return each env's 0-based index among envs pinned to the same track."""
+    used: dict[int, int] = {}
+    slots: list[int] = []
+    for track_idx in variant_idx.tolist():
+        slot = used.get(track_idx, 0)
+        slots.append(slot)
+        used[track_idx] = slot + 1
+    return slots
+
+
+def _rewind_env_crn_rng(env: DeepRacerEnv, seed: int | None) -> None:
+    """Rewind (or detach) env-side CRN RNG streams from ``seed``."""
+    if seed is None:
+        env._action_noise_gen = None
+        env._obs_noise_gen = None
+        rewind_obs = getattr(env, "_rewind_obs_rng", None)
+        if rewind_obs is not None:
+            rewind_obs(None)
+        return
+    from ..crn import eval_stream_seed
+
+    dev = torch.device(env.device)
+    env._action_noise_gen = torch.Generator(device=dev).manual_seed(
+        eval_stream_seed(seed, "action_noise")
+    )
+    env._obs_noise_gen = torch.Generator(device=dev).manual_seed(
+        eval_stream_seed(seed, "obs_noise")
+    )
+    timing = getattr(env, "_timing", None)
+    if timing is not None:
+        timing.rewind(eval_stream_seed(seed, "actuation_timing"))
+    rewind_obs = getattr(env, "_rewind_obs_rng", None)
+    if rewind_obs is not None:
+        rewind_obs(seed)
+
+
 def _asym_gains(dr: dict) -> tuple[float, float]:
     """``(g_L, g_R)`` from a scenario entry's steering-asymmetry ratio.
 
@@ -341,6 +378,9 @@ class DeepRacerEnv:
             env_ids: Indices of the envs that were just respawned.
         """
 
+    def _rewind_obs_rng(self, seed: int | None) -> None:
+        """Rewind or detach vision-side CRN RNG streams (subclass hook)."""
+
     def _obs_groups(self) -> dict:
         """Assemble the observation groups exposed by :meth:`get_observations`.
 
@@ -395,61 +435,68 @@ class DeepRacerEnv:
         return self._timing.latency_s / self.dt
 
     def attach_scenarios(self, bank, *, offset: int = 0) -> None:
-        """Replay ``bank``'s entries from reset onwards (CRN), or detach with None.
+        """Attach a CRN scenario bank, or detach with None.
+
+        Each env starts at restart counter ``offset`` on its own track slot.
 
         Args:
             bank: A :class:`~deepracer_genesis.crn.ScenarioBank`, or None to
                 return every env to the global-RNG draw path.
-            offset: Ordinal every env starts from, so a resumed run can skip
-                the entries it already consumed.
+            offset: Per-env restart counter to start from (default 0).
+
+        Raises:
+            ValueError: If ``bank`` does not cover every track in this env.
         """
-        self.scenarios = bank
         if bank is not None:
-            assert len(bank.tracks) == len(self.track.tracks), (
-                f"scenario bank covers tracks {list(bank.tracks)} but this env "
-                f"has {list(self.track.names)}")
-        self.scenario_ordinal.fill_(int(offset))
+            missing = [n for n in self.track.names if n not in bank.tracks]
+            if missing:
+                raise ValueError(
+                    f"scenario bank covers tracks {list(bank.tracks)} but this env "
+                    f"needs {missing}"
+                )
+            self.scenarios = bank
+            self._scenario_slots = _scenario_slots_for(self.track.variant_idx)
+            self.scenario_ordinal.fill_(int(offset))
+            _rewind_env_crn_rng(self, bank.seed)
+        else:
+            self.scenarios = None
+            self._scenario_slots = None
+            self.scenario_ordinal.zero_()
+            _rewind_env_crn_rng(self, None)
 
     def reset_scenarios(self) -> None:
-        """Start each car at a reproducible bank entry on its own track."""
+        """Rewind every env's restart counter and CRN step RNGs to episode 0."""
+        self.scenario_ordinal.zero_()
         bank = self.scenarios
         if bank is None:
-            self.scenario_ordinal.zero_()
             return
-        if len(bank.tracks) == 1:
-            starts = torch.arange(self.num_envs, device=self.device)
-            self.scenario_ordinal.copy_(starts)
-            return
-
-        # Entries contain absolute poses. Never spawn on another track's tile.
-        by_track = [[] for _ in bank.tracks]
-        for i, entry in enumerate(bank.entries):
-            by_track[entry.track_index].append(i)
-        used = [0] * len(bank.tracks)
-        offsets = []
-        for track in self.track.variant_idx.tolist():
-            choices = by_track[track]
-            if not choices:
-                raise ValueError(f"No scenario for track {bank.tracks[track]}")
-            offsets.append(choices[used[track] % len(choices)])
-            used[track] += 1
-        self.scenario_ordinal.copy_(torch.tensor(offsets, device=self.device))
+        self._scenario_slots = _scenario_slots_for(self.track.variant_idx)
+        _rewind_env_crn_rng(self, bank.seed)
 
     def _scenario_batch(self, env_ids: torch.Tensor):
-        """Bank entries for these envs' next episodes, or None without a bank.
+        """Return each resetting env's next scenario on its own track slot.
 
         Args:
             env_ids: Envs about to respawn.
 
         Returns:
             One :class:`~deepracer_genesis.crn.Scenario` per env id, or None
-            when no bank is attached. Advances each ordinal from its
-            assigned starting offset.
+            when no bank is attached. Increments each env's restart counter.
         """
         if self.scenarios is None:
             return None
+        slots = getattr(self, "_scenario_slots", None)
+        if slots is None:
+            slots = _scenario_slots_for(self.track.variant_idx)
+            self._scenario_slots = slots
+        names = self.track.names
+        variants = self.track.variant_idx[env_ids].tolist()
         ordinals = self.scenario_ordinal[env_ids].tolist()
-        batch = [self.scenarios.entry(o) for o in ordinals]
+        ids = env_ids.tolist()
+        batch = [
+            self.scenarios.scenario(names[v], slots[j], k, track_geom=self.track)
+            for j, v, k in zip(ids, variants, ordinals)
+        ]
         self.scenario_ordinal[env_ids] += 1
         return batch
 
@@ -536,6 +583,9 @@ class DeepRacerEnv:
         # (the default) leaves the RNG path byte-identical.
         self.scenarios = None
         self.scenario_ordinal = torch.zeros(N, dtype=torch.long, device=self.device)
+        self._scenario_slots: list[int] | None = None
+        self._action_noise_gen: torch.Generator | None = None
+        self._obs_noise_gen: torch.Generator | None = None
 
         from .features import resolve_feature_set
         obs_cfg = env_cfg["obs"]
@@ -684,9 +734,15 @@ class DeepRacerEnv:
         dr = self.action_dr
         sn, pn = dr.get("steer_noise", 0.0), dr.get("speed_noise", 0.0)
         if sn or pn:
-            noise = torch.stack([
-                torch.randn(a.shape[0], device=a.device) * sn,
-                torch.randn(a.shape[0], device=a.device) * pn], dim=1)
+            gen = getattr(self, "_action_noise_gen", None)
+            if gen is None:
+                noise = torch.stack([
+                    torch.randn(a.shape[0], device=a.device) * sn,
+                    torch.randn(a.shape[0], device=a.device) * pn], dim=1)
+            else:
+                noise = torch.stack([
+                    torch.randn(a.shape[0], device=a.device, generator=gen) * sn,
+                    torch.randn(a.shape[0], device=a.device, generator=gen) * pn], dim=1)
             a = a + noise
         a = a.clamp(-1.0, 1.0)
         if self._steer_asym_active:
@@ -902,6 +958,7 @@ class DeepRacerEnv:
         ctl_obs = (self.control.obs_state(self.v_forward)
                    if self.control is not None and self.control.observe_state
                    else None)
+        obs_gen = getattr(self, "_obs_noise_gen", None)
         if self._routed:
             # Part K.3: assemble both vectors; the critic superset backs the NaN
             # guard + terminal snapshot (state_buf), obs_noise perturbs the ACTOR
@@ -913,18 +970,26 @@ class DeepRacerEnv:
                 self.obs_critic_buf = torch.cat([self.obs_critic_buf, ctl_obs], dim=1)
             self.state_buf = self.obs_critic_buf
             if has_obs_noise:
+                eps = (torch.randn_like(self.obs_actor_buf) if obs_gen is None
+                       else torch.randn(self.obs_actor_buf.shape,
+                                        dtype=self.obs_actor_buf.dtype,
+                                        device=self.obs_actor_buf.device,
+                                        generator=obs_gen))
                 self.obs_actor_buf = (
-                    self.obs_actor_buf
-                    + torch.randn_like(self.obs_actor_buf) * self.obs_noise_std[:, None]
+                    self.obs_actor_buf + eps * self.obs_noise_std[:, None]
                 )
         else:
             self.state_buf = self.feature_set.compute()
             if ctl_obs is not None:
                 self.state_buf = torch.cat([self.state_buf, ctl_obs], dim=1)
             if has_obs_noise:
+                eps = (torch.randn_like(self.state_buf) if obs_gen is None
+                       else torch.randn(self.state_buf.shape,
+                                        dtype=self.state_buf.dtype,
+                                        device=self.state_buf.device,
+                                        generator=obs_gen))
                 self.state_buf = (
-                    self.state_buf
-                    + torch.randn_like(self.state_buf) * self.obs_noise_std[:, None]
+                    self.state_buf + eps * self.obs_noise_std[:, None]
                 )
 
     # ------------------------------------------------------------------ reset
@@ -960,6 +1025,9 @@ class DeepRacerEnv:
         else:
             pos_xy = torch.tensor([[s.pos_x, s.pos_y] for s in scen],
                                   dtype=torch.float32, device=self.device)
+            variant_offset = getattr(self.track, "variant_offset", None)
+            if variant_offset is not None:
+                pos_xy = pos_xy + variant_offset[self.track.variant_idx[env_ids]]
             yaw = torch.tensor([s.yaw for s in scen],
                                dtype=torch.float32, device=self.device)
             self.dir_sign[env_ids] = torch.tensor(

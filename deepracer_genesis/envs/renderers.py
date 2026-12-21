@@ -270,6 +270,9 @@ class Renderer:
             generator: Optional CPU generator for the draw.
         """
 
+    def rewind_rng(self, seed: int | None) -> None:
+        """Rewind or detach renderer-owned CRN RNG streams (no-op without camera)."""
+
     # ------------------------------------------------------------- debug views
     def topdown(self, env: DeepRacerEnv) -> torch.Tensor:
         """Render the per-env top-down (bird's-eye) view.
@@ -351,6 +354,8 @@ class _CameraRenderer(Renderer):
         self.policy_res = vision_cfg.get("policy_res") or vision_cfg["camera_res"]
         self._camera_res = vision_cfg["camera_res"]
         self._pixel_noise = float(vision_cfg.get("pixel_noise", 0.0))
+        self._world_color_gen: torch.Generator | None = None
+        self._pixel_noise_gen: torch.Generator | None = None
         if self.world_color_s > 0:
             # per-env, EPISODE-static color remap (resampled each reset): each
             # agent sees the same world through its own random palette
@@ -495,6 +500,22 @@ class _CameraRenderer(Renderer):
         """
         raise NotImplementedError
 
+    def rewind_rng(self, seed: int | None) -> None:
+        """Rewind or detach renderer-side CRN RNG streams."""
+        if seed is None:
+            self._world_color_gen = None
+            self._pixel_noise_gen = None
+            return
+        from ..crn import eval_stream_seed
+
+        dev = torch.device(self._device)
+        self._world_color_gen = torch.Generator(device=dev).manual_seed(
+            eval_stream_seed(seed, "world_color")
+        )
+        self._pixel_noise_gen = torch.Generator(device=dev).manual_seed(
+            eval_stream_seed(seed, "pixel_noise")
+        )
+
     def render(self, env: DeepRacerEnv) -> tuple[torch.Tensor, torch.Tensor]:
         """Acquire and post-process the per-step camera images.
 
@@ -521,7 +542,9 @@ class _CameraRenderer(Renderer):
         if self._zoom is not None:
             # per-env FOV DR: the narrower pinhole view is the centre crop
             img = apply_fov_zoom(img, self._zoom)
-        img = add_pixel_noise(img, self._pixel_noise)
+        img = add_pixel_noise(
+            img, self._pixel_noise, generator=getattr(self, "_pixel_noise_gen", None)
+        )
         if tuple(self.policy_res) != tuple(self._camera_res):
             # rendering above the policy's resolution (demo videos); the policy
             # still receives a downscaled frame
@@ -542,8 +565,12 @@ class _CameraRenderer(Renderer):
         """
         if self.world_color_s <= 0:
             return
-        mat, bias = sample_world_color(len(env_ids), self.world_color_s,
-                                       self._device)
+        mat, bias = sample_world_color(
+            len(env_ids),
+            self.world_color_s,
+            self._device,
+            generator=getattr(self, "_world_color_gen", None),
+        )
         self.color_mat[env_ids] = mat
         self.color_bias[env_ids] = bias
 

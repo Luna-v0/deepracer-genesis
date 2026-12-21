@@ -73,6 +73,7 @@ class VisionDeepRacerEnv(DeepRacerEnv):
                                              self.dt, self.device)
         else:
             self._camera_stall = None
+        self._image_aug_gen: torch.Generator | None = None
 
     @property
     def camera_stack(self) -> torch.Tensor | None:
@@ -98,7 +99,9 @@ class VisionDeepRacerEnv(DeepRacerEnv):
         self.image_buf, frame = self.renderer.render(self)
         if self.image_aug:
             from ..randomization.image_aug import apply_image_aug
-            frame = apply_image_aug(frame, self.image_aug)
+            frame = apply_image_aug(
+                frame, self.image_aug, generator=getattr(self, "_image_aug_gen", None)
+            )
         if env_ids is None:
             # Once per control step, before the feature set reads the stack
             # (B-001). Latency first, then the push, so the stack holds the
@@ -153,6 +156,28 @@ class VisionDeepRacerEnv(DeepRacerEnv):
             self._camera_stall.reset(env_ids)
         if self._stack_buf is not None:
             self._stack_prime[env_ids] = True
+
+    def _rewind_obs_rng(self, seed: int | None) -> None:
+        """Rewind or detach vision-side CRN RNG streams."""
+        if seed is None:
+            self._image_aug_gen = None
+            if self._frame_latency is not None:
+                self._frame_latency.rewind(None)
+            if self._camera_stall is not None:
+                self._camera_stall.rewind(None)
+            self.renderer.rewind_rng(None)
+            return
+        from ..crn import eval_stream_seed
+
+        dev = torch.device(self.device)
+        self._image_aug_gen = torch.Generator(device=dev).manual_seed(
+            eval_stream_seed(seed, "image_aug")
+        )
+        if self._frame_latency is not None:
+            self._frame_latency.rewind(eval_stream_seed(seed, "frame_latency"))
+        if self._camera_stall is not None:
+            self._camera_stall.rewind(eval_stream_seed(seed, "camera_stall"))
+        self.renderer.rewind_rng(seed)
 
     def _obs_groups(self) -> dict[str, torch.Tensor]:
         """Assemble the observation groups, adding the ``camera`` frame(s).

@@ -29,39 +29,42 @@ def uniform(lo: float, hi: float, shape: tuple[int, ...],
     return lo + (hi - lo) * torch.rand(shape, device=device)
 
 
-def sample_world_color(n: int, strength: float, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw a per-env, episode-static world-color remap.
-
-    Composes a hue rotation, saturation/value scaling, a small random channel
-    mix, and a bias — all scaled by ``strength`` — in YIQ space, mapped back to
-    RGB.
+def sample_world_color(
+    n: int,
+    strength: float,
+    device,
+    *,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Draw a per-env, episode-static world-color remap in YIQ space.
 
     Args:
         n: Number of environments to sample for.
         strength: World-color DR strength ``s`` (0 disables; typical 0.6).
         device: Torch device for the returned tensors.
+        generator: Optional torch generator (None keeps the global RNG path).
 
     Returns:
-        ``(color_mat, color_bias)`` of shapes ``(n, 3, 3)`` and ``(n, 1, 3)``,
-        applied as ``img @ color_mat.T + color_bias``.
+        ``(color_mat, color_bias)`` of shapes ``(n, 3, 3)`` and ``(n, 1, 3)``.
     """
     s = strength
     dev = device
-    theta = (torch.rand(n, device=dev) * 2 - 1) * math.pi * s
+    kw = {"device": dev} if generator is None else {"device": dev, "generator": generator}
+    theta = (torch.rand(n, **kw) * 2 - 1) * math.pi * s
     cos, sin = torch.cos(theta), torch.sin(theta)
     rot = torch.zeros(n, 3, 3, device=dev)
     rot[:, 0, 0] = 1.0
     rot[:, 1, 1] = cos; rot[:, 1, 2] = -sin
     rot[:, 2, 1] = sin; rot[:, 2, 2] = cos
-    sat = 1.0 + (torch.rand(n, device=dev) * 2 - 1) * 0.6 * s
-    val = 1.0 + (torch.rand(n, device=dev) * 2 - 1) * 0.35 * s
+    sat = 1.0 + (torch.rand(n, **kw) * 2 - 1) * 0.6 * s
+    val = 1.0 + (torch.rand(n, **kw) * 2 - 1) * 0.35 * s
     scale = torch.zeros(n, 3, 3, device=dev)
     scale[:, 0, 0] = val
     scale[:, 1, 1] = sat; scale[:, 2, 2] = sat
     m = YIQ2RGB.to(dev) @ scale @ rot @ RGB2YIQ.to(dev)
-    mix = torch.randn(n, 3, 3, device=dev) * 0.08 * s
+    mix = torch.randn(n, 3, 3, **kw) * 0.08 * s
     color_mat = m + mix
-    color_bias = (torch.rand(n, 1, 3, device=dev) * 2 - 1) * 0.12 * s
+    color_bias = (torch.rand(n, 1, 3, **kw) * 2 - 1) * 0.12 * s
     return color_mat, color_bias
 
 
@@ -98,11 +101,22 @@ def sample_env_map(n: int, tint_range: tuple[float, float] = (0.35, 0.75),
     return tint, mult
 
 
-def add_pixel_noise(img: torch.Tensor, scale: float) -> torch.Tensor:
+def add_pixel_noise(
+    img: torch.Tensor,
+    scale: float,
+    *,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
     """Add gaussian pixel noise (scale > 0) and clamp back to ``[0, 1]``."""
     if scale <= 0:
         return img
-    return (img + torch.randn_like(img) * scale).clamp(0, 1)
+    eps = (
+        torch.randn_like(img)
+        if generator is None
+        else torch.randn(img.shape, dtype=img.dtype, device=img.device,
+                         generator=generator)
+    )
+    return (img + eps * scale).clamp(0, 1)
 
 
 def sample_fov_deg(n: int, lo: float, hi: float, *,

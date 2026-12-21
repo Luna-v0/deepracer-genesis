@@ -35,7 +35,8 @@ class FrameLatency:
     """
 
     def __init__(self, num_envs: int, latency: int, drop: float,
-                 device: torch.device | str) -> None:
+                 device: torch.device | str,
+                 generator: torch.Generator | None = None) -> None:
         """Configure the buffer.
 
         Args:
@@ -43,15 +44,35 @@ class FrameLatency:
             latency: Delay in control steps (``0`` disables the delay).
             drop: Frame-drop probability in ``[0, 1]`` (``0`` disables drops).
             device: Torch device the frames live on.
+            generator: Optional dedicated generator (None uses the global RNG).
         """
         self.num_envs = int(num_envs)
         self.latency = max(0, int(latency))
         self.drop = float(drop)
+        self._device = torch.device(device)
+        self._gen: torch.Generator | None = generator
         self._initialized = False
         self._hist: torch.Tensor | None = None   # (N, latency, C, H, W)
         self._last: torch.Tensor | None = None    # (N, C, H, W) last emitted
         # rows to re-seed (freshly reset envs) on the next advance
         self._reinit = torch.ones(self.num_envs, dtype=torch.bool, device=device)
+
+    def rewind(self, seed: int | None = None) -> None:
+        """Rewind or detach the frame-drop generator and clear frame history.
+
+        Args:
+            seed: Seed for a dedicated generator, or None to use the global RNG.
+        """
+        if seed is None:
+            self._gen = None
+        else:
+            if self._gen is None:
+                self._gen = torch.Generator(device=self._device)
+            self._gen.manual_seed(int(seed))
+        self._initialized = False
+        self._hist = None
+        self._last = None
+        self._reinit.fill_(True)
 
     def reset(self, env_ids: torch.Tensor) -> None:
         """Mark ``env_ids`` to be re-seeded from their next frame.
@@ -92,7 +113,12 @@ class FrameLatency:
 
         out = self._delay(frame) if self.latency > 0 else frame
         if self.drop > 0:
-            keep_prev = torch.rand(self.num_envs, device=frame.device) < self.drop
+            draw = (
+                torch.rand(self.num_envs, device=frame.device)
+                if self._gen is None
+                else torch.rand(self.num_envs, device=frame.device, generator=self._gen)
+            )
+            keep_prev = draw < self.drop
             out = torch.where(keep_prev[:, None, None, None], self._last, out)
         self._last = out.clone()
         return out
@@ -154,7 +180,8 @@ class CameraStall:
     """
 
     def __init__(self, num_envs: int, p_per_s: float, dur_lo: float,
-                dur_hi: float, dt: float, device: torch.device | str) -> None:
+                dur_hi: float, dt: float, device: torch.device | str,
+                generator: torch.Generator | None = None) -> None:
         """Configure the buffer.
 
         Args:
@@ -164,6 +191,7 @@ class CameraStall:
             dur_hi: Upper bound of the stall duration, in seconds.
             dt: Control step in seconds.
             device: Torch device the frames and state live on.
+            generator: Optional dedicated generator (None uses the global RNG).
 
         Raises:
             ValueError: If ``p_per_s`` is negative or ``dur_hi < dur_lo``.
@@ -178,11 +206,29 @@ class CameraStall:
         self.dur_lo = float(dur_lo)
         self.dur_hi = float(dur_hi)
         self.dt = float(dt)
+        self._device = torch.device(device)
+        self._gen: torch.Generator | None = generator
         # per-step probability of STARTING a stall, from the per-second rate
         self._p_step = 1.0 - math.exp(-self.p_per_s * self.dt)
         self._remaining = torch.zeros(self.num_envs, device=device)
         self._active = torch.zeros(self.num_envs, dtype=torch.bool, device=device)
         self._frozen: torch.Tensor | None = None   # (N, C, H, W) frame held during a stall
+
+    def rewind(self, seed: int | None = None) -> None:
+        """Rewind or detach the stall generator and clear active stalls.
+
+        Args:
+            seed: Seed for a dedicated generator, or None to use the global RNG.
+        """
+        if seed is None:
+            self._gen = None
+        else:
+            if self._gen is None:
+                self._gen = torch.Generator(device=self._device)
+            self._gen.manual_seed(int(seed))
+        self._remaining.zero_()
+        self._active.zero_()
+        self._frozen = None
 
     def reset(self, env_ids: torch.Tensor) -> None:
         """End any in-progress stall for the given (respawned) envs.
@@ -225,11 +271,19 @@ class CameraStall:
         pre_active = self._active.clone()   # stalled BEFORE this step's draw
         idle = ~pre_active
         if self._p_step > 0 and idle.any():
-            coin = torch.rand(n, device=frame.device)
+            coin = (
+                torch.rand(n, device=frame.device)
+                if self._gen is None
+                else torch.rand(n, device=frame.device, generator=self._gen)
+            )
             start = idle & (coin < self._p_step)
             if start.any():
-                dur = self.dur_lo + (self.dur_hi - self.dur_lo) * torch.rand(
-                    n, device=frame.device)
+                u = (
+                    torch.rand(n, device=frame.device)
+                    if self._gen is None
+                    else torch.rand(n, device=frame.device, generator=self._gen)
+                )
+                dur = self.dur_lo + (self.dur_hi - self.dur_lo) * u
                 self._remaining = torch.where(start, dur, self._remaining)
                 self._frozen = torch.where(start[:, None, None, None], frame, self._frozen)
                 self._active = self._active | start

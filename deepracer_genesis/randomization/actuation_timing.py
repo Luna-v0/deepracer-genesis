@@ -69,8 +69,9 @@ class ActuationTiming:
         self.drop = float(drop)
         self.sim_dt = float(sim_dt)
         self._device = torch.device(device)
+        self._seed = int(seed)
         self._gen = torch.Generator(device=self._device)
-        self._gen.manual_seed(int(seed))
+        self._gen.manual_seed(self._seed)
         self.capacity = max_pending(hi, self.jitter_ms, self.sim_dt, decimation)
         n, q, dev = self.num_envs, self.capacity, self._device
         self.latency_s = torch.full((n,), lo / 1000.0, device=dev)
@@ -93,6 +94,15 @@ class ActuationTiming:
     def pending(self) -> torch.Tensor:
         """Return the ``(N,)`` count of commands not yet landed."""
         return self._len.clone()
+
+    def rewind(self, seed: int | None = None) -> None:
+        """Reset the timing generator and substep clock for a clean replay.
+
+        Args:
+            seed: Seed to rewind to; defaults to the constructor's seed.
+        """
+        self._gen.manual_seed(self._seed if seed is None else int(seed))
+        self.substep = 0
 
     # --------------------------------------------------------------- reset
     def reset(self, env_ids: torch.Tensor,

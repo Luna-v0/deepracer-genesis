@@ -842,6 +842,9 @@ class EvalConfig:
             ``("*",)`` keeps the whole training condition. A study whose
             condition is a randomised knob must name it here or the holdout
             scores the policy where the treatment is absent.
+        eval_seed: Optional evaluation seed decoupled from training ``spec.seed``
+            so multiple training seeds share one CRN bank and holdout RNG stream
+            (None falls back to ``spec.seed`` and is hash-exempt).
     """
 
     real_tracks: tuple[str, ...] = ()
@@ -856,8 +859,14 @@ class EvalConfig:
     # sim ("" = nominal, today's behaviour). Excluded from id() at the default
     # so pre-existing content hashes and run dirs stay valid.
     keep_dr: tuple[str, ...] = ()
+    eval_seed: int | None = None
 
     def __post_init__(self) -> None:
+        if self.eval_seed is not None and (
+                isinstance(self.eval_seed, bool)
+                or not isinstance(self.eval_seed, int)):
+            raise TypeError(
+                f"eval_seed must be an int or None, got {self.eval_seed!r}")
         if not isinstance(self.keep_dr, tuple):
             raise ValueError(
                 "keep_dr must be a tuple of catalog knob names (e.g. "
@@ -985,6 +994,8 @@ class ExperimentSpec:
             # must not collide with the nominal one.
             if not payload["eval"].get("keep_dr"):
                 payload["eval"].pop("keep_dr", None)
+            if payload["eval"].get("eval_seed") is None:
+                payload["eval"].pop("eval_seed", None)
         if payload.get("eval") is not None:
             # charts shape run output only, never training. Canonicalise the
             # switch to its historical default (True) instead of popping it:
