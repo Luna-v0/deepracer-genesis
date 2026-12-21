@@ -20,6 +20,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+from deepracer_genesis.datasets.splits import is_reserved_circuit
 from deepracer_genesis.perception import augment as camera_jitter
 
 logger = logging.getLogger(__name__)
@@ -33,8 +34,10 @@ CACHE_VERSION = 4            # bump to invalidate caches with a stale layout
 DATA_ROOT = Path(os.environ.get("DEEPRACER_DATA_ROOT", "data"))
 CACHE = DATA_ROOT / "cache"
 
+# Reserved physical tracks (reinvent_base, Oval_track, di_track and variants)
+# are excluded: neither the CNN nor any policy trains or selects on them.
 DATASET_TRACKS = tuple(f"{t}_v2" for t in (
-    "reinvent_base", "Oval_track", "Bowtie_track", "Monaco", "Spain_track",
+    "Bowtie_track", "Monaco", "Spain_track",
     "New_York_Track", "Austin", "Singapore", "Vegas_track", "China_track",
     "Mexico_track", "Tokyo_Training_track", "Canada_Training", "AWS_track",
     "reInvent2019_track", "2022_reinvent_champ", "2022_april_open",
@@ -58,7 +61,10 @@ HOLDOUT_TRACKS = ("2022_july_pro_v2", "2022_march_open_v2", "2022_may_pro_v2",
                   "2022_reinvent_champ_v2", "2022_summit_speedway_v2",
                   "AmericasGeneratedInclStart_v2", "Belille_v2", "dubai_open_v2",
                   "morgan_open_v2", "penbay_pro_v2")
-TRAINING_TRACKS = tuple(t for t in DATASET_TRACKS if t not in HOLDOUT_TRACKS)
+TRAINING_TRACKS = tuple(
+    t for t in DATASET_TRACKS
+    if t not in HOLDOUT_TRACKS and not is_reserved_circuit(t)
+)
 
 
 def track_names(tracks: Sequence[str]) -> tuple[str, ...]:

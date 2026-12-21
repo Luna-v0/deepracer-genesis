@@ -171,6 +171,93 @@ def test_assert_no_reserved_units():
         cv.assert_no_reserved_units(("h0", "t0"), HOLDOUT)
     with pytest.raises(ValueError, match="reserved"):
         cv.assert_no_reserved_units(("t0",), HOLDOUT, folds=(("h1",),))
+    with pytest.raises(ValueError, match="holdout_units"):
+        cv.assert_no_reserved_units(("t0",), HOLDOUT, holdout_units=("h0",))
+    # explicit opt-in allows reserved holdout while still guarding pool & folds
+    cv.assert_no_reserved_units(
+        ("t0",), HOLDOUT, holdout_units=("h0",), allow_reserved_holdout=True
+    )
+    # string track variants are caught alongside exact names
+    with pytest.raises(ValueError, match="reserved"):
+        cv.assert_no_reserved_units(
+            ("reinvent_base_w090", "Monaco"), ("reinvent_base",)
+        )
+    with pytest.raises(ValueError, match="reserved"):
+        cv.assert_no_reserved_units(("reInvent2019_wide", "Monaco"), ("reinvent_base",))
+    with pytest.raises(ValueError, match="holdout_units"):
+        cv.assert_no_reserved_units(
+            ("Monaco",), ("reinvent_base",), holdout_units=("reinvent_base_dusk",)
+        )
+
+
+def test_holdout_units_refuses_reserved_circuits_unless_final_evaluation(tmp_path):
+    with pytest.raises(ValueError, match="final_evaluation"):
+        _experiment(tmp_path, holdout_units=("r0",), reserved_units=("r0",))
+    with pytest.raises(ValueError, match="final_evaluation"):
+        _experiment(tmp_path, holdout_units=("reinvent_base", "Oval_track", "di_track"))
+    with pytest.raises(ValueError, match="final_evaluation"):
+        _experiment(tmp_path, holdout_units=("reInvent2019_wide_mirrored",))
+    with pytest.raises(ValueError, match="final_evaluation"):
+        _experiment(tmp_path, holdout_units=("Oval_track_n7",))
+
+    # explicit final_evaluation=True permits reserved holdout_units and refit
+    exp, calls = _experiment(
+        tmp_path,
+        holdout_units=("reinvent_base", "Oval_track", "di_track"),
+        reserved_units=("reinvent_base", "Oval_track", "di_track"),
+        final_evaluation=True,
+    )
+    outcomes = exp.refit({"lr": 0.9}, dry_run=False)
+    assert len(outcomes) == 2 and all(o["status"] == "done" for o in outcomes)
+    assert len(calls) == 2
+
+    # final_evaluation=True NEVER allows reserved circuits in pool or folds
+    with pytest.raises(ValueError, match="reserved"):
+        _experiment(
+            tmp_path,
+            pool=_pool() + ("reinvent_base_n0",),
+            holdout_units=("reinvent_base",),
+            final_evaluation=True,
+        )
+
+
+def test_refit_checks_reserved_holdout_units_and_final_evaluation_flag(tmp_path):
+    exp, _ = _experiment(tmp_path)
+    # even if holdout_units is later mutated to a reserved circuit, refit refuses
+    exp.holdout_units = ("reinvent_base",)
+    with pytest.raises(ValueError, match="final_evaluation"):
+        exp.refit({"lr": 0.9}, dry_run=True)
+    with pytest.raises(ValueError, match="final_evaluation"):
+        exp.refit({"lr": 0.9}, dry_run=False)
+    # passing final_evaluation=True explicitly unblocks final refit
+    rows = exp.refit({"lr": 0.9}, dry_run=True, final_evaluation=True)
+    assert len(rows) == 2 and all(r["val_units"] == ("reinvent_base",) for r in rows)
+
+    # explicit final_evaluation=False overrides an experiment-level opt-in
+    exp2, _ = _experiment(
+        tmp_path,
+        holdout_units=("di_track",),
+        final_evaluation=True,
+    )
+    with pytest.raises(ValueError, match="final_evaluation"):
+        exp2.refit({"lr": 0.9}, dry_run=True, final_evaluation=False)
+
+
+def test_leaky_builder_variant_of_reserved_circuit_is_blocked(tmp_path):
+    def leaky_variant_builder(condition, seed, hp, train_units, val_units, steps, ev):
+        return _Spec(
+            env=_Env(train_units=tuple(train_units) + ("reinvent_base_dusk",)),
+            eval=_Eval(val_units), name=condition.name, seed=seed,
+        )
+
+    exp = cv.KFoldExperiment(
+        pool=_pool(), conditions=(_cond("none"),), builder=leaky_variant_builder,
+        run_fn=_make_run_fn([]), objective=_objective, root=str(tmp_path),
+        steps=100, holdout_units=HOLDOUT, n_splits=3, seeds=(0,),
+        train_units_of=lambda spec: spec.env.train_units,
+    )
+    rows = exp.plan()
+    assert all(r["status"] == "blocked" and "reserved" in r["reason"] for r in rows)
 
 
 def test_no_holdout_in_any_fold_or_train_set(tmp_path):
@@ -212,6 +299,12 @@ def test_holdout_and_reserved_pool_guards(tmp_path):
         _experiment(tmp_path, pool=_pool() + ("h0",), reserved_units=HOLDOUT)
     with pytest.raises(ValueError, match="disjoint"):
         _experiment(tmp_path, holdout_units=("t0",))
+    with pytest.raises(ValueError, match="disjoint"):
+        _experiment(
+            tmp_path,
+            pool=_pool() + ("Monaco_building",),
+            holdout_units=("Monaco",),
+        )
     with pytest.raises(ValueError, match="empty"):
         _experiment(tmp_path, holdout_units=())
 

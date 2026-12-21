@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 import numpy as np
 
+from deepracer_genesis.datasets.splits import PRINTED_TRACKS, base_circuit
+
 if TYPE_CHECKING:  # optuna is an extra ("hpo"); tune() imports it lazily
     import optuna
 
@@ -372,27 +374,56 @@ class SpecLike(Protocol):
         ...
 
 
-def assert_no_reserved_units(pool: Iterable[U], reserved: Iterable[U],
-                             folds: Iterable[Iterable[U]] = ()) -> None:
-    """Raise if the pool or any fold touches a reserved or holdout unit.
+def _unit_key(unit: Any) -> Any:
+    """Normalize string track units to their base circuit; keep other hashables."""
+    return base_circuit(unit) if isinstance(unit, str) else unit
+
+
+def _reserved_hits(units: Iterable[Any], reserved_keys: set[Any]) -> list[str]:
+    """Return sorted string names of units matching ``reserved_keys``."""
+    return sorted({str(u) for u in units if _unit_key(u) in reserved_keys})
+
+
+def assert_no_reserved_units(
+    pool: Iterable[U],
+    reserved: Iterable[U],
+    folds: Iterable[Iterable[U]] = (),
+    holdout_units: Iterable[U] = (),
+    *,
+    allow_reserved_holdout: bool = False,
+) -> None:
+    """Raise if the pool, any fold, or holdout_units touches a reserved unit.
+
+    String units are compared by canonical base circuit so variants cannot
+    slip past exact-name checks.
 
     Args:
         pool: Units offered to the CV split.
-        reserved: Units that must never be trained or validated on.
+        reserved: Units that must never be trained or selected on.
         folds: Validation folds to check as well (each an iterable of units).
+        holdout_units: Holdout units to check unless ``allow_reserved_holdout``.
+        allow_reserved_holdout: Permit reserved units in ``holdout_units`` only
+            (for a frozen final evaluation); pool and folds stay guarded.
 
     Raises:
-        ValueError: A reserved unit appears in the pool or in a fold.
+        ValueError: A reserved unit or variant appears in pool, folds, or
+            holdout_units.
     """
-    reserved_set = set(reserved)
-    bad = reserved_set & set(pool)
+    reserved_keys = {_unit_key(r) for r in reserved}
+    bad = _reserved_hits(pool, reserved_keys)
     if bad:
-        raise ValueError(f"CV pool contains reserved units: {sorted(map(str, bad))}")
+        raise ValueError(f"CV pool contains reserved units: {bad}")
     for i, fold in enumerate(folds):
-        bad = reserved_set & set(fold)
+        bad = _reserved_hits(fold, reserved_keys)
+        if bad:
+            raise ValueError(f"fold {i} contains reserved units: {bad}")
+    if not allow_reserved_holdout:
+        bad = _reserved_hits(holdout_units, reserved_keys)
         if bad:
             raise ValueError(
-                f"fold {i} contains reserved units: {sorted(map(str, bad))}")
+                f"holdout_units contains reserved units: {bad} "
+                "(pass final_evaluation=True only for the final evaluation)"
+            )
 
 
 def build_folds(pool: Sequence[U], n_splits: int = 5,
@@ -619,6 +650,9 @@ class KFoldExperiment(Generic[U]):
         reserved_units: Units that must never enter pool, folds or training
             (generalizes the printed/real-world exclusion; holdout_units are
             reserved for training implicitly).
+        final_evaluation: Explicit opt-in allowing reserved circuits in
+            ``holdout_units`` for the final evaluation; pool and folds remain
+            strictly guarded.
         finished_record: ``(run_dir) -> record | None`` resume probe; defaults
             to :func:`default_finished_record`.
         train_units_of: Optional ``(spec) -> iterable of units`` leak-guard
@@ -643,16 +677,21 @@ class KFoldExperiment(Generic[U]):
     early_stop: dict | None = None
     objective_version: str | None = None
     reserved_units: tuple[U, ...] = ()
+    final_evaluation: bool = False
     finished_record: Callable[[str], Any] | None = None
     train_units_of: Callable[[SpecLike], Iterable[U]] | None = None
+
+    def _effective_reserved(self) -> set[Any]:
+        """Return caller-supplied reserved units plus the printed circuits."""
+        return set(self.reserved_units) | set(PRINTED_TRACKS)
 
     def __post_init__(self) -> None:
         """Validate the pool, folds, conditions, budget and holdout up front.
 
         Raises:
             ValueError: Any invariant fails (empty/duplicate pool, reserved
-                unit in the pool, holdout empty or overlapping the pool, bad
-                conditions/seeds/steps, overlapping or non-covering folds).
+                unit in the pool or holdout, holdout empty or overlapping the
+                pool, bad conditions/seeds/steps, invalid folds).
             TypeError: builder/run_fn/objective is not callable.
         """
         self.pool = tuple(self.pool)
@@ -660,14 +699,21 @@ class KFoldExperiment(Generic[U]):
         self.seeds = tuple(self.seeds)
         self.holdout_units = tuple(self.holdout_units)
         self.reserved_units = tuple(self.reserved_units)
+        self.final_evaluation = bool(self.final_evaluation)
         self.base_hp = dict(self.base_hp)
         for fname in ("builder", "run_fn", "objective"):
             if not callable(getattr(self, fname)):
                 raise TypeError(f"{fname} must be callable")
-        assert_no_reserved_units(self.pool, self.reserved_units)
         if not self.holdout_units:
             raise ValueError("holdout_units is empty: refit would evaluate on nothing")
-        if set(self.holdout_units) & set(self.pool):
+        assert_no_reserved_units(
+            self.pool,
+            self._effective_reserved(),
+            holdout_units=self.holdout_units,
+            allow_reserved_holdout=self.final_evaluation,
+        )
+        holdout_keys = {_unit_key(u) for u in self.holdout_units}
+        if _reserved_hits(self.pool, holdout_keys):
             raise ValueError("holdout_units must be disjoint from the CV pool")
         if not self.pool:
             raise ValueError("pool is empty")
@@ -708,7 +754,10 @@ class KFoldExperiment(Generic[U]):
         """
         assert self.folds is not None
         assert_no_reserved_units(
-            self.pool, set(self.reserved_units) | set(self.holdout_units), self.folds)
+            self.pool,
+            self._effective_reserved() | set(self.holdout_units),
+            self.folds,
+        )
         flat = [u for f in self.folds for u in f]
         if len(set(flat)) != len(flat):
             raise ValueError("folds overlap: a unit appears in more than one fold")
@@ -758,12 +807,12 @@ class KFoldExperiment(Generic[U]):
             raise TypeError(
                 "builder must return a spec with id() and run_dir(root) methods")
         if self.train_units_of is not None:
-            trained = set(self.train_units_of(spec))
-            forbidden = trained & (set(self.reserved_units) | set(self.holdout_units))
+            trained = tuple(self.train_units_of(spec))
+            disallowed = self._effective_reserved() | set(self.holdout_units)
+            forbidden = _reserved_hits(trained, {_unit_key(u) for u in disallowed})
             if forbidden:
-                raise ValueError(
-                    f"builder trains on reserved units: {sorted(map(str, forbidden))}")
-            if not trained <= set(self.pool):
+                raise ValueError(f"builder trains on reserved units: {forbidden}")
+            if not set(trained) <= set(self.pool):
                 raise ValueError("builder trains on units outside the CV pool")
         return spec
 
@@ -889,17 +938,40 @@ class KFoldExperiment(Generic[U]):
             outcomes.append(row)
         return outcomes
 
-    def refit(self, best_hp: Mapping, *, dry_run: bool = False) -> list[dict]:
+    def refit(
+        self,
+        best_hp: Mapping,
+        *,
+        dry_run: bool = False,
+        final_evaluation: bool | None = None,
+    ) -> list[dict]:
         """Retrain on the full pool and evaluate ONLY on the fixed holdout units.
 
         Args:
             best_hp: The frozen hyper-parameters (the Optuna study's winner
                 merged over base_hp, or the arm's frozen config).
             dry_run: True returns the refit plan without training or ledgering.
+            final_evaluation: Explicit opt-in allowing reserved circuits in
+                ``holdout_units``; None inherits ``self.final_evaluation``.
 
         Returns:
             One outcome row per condition x seed, evaluated on holdout_units.
+
+        Raises:
+            ValueError: If ``holdout_units`` touches a reserved circuit without
+                ``final_evaluation=True``.
         """
+        allow = (
+            self.final_evaluation
+            if final_evaluation is None
+            else bool(final_evaluation)
+        )
+        assert_no_reserved_units(
+            self.pool,
+            self._effective_reserved(),
+            holdout_units=self.holdout_units,
+            allow_reserved_holdout=allow,
+        )
         outcomes = []
         assert self.finished_record is not None
         for condition in self.conditions:

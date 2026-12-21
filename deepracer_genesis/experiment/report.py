@@ -5,17 +5,30 @@ tables regenerated from stored eval_record.json files — no re-training.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import glob
 import math
 import os
 import statistics
 from collections import defaultdict
+from collections.abc import Mapping
+from typing import Any
 
-from .records import EvalRecord
+from deepracer_genesis.experiment.records import EvalRecord
+from deepracer_genesis.experiment.spec import (
+    ActionDRSpec,
+    EnvSpec,
+    ExperimentSpec,
+    ObsDRSpec,
+    active_knobs,
+)
 
 TABLE_METRICS = ("completion_rate", "lap_time_s", "mean_progress_m",
                  "offtrack_rate", "mean_return", "mean_cost",
                  "cost_violation_rate")
+
+_OBS_DR_FIELDS = frozenset(f.name for f in dataclasses.fields(ObsDRSpec))
+_ACTION_DR_FIELDS = frozenset(f.name for f in dataclasses.fields(ActionDRSpec))
 
 
 def load_records(root: str = "runs") -> list[EvalRecord]:
@@ -32,8 +45,30 @@ def load_records(root: str = "runs") -> list[EvalRecord]:
                                       recursive=True))]
 
 
+def _active_knobs_from_dict(spec: Mapping[str, Any]) -> list[tuple]:
+    """Resolve active catalog DR knobs from a serialized spec dict."""
+    env_d = spec.get("env") or {}
+    obs_d = spec.get("obs_dr") or {}
+    act_d = spec.get("action_dr") or {}
+    env = EnvSpec(
+        modality=env_d.get("modality", "feature"),
+        obs_noise=env_d.get("obs_noise"),
+        random_direction=env_d.get("random_direction") or False,
+    )
+    obs_dr = ObsDRSpec(
+        **{k: v for k, v in obs_d.items() if k in _OBS_DR_FIELDS and v is not None}
+    )
+    action_dr = ActionDRSpec(
+        **{k: v for k, v in act_d.items() if k in _ACTION_DR_FIELDS and v is not None}
+    )
+    return active_knobs(ExperimentSpec(env=env, obs_dr=obs_dr, action_dr=action_dr))
+
+
 def spec_axes(spec: dict) -> dict[str, str]:
-    """The combination axes of plan section 5.1, derived from a spec dump.
+    """Derive the six reporting axes from a serialized spec dump.
+
+    Derives ``dr_profile`` from the active catalog knobs so distinct DR
+    settings stay in separate table rows.
 
     Args:
         spec: One-way spec dump of a finished run (``EvalRecord.spec``).
@@ -43,15 +78,8 @@ def spec_axes(spec: dict) -> dict[str, str]:
         dr_profile.
     """
     env, policy = spec["env"], spec["policy"]
-    obs_dr, action_dr = spec["obs_dr"], spec["action_dr"]
-    parts = []
-    if obs_dr["image_aug"] or obs_dr["camera_jitter"]:
-        parts.append("obs")
-    if obs_dr["physics"]:
-        parts.append("physics")
-    if any(action_dr[k] for k in ("steer_noise", "speed_noise", "delay_steps")):
-        parts.append("action")
-    dr = "full" if len(parts) == 3 else ("+".join(parts) or "none")
+    knobs = sorted({knob.name for knob, _ in _active_knobs_from_dict(spec)})
+    dr = "+".join(knobs) if knobs else "none"
     return {
         "modality": env["modality"],
         "render": env["render"],
@@ -59,8 +87,11 @@ def spec_axes(spec: dict) -> dict[str, str]:
         "algorithm": (spec["algorithm"]["cls"] or (
             "PPOLagrangian" if spec["algorithm"].get("lagrangian", {}).get("budget")
             else "PPO")),
-        "asymmetry": ("asymmetric" if set(policy["critic_keys"]) != set(policy["actor_keys"])
-                      else "symmetric"),
+        "asymmetry": (
+            "asymmetric"
+            if set(policy["critic_keys"]) != set(policy["actor_keys"])
+            else "symmetric"
+        ),
         "encoder": spec["encoder"]["kind"],
         "dr_profile": dr,
     }
