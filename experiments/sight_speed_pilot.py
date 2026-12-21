@@ -20,6 +20,10 @@ from deepracer_genesis.experiment.builder import Builder
 from deepracer_genesis.experiment.rsl_backend import spec_to_train_cfg
 from deepracer_genesis.measurements import real_steer_curve
 from deepracer_genesis.seeding import seed_everything
+from experiments.policy_protocol import CARS_PER_TRACK
+
+# isort: split
+from experiments.policy_protocol import EVAL_SEED
 from experiments.sight_speed_features import SIGHTS_M
 
 # isort: split
@@ -34,8 +38,6 @@ if TYPE_CHECKING:
     from deepracer_genesis.experiment.spec import ExperimentSpec
 
 STUDY = Path("/home/lunav0/.SecretProjects/deepracer-studies")
-EVAL_SEED = 20261221
-CARS_PER_TRACK = 16
 TRAIN_CARS = 256
 CAPS_MPS = (1.0, 2.0, 3.0, 4.0)
 ROOT = Path("runs/exploratory_sight_speed")
@@ -80,7 +82,9 @@ def build_spec(
     return replace(spec, total_env_steps=steps)
 
 
-def make_sim(spec: ExperimentSpec, scenario_seed: int) -> VectorDeepRacerEnv:
+def make_sim(
+    spec: ExperimentSpec, scenario_seed: int, *, cap_wheel_speed: bool = False
+) -> VectorDeepRacerEnv:
     from deepracer_genesis._gs import ensure_init
     from deepracer_genesis.crn import build_scenario_bank
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
@@ -96,6 +100,12 @@ def make_sim(spec: ExperimentSpec, scenario_seed: int) -> VectorDeepRacerEnv:
                 )
             return batch
 
+    class CappedPilotEnv(PilotEnv):
+        def _shape_speed(self, speed: torch.Tensor, dt: float) -> torch.Tensor:
+            # ADR 0011 maps throttle to m/s independently of max_speed.
+            target = speed.clamp_max(self.cfg["action"]["max_speed"])
+            return super()._shape_speed(target, dt)
+
     assert spec.env is not None
     if any(is_reserved_circuit(t) for t in spec.env.tracks):
         raise ValueError("Pilot cannot use a reserved track")
@@ -105,7 +115,8 @@ def make_sim(spec: ExperimentSpec, scenario_seed: int) -> VectorDeepRacerEnv:
     # Construction has no scenario bank yet. Use the known waypoint-zero anchor
     # during construction, then use explicit scenario anchors for every trial.
     cfg["spawn"]["random_start"] = False
-    sim = PilotEnv(num_envs=spec.env.num_envs, env_cfg=cfg)
+    env_class = CappedPilotEnv if cap_wheel_speed else PilotEnv
+    sim = env_class(num_envs=spec.env.num_envs, env_cfg=cfg)
     cfg["spawn"]["random_start"] = random_start
     sim.attach_scenarios(build_scenario_bank(scenario_seed, 1, sim))
     ids = torch.arange(sim.num_envs, device=sim.device)

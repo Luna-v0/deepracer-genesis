@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from math import pi
+
+# isort: split
+from math import radians
+
+# isort: split
+from math import sqrt
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from torch.nn.functional import pad
 
+from deepracer_genesis.physics.limits import MAX_SPEED
 from experiments.sight_speed_features import POINTS
 
 # isort: split
@@ -59,3 +68,185 @@ class WaypointFeatures(SightFeatures):
         state, x, y = obs.split((STATE_DIM, self.count, self.count), dim=1)
         padding = (0, POINTS - self.count)
         return torch.cat((state, pad(x, padding), pad(y, padding), self.mask), dim=1)
+
+
+class WaypointActionFeatures(WaypointFeatures):
+    """Expose waypoints and the two most recent applied commands."""
+
+    road_layout = ""
+    road_dim = 0
+
+    def __init__(self, env: VectorDeepRacerEnv, params: dict) -> None:
+        super().__init__(env, params)
+        self.history = torch.zeros((env.num_envs, 4), device=env.device)
+
+    @classmethod
+    def dim_for(cls, *, lookahead_k: int, params: dict) -> int:
+        return cls.road_dim + 4 + 3 * POINTS
+
+    @classmethod
+    def layout_for(cls, *, lookahead_k: int, params: dict) -> str:
+        return (
+            f"{cls.road_layout}applied_actions[2], previous_applied_actions[2], "
+            "body_x[10]/3, body_y[10]/3, validity[10]"
+        )
+
+    def reset(self, env_ids: torch.Tensor) -> None:
+        super().reset(env_ids)
+        self.history[env_ids] = 0.0
+
+    def _road_state(
+        self,
+        lateral: torch.Tensor,
+        heading_sin: torch.Tensor,
+        heading_cos: torch.Tensor,
+        y: torch.Tensor,
+        new_step: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        return (), y
+
+    def compute(self) -> torch.Tensor:
+        step = self.env.episode_length_buf
+        new_step = self.previous_step != step
+        command = torch.cat((self.env.applied_actions, self.history[:, :2]), dim=1)
+        self.history.copy_(
+            torch.where((new_step & (step > 0))[:, None], command, self.history)
+        )
+        lateral, heading_sin, heading_cos, x, y = self._geometry()
+        state, y = self._road_state(lateral, heading_sin, heading_cos, y, new_step)
+        padding = (0, POINTS - self.count)
+        return torch.cat(
+            (*state, self.history, pad(x / 3, padding), pad(y / 3, padding), self.mask),
+            dim=1,
+        )
+
+
+class CameraFeatures(WaypointActionFeatures):
+    """Add local lateral offset and heading to waypoints and applied commands."""
+
+    road_layout = (
+        "local_lateral/0.5, sin(local_heading_error), cos(local_heading_error), "
+    )
+    road_dim = 3
+
+    def _road_state(
+        self,
+        lateral: torch.Tensor,
+        heading_sin: torch.Tensor,
+        heading_cos: torch.Tensor,
+        y: torch.Tensor,
+        new_step: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        return ((lateral / 0.5)[:, None], heading_sin[:, None], heading_cos[:, None]), y
+
+
+class NoisyCameraFeatures(CameraFeatures):
+    """Perturb the camera-derived channels with W4-sized Gaussian errors."""
+
+    # W4 seed rows from docs/experiments/waypoints_camera_RESULT.md, in metres.
+    reference_mae_m = (
+        (0.103 + 0.110 + 0.112) / 3,
+        (0.109 + 0.112 + 0.114) / 3,
+        (0.130 + 0.135 + 0.136) / 3,
+        (0.191 + 0.200 + 0.197) / 3,
+    )
+    speed_noise_std: tuple[float, ...] = ()
+
+    def __init__(self, env: VectorDeepRacerEnv, params: dict) -> None:
+        super().__init__(env, params)
+        count, spacing = ARMS[params["arm"]]
+        waypoint_mae = np.interp(
+            np.arange(1, count + 1) * spacing,
+            (0.5, 1.0, 1.5, 2.0),
+            self.reference_mae_m,
+        )
+        # The pilot has no local-offset MAE. Use the nearest waypoint's error.
+        mae = (*waypoint_mae, self.reference_mae_m[0], radians(12.8))
+        mae_to_sd = sqrt(pi / 2)
+        self.std = torch.tensor(
+            (*(value * mae_to_sd for value in mae), *self.speed_noise_std),
+            device=env.device,
+            dtype=torch.float32,
+        )
+        self.bias = torch.zeros((env.num_envs, self.std.numel()), device=env.device)
+        self.step_noise = torch.zeros_like(self.bias)
+
+    def reset(self, env_ids: torch.Tensor) -> None:
+        super().reset(env_ids)
+        generator = self.env._obs_noise_gen
+        if generator is not None:
+            self.bias[env_ids] = (
+                torch.randn(
+                    (len(env_ids), self.std.numel()),
+                    device=self.env.device,
+                    generator=generator,
+                )
+                * self.std
+                * 0.5
+            )
+        else:
+            # The pilot constructor has not attached its seeded scenario bank.
+            self.bias[env_ids] = 0.0
+        self.step_noise[env_ids] = 0.0
+
+    def _road_state(
+        self,
+        lateral: torch.Tensor,
+        heading_sin: torch.Tensor,
+        heading_cos: torch.Tensor,
+        y: torch.Tensor,
+        new_step: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        generator = self.env._obs_noise_gen
+        if generator is not None:
+            update = new_step.nonzero().flatten()
+            self.step_noise[update] = torch.randn(
+                (len(update), self.step_noise.shape[1]),
+                device=self.env.device,
+                generator=generator,
+            )
+        geometry = slice(self.count + 2)
+        error = (
+            self.step_noise[:, geometry] * self.std[geometry] + self.bias[:, geometry]
+        )
+        waypoint_y, lateral_error, heading_error = error.split(
+            (self.count, 1, 1), dim=1
+        )
+        heading = (
+            torch.atan2(heading_sin[:, None], heading_cos[:, None]) + heading_error
+        )
+        return (
+            (lateral[:, None] + lateral_error) / 0.5,
+            heading.sin(),
+            heading.cos(),
+        ), y + waypoint_y
+
+
+class NoisyCameraSpeedFeatures(NoisyCameraFeatures):
+    """Perturb forward speed with 15% step noise and 7.5% episode gain bias."""
+
+    road_layout = f"{CameraFeatures.road_layout}noisy_v_forward/4, "
+    road_dim = 4
+    speed_noise_std = (0.15,)
+
+    def _road_state(
+        self,
+        lateral: torch.Tensor,
+        heading_sin: torch.Tensor,
+        heading_cos: torch.Tensor,
+        y: torch.Tensor,
+        new_step: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        state, y = super()._road_state(lateral, heading_sin, heading_cos, y, new_step)
+        error = self.step_noise[:, -1:] * self.std[-1] + self.bias[:, -1:]
+        speed = self.env.v_forward[:, None] * (1 + error) / MAX_SPEED
+        return (*state, speed), y
+
+
+FEATURE_ARMS = {
+    "F-full": WaypointFeatures,
+    "F-cam": CameraFeatures,
+    "F-cam-noisy": NoisyCameraFeatures,
+    "F-wp": WaypointActionFeatures,
+    "F-cam-speed": NoisyCameraSpeedFeatures,
+}

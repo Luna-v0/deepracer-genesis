@@ -13,6 +13,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+from experiments.policy_protocol import PILOT_SEEDS as SEEDS
 from experiments.sight_speed_pilot import CARS_PER_TRACK
 
 # isort: split
@@ -35,7 +36,6 @@ from experiments.waypoint_policy_features import WaypointFeatures
 if TYPE_CHECKING:
     from deepracer_genesis.experiment.spec import ExperimentSpec
 
-SEEDS = (503057950, 2015481703, 1717718458)
 ITERATIONS = 360
 TRANSITIONS = 2_211_840
 CAP_MPS = 2.0

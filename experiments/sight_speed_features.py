@@ -60,7 +60,9 @@ class SightFeatures(FeatureSet):
         ]
         self.previous_step[env_ids] = -1
 
-    def compute(self) -> torch.Tensor:
+    def _geometry(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         env = self.env
         track = env.track
         pos = env.base_pos[:, :2]
@@ -101,23 +103,26 @@ class SightFeatures(FeatureSet):
         tx, ty = tangent.unbind(dim=1)
         dx, dy = (pos - center).unbind(dim=1)
         rel_x, rel_y = (points[:, 2:] - pos[:, None]).unbind(dim=2)
+        return (
+            tx * dy - ty * dx,
+            sy * tx - cy * ty,
+            cy * tx + sy * ty,
+            rel_x * cy[:, None] + rel_y * sy[:, None],
+            -rel_x * sy[:, None] + rel_y * cy[:, None],
+        )
+
+    def compute(self) -> torch.Tensor:
+        env = self.env
+        lateral, heading_sin, heading_cos, x, y = self._geometry()
         state = torch.stack(
             (
                 env.v_forward / MAX_SPEED,
                 env.v_lateral,
                 env.yaw_rate / YAW_RATE_NORM,
-                (tx * dy - ty * dx) / 0.5,
-                sy * tx - cy * ty,
-                cy * tx + sy * ty,
+                lateral / 0.5,
+                heading_sin,
+                heading_cos,
             ),
             dim=1,
         )
-        return torch.cat(
-            (
-                state,
-                env.actions,
-                (rel_x * cy[:, None] + rel_y * sy[:, None]) / 3.0,
-                (-rel_x * sy[:, None] + rel_y * cy[:, None]) / 3.0,
-            ),
-            dim=1,
-        )
+        return torch.cat((state, env.actions, x / 3.0, y / 3.0), dim=1)

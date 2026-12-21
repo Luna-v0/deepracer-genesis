@@ -31,35 +31,7 @@ if ! flock -n 9; then
 fi
 
 gpu_guard() {
-    # XML includes graphics and compute clients. Fail closed on query errors or
-    # unknown usage for a listed client. NVIDIA reports binary MiB.
-    timeout 10s nvidia-smi -i 0 -q -x | "$interpreter" -c '
-from sys import stdin
-from xml.etree.ElementTree import ParseError
-from xml.etree.ElementTree import parse
-
-try:
-    gpus = parse(stdin).getroot().findall("gpu")
-except ParseError as error:
-    raise SystemExit(f"Cannot read GPU process accounting: {error}") from error
-if len(gpus) != 1:
-    raise SystemExit("Expected one queried GPU")
-gpu = gpus[0]
-uuid = gpu.findtext("uuid")
-processes = gpu.find("processes")
-if not uuid or not uuid.startswith("GPU-") or processes is None:
-    raise SystemExit("GPU UUID or process accounting is unavailable")
-if processes.text and processes.text.strip() and not len(processes):
-    raise SystemExit("GPU process accounting is unavailable")
-for process in processes.findall("process_info"):
-    usage = (process.findtext("used_memory") or "").split()
-    pid = process.findtext("pid")
-    if len(usage) != 2 or not usage[0].isdigit() or usage[1] != "MiB":
-        raise SystemExit(f"Cannot verify memory use of GPU process {pid}")
-    if int(usage[0]) * 1024**2 > 1_000_000_000:
-        raise SystemExit(f"GPU busy: process {pid} uses {usage[0]} MiB")
-print(uuid)
-'
+    "$interpreter" -m experiments.gpu_guard
 }
 
 seeds=(503057950 2015481703 1717718458)
@@ -69,6 +41,9 @@ if [[ $mode == smoke ]]; then
     analysis_flags=(--smoke)
     export CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
 else
+    mkdir -p "$PWD/logs/campaign"
+    exec 8>"$PWD/logs/campaign/gpu.lock"
+    flock -n 8
     CUDA_VISIBLE_DEVICES=$(gpu_guard)
     export CUDA_VISIBLE_DEVICES
 fi
@@ -81,7 +56,8 @@ manifest=$(mktemp "$root/inputs.XXXXXX")
     git diff --binary HEAD -- deepracer_genesis pyproject.toml uv.lock | sha256sum
     git -C "$studies" rev-parse HEAD
     sha256sum "$studies"/experiments/corner_kappa_policy/{constants,runner}.py
-    sha256sum DESIGN.md experiments/sight_speed_{features,pilot}.py \
+    sha256sum DESIGN.md experiments/gpu_guard.py experiments/policy_protocol.py \
+        experiments/sight_speed_{features,pilot}.py \
         experiments/*waypoint_policy*.py experiments/run_waypoint_policy_pilot.sh
     "$interpreter" -c '
 from importlib.metadata import distributions
