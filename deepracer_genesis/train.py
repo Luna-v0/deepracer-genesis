@@ -28,7 +28,7 @@ def main():
     seed_everything(args.seed)
 
     from deepracer_genesis._gs import ensure_init
-    from deepracer_genesis.algorithms.rsl_rl import build_runner
+    from deepracer_genesis.algorithms import rsl_rl
     from deepracer_genesis.configs.cfgs import get_env_cfg
     from deepracer_genesis.envs import DeepRacerEnv
 
@@ -41,11 +41,18 @@ def main():
         env_cfg["vision"]["vision_renderer"] = "nyx"
     log_dir = os.path.join("logs", args.exp_name)
     env = DeepRacerEnv(num_envs=args.num_envs, env_cfg=env_cfg)
-    runner = build_runner(env, vision=args.vision, log_dir=log_dir,
-                          device=str(gs.device), num_envs=args.num_envs)
+    runner = rsl_rl.build_runner(
+        env,
+        vision=args.vision,
+        log_dir=log_dir,
+        device=str(gs.device),
+        num_envs=args.num_envs,
+    )
     if args.resume:
         runner.load(args.resume)
-    runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
+    rsl_rl.learn(
+        runner, num_learning_iterations=args.max_iterations, init_at_random_ep_len=True
+    )
 
 
 if __name__ == "__main__":

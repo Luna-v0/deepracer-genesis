@@ -546,6 +546,8 @@ def onnx_metadata(schema: FeatureSchema) -> dict[str, str]:
 def write_onnx_metadata(onnx_path: str, schema: FeatureSchema) -> None:
     """Embed the schema in an ONNX file's metadata, replacing any prior copy.
 
+    Properties under any other key are kept.
+
     Args:
         onnx_path: The written graph to stamp in place.
         schema: The bound schema being exported.
@@ -565,8 +567,11 @@ def write_onnx_metadata(onnx_path: str, schema: FeatureSchema) -> None:
                 f"checkpoint {previous.source_checkpoint_sha256[:12]}…; refusing "
                 f"to overwrite it with {schema.schema_version} for "
                 f"{schema.source_checkpoint_sha256[:12]}…")
-    del model.metadata_props[:]
-    for key, value in onnx_metadata(schema).items():
+    own = onnx_metadata(schema)
+    for index in reversed(range(len(model.metadata_props))):
+        if model.metadata_props[index].key in own:
+            del model.metadata_props[index]
+    for key, value in own.items():
         entry = model.metadata_props.add()
         entry.key, entry.value = key, value
     onnx.save(model, onnx_path)

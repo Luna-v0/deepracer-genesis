@@ -11,7 +11,7 @@ import os
 import statistics
 from collections import defaultdict
 
-from .evaluator import EvalRecord
+from .records import EvalRecord
 
 TABLE_METRICS = ("completion_rate", "lap_time_s", "mean_progress_m",
                  "offtrack_rate", "mean_return", "mean_cost",
@@ -85,6 +85,7 @@ def grouped_rows(records: list[EvalRecord]) -> list[dict]:
 
     Args:
         records: Loaded run records (typically from :func:`load_records`).
+            Those without a spec have no axes and are left out.
 
     Returns:
         Rows keyed by the spec axes plus ``n_runs``, ``seeds`` and each
@@ -92,6 +93,8 @@ def grouped_rows(records: list[EvalRecord]) -> list[dict]:
     """
     cells: dict[tuple, list[EvalRecord]] = defaultdict(list)
     for r in records:
+        if not r.spec:
+            continue
         cells[tuple(sorted(spec_axes(r.spec).items()))].append(r)
     rows = []
     for key, recs in sorted(cells.items()):
@@ -124,8 +127,11 @@ def build_report(root: str = "runs", out_md: str | None = None,
     out_md = out_md or os.path.join(root, "report.md")
     out_csv = out_csv or os.path.join(root, "report.csv")
 
+    without_spec = sum(not r.spec for r in records)
     lines = ["# Experiment report", "",
-             f"{len(records)} run record(s) under `{root}/`.", "",
+             f"{len(records)} run record(s) under `{root}/`"
+             + (f", {without_spec} without a spec and so not in the table."
+                if without_spec else "."), "",
              "## Combination table", ""]
     rows = grouped_rows(records)
     axes = ["modality", "render", "algorithm", "asymmetry", "encoder", "dr_profile"]
