@@ -414,7 +414,7 @@ def _eval(sim: DeepRacerEnv, policy: Callable[[TensorDict], torch.Tensor],
         telemetry: Optional parquet path for per-step trajectory telemetry
             (see ``analysis.telemetry``).
         telemetry_envs: Envs recorded in that telemetry (None = all).
-        scenarios: Optional CRN scenario bank to replay from ordinal 0; None
+        scenarios: Optional CRN scenario bank to replay per environment; None
             leaves the eval on the sim's own RNG path.
 
     Returns:
@@ -820,7 +820,7 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
         metrics=metrics, eval_history=eval_history, holdout={},
         onboard_feature_caps=_onboard_feature_caps(sim),
         kind="run_rsl", provenance=provenance,
-        determinism=det_block,
+        determinism=det_block, scenario_bank=crn_meta,
         eval_conditions=_eval_conditions(spec),
         episode_guard=episode_guard_block(spec, {}),
         train={"wall_clock_s": round(wall, 1),

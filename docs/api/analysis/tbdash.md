@@ -19,6 +19,12 @@ plugin, no JS frontend to keep in sync with a TensorBoard release:
 completed per-track eval); `log_run` writes one run; `write_dashboard`
 renders a whole set of runs.
 
+For [aggregate intervals](stats.md), supply one round at a time. Each
+method (variant, then group, then run name) needs one record per training
+seed on the same tracks. Missing and duplicate IDs raise an error. The
+baseline comparison also requires matching seeds across methods. If the
+arms cannot be paired, the writer prints the reason and skips that pair.
+
 PNG cards and aggregate figures need `kaleido` (the `analysis` extra).
 Without it the dashboard still writes every scalar, leaderboard and
 interactive page and prints one line per skipped figure.

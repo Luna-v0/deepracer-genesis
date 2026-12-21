@@ -126,7 +126,9 @@ def grouped_rows(records: list[EvalRecord]) -> list[dict]:
     for r in records:
         if not r.spec:
             continue
-        cells[tuple(sorted(spec_axes(r.spec).items()))].append(r)
+        axes = spec_axes(r.spec)
+        axes["episode_rule"] = r.metrics.get("episode_rule", "all_finished")
+        cells[tuple(sorted(axes.items()))].append(r)
     rows = []
     for key, recs in sorted(cells.items()):
         row = dict(key)
@@ -165,7 +167,8 @@ def build_report(root: str = "runs", out_md: str | None = None,
                 if without_spec else "."), "",
              "## Combination table", ""]
     rows = grouped_rows(records)
-    axes = ["modality", "render", "algorithm", "asymmetry", "encoder", "dr_profile"]
+    axes = ["modality", "render", "algorithm", "asymmetry", "encoder", "dr_profile",
+            "episode_rule"]
     present = [m for m in TABLE_METRICS if any(m in r for r in rows)]
     lines.append("| " + " | ".join(axes + ["runs"] + present) + " |")
     lines.append("|" + "---|" * (len(axes) + 1 + len(present)))

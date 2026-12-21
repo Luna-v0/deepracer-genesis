@@ -131,3 +131,111 @@ def test_env_sig_records_the_knobs_that_shaped_the_draws():
     bank = build_scenario_bank(5, 2, _FakeEnv())
     assert bank.env_sig["spawn"]["random_direction"] is True
     assert bank.env_sig["steer_asym"]["trim"] == pytest.approx(0.12)
+
+
+def test_run_rsl_records_persisted_bank(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from rsl_rl import runners
+
+    from deepracer_genesis import experiment
+    from deepracer_genesis.experiment import rsl_backend
+    from deepracer_genesis.experiment.builder import Builder
+    from deepracer_genesis.experiment.records import EvalRecord
+
+    spec = (
+        experiment.FeatureEnvironment(backend="cpu", num_envs=2)
+        >> experiment.VectorPolicy(keys=("state",))
+        >> experiment.PPO()
+    ).build(seed=5)
+    spec = replace(spec, crn=True, crn_episodes=4, total_env_steps=1,
+                   eval_every_steps=0, eval=replace(spec.eval, charts=False))
+    sim = _FakeEnv()
+    sim.device = "cpu"
+    sim.attach_scenarios = Mock()
+    monkeypatch.setattr(Builder, "sim", lambda self: sim)
+    monkeypatch.setattr(runners, "OnPolicyRunner", Mock())
+    monkeypatch.setattr(rsl_backend, "learn", Mock())
+    monkeypatch.setattr(rsl_backend, "_eval", Mock(return_value={}))
+    monkeypatch.setattr(rsl_backend, "_onboard_feature_caps", Mock(return_value={}))
+    monkeypatch.setattr(rsl_backend, "_log_track_scalars", Mock())
+    monkeypatch.setattr(rsl_backend, "capture_provenance", Mock(return_value={}))
+    monkeypatch.setattr(rsl_backend, "_MlflowTracker", Mock())
+    rsl_backend.run_rsl(spec, root=str(tmp_path))
+    path = Path(spec.run_dir(str(tmp_path))) / BANK_FILENAME.format(seed=spec.seed)
+    bank = ScenarioBank.load(str(path))
+    saved = EvalRecord.load(path.parent / "eval_record.json")
+    assert saved.scenario_bank == {
+        "hash": bank.digest(),
+        "path": str(path),
+        "version": SCHEMA_VERSION,
+        "episodes": 4,
+    }
+
+
+def test_eval_rewinds_to_per_env_entries_and_full_guards():
+    from deepracer_genesis.envs.base_env import DeepRacerEnv
+    from deepracer_genesis.experiment.evaluator import evaluate_policy
+
+    class Sim(_FakeEnv):
+        num_envs = 2
+        device = "cpu"
+        dt = 1.0
+        max_episode_length = torch.tensor([2, 4])
+        reset_scenarios = DeepRacerEnv.reset_scenarios
+        _scenario_batch = DeepRacerEnv._scenario_batch
+
+        def reset_idx(self, ids):
+            self.starts = self._scenario_batch(ids)
+            self.age[ids] = 0
+
+        def _post_physics(self, ids):
+            self.progress[ids] = 0
+
+        def get_observations(self):
+            return self.progress
+
+        def step(self, action):
+            self.age += 1
+            self.progress += 1
+            done = self.age == self.max_episode_length
+            self.step_info = {
+                "progress_delta": torch.ones(2),
+                "offtrack": torch.zeros(2, dtype=torch.bool),
+                "flipped": torch.zeros(2, dtype=torch.bool),
+                "time_out": done,
+            }
+            return None, action, done, {}
+
+    sim = Sim()
+    sim.track.total_len_env = torch.tensor([2, 4])
+    sim.track.variant_idx = torch.zeros(2, dtype=torch.long)
+    sim.scenarios = build_scenario_bank(7, 4, sim)
+    for prior_age in (1, 7):
+        sim.age = torch.full((2,), prior_age)
+        sim.progress = torch.full((2,), 42.0)
+        sim.scenario_ordinal = torch.full((2,), prior_age)
+        metrics = evaluate_policy(sim, lambda td: {"action": td})
+        assert [s.episode for s in sim.starts] == [0, 1]
+        assert metrics["episode_rule"] == "first_per_env"
+        assert metrics["mean_episode_s"] == 3
+        assert metrics["mean_return"] == 3.5
+        assert metrics["timeout_rate"] == 1
+        assert metrics["mean_laps"] == 1
+        assert sim.age.tolist() == [304, 304]
+
+
+def test_multitrack_eval_offsets_match_fixed_track_tiles():
+    from deepracer_genesis.envs.base_env import DeepRacerEnv
+
+    sim = _FakeEnv(n_tracks=2)
+    sim.device = "cpu"
+    sim.scenarios = build_scenario_bank(7, 64, sim)
+    sim.scenario_ordinal = torch.zeros(4, dtype=torch.long)
+    sim.track.variant_idx = torch.tensor([1, 0, 1, 0])
+    DeepRacerEnv.reset_scenarios(sim)
+    batch = DeepRacerEnv._scenario_batch(sim, torch.arange(4))
+    assert [s.track_index for s in batch] == [1, 0, 1, 0]
+    assert len({s.episode for s in batch}) == 4
