@@ -67,6 +67,11 @@ the strategy owns every vision decision:
   `merge_fixed_links = False` (the Nyx exporter rejects merged links).
 - **Rasterizer** — per-env Genesis cameras on the CPU backend.
 
+Every observation forces a fresh render. Genesis otherwise renders once per
+physics step, and a respawn moves the car without stepping, so a new episode
+would open on the previous episode's last frame, repeated through the frame stack.
+Steps without a respawn cost nothing extra; a step with one renders twice.
+
 The camera is DeepRacer-native `(160, 120)` RGB with a 90° **vertical** FOV
 (`EnvSpec.fov`; Genesis cameras take the vertical angle), looking 5° below
 horizontal by default: the URDF tilts `camera_link` 15° down and the cfg's

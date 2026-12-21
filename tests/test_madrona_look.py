@@ -162,7 +162,7 @@ class _StubCam:
     def move_to_attach(self):
         pass
 
-    def render(self, rgb=True):
+    def render(self, rgb=True, force_render=False):
         return (self.frame,)
 
 

@@ -618,7 +618,11 @@ class MadronaRenderer(_CameraRenderer):
             An ``(N, H, W, 3)`` uint8 CUDA tensor of RGB pixels.
         """
         self.cam.move_to_attach()
-        rgb = self.cam.render(rgb=True)[0]                       # (N, H, W, 3) uint8 cuda
+        # force_render: Genesis otherwise renders once per physics step, and a
+        # respawn moves the car without stepping, so the new episode would open
+        # on the old one's last frame. After a step the cache is empty anyway,
+        # so only the re-render after a respawn costs anything.
+        rgb = self.cam.render(rgb=True, force_render=True)[0]    # (N, H, W, 3) uint8 cuda
         if self.rg_swap:
             rgb = rgb[..., [1, 0, 2]]
         if self._look is not None:
@@ -743,7 +747,9 @@ class RasterizerObsRenderer(_CameraRenderer):
             An ``(N, H, W, 3)`` uint8 tensor of RGB pixels on ``env.device``.
         """
         self.cam.move_to_attach()
-        return self._as_batch(self.cam.render(rgb=True)[0], env)
+        # force_render: see MadronaRenderer; here the camera pose is always
+        # current, but the car body would still be drawn where it was.
+        return self._as_batch(self.cam.render(rgb=True, force_render=True)[0], env)
 
     def topdown(self, env: DeepRacerEnv) -> torch.Tensor:
         """Render the per-env top-down view from the batched rasterizer camera.
@@ -849,12 +855,16 @@ class NyxRenderer(_CameraRenderer):
         """Read the current RGB frame from the Nyx observation sensor.
 
         Args:
-            env: The env whose current frame is captured (unused directly; the
-                sensor is already attached).
+            env: The env whose current frame is captured.
 
         Returns:
             An ``(N, H, W, 3)`` uint8 CUDA tensor of RGB pixels (alpha dropped).
         """
+        # A respawn moves the car without stepping, and sensors have no
+        # force_render: expire the frame the way Genesis's own sensor reset
+        # does, and refresh the mesh poses, which are cached per step too.
+        env.scene.visualizer.update_visual_states(force_render=True)
+        self.nyx_cam._shared_metadata.last_render_timestep = -1
         return self.nyx_cam.read().rgb[..., :3]                  # (N, H, W, 3) uint8 cuda
 
     def topdown(self, env: DeepRacerEnv) -> torch.Tensor:
