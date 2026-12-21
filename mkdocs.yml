@@ -116,6 +116,7 @@ nav:
       - K-fold CV + HPO: kfold-cv.md
       - Deployment (ONNX): guides/deployment.md
       - Sim-to-sim and onto the car: guides/sim-to-sim.md
+      - Camera overlay (what the CNN believes): guides/camera-overlay.md
   - Reference:
       - Reward parameters: reference/reward-parameters.md
       - DR catalog: reference/dr-catalog.md

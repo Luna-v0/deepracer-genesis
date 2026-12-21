@@ -9,6 +9,7 @@ functions and plotters over `eval_record.json` + per-step parquet.
 | [stats](stats.md) | rliable-style aggregates: IQM, stratified bootstrap CIs, performance profiles, probability of improvement, and two-anchor normalization. |
 | [anchors](anchors.md) | The versioned on-disk anchor file those normalized scores are measured against. |
 | [tbdash](tbdash.md) | Renders per-track maps, leaderboards and aggregate figures into a TensorBoard logdir. |
+| [`overlay`](../../guides/camera-overlay.md) | Draws what a perception CNN believes on the real camera frame it saw. |
 | [`dash`](../dash.md) | The interactive Gradio dashboard over the same runs (MODELS / CONDITIONS / TRACKS / Analysis / RUNS). |
 
 `analysis.telemetry` (per-step SIM_TRACE-style recording) and
