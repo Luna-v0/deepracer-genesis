@@ -42,7 +42,16 @@ e.g. 1.5x) plus per-episode ranges `car_lens_f_range` (`485..535` px) and
 | Grid build, fixed (1 shared) / 1,024 per-env (1x) | 4.9 / 481.8 | ~0.47 ms/reset |
 | Grid build, 1,024 per-env (1.5x `240x180`) | 1056.0 | ~1.03 ms/reset |
 
-## What a GPU measurement still has to show
+## GPU cost (RTX 4060 Ti, Madrona, 512 cars, 160x120, 4 frames, 2026-12-21)
+
+| Setting | env-steps/s | GPU memory |
+|---|---:|---:|
+| off, 52 deg | 26,854 | 3.9 GB |
+| fixed lens, 70 deg | 26,146 | 4.3 GB |
+| drawn per episode, 82 deg | 25,292 | 4.7 GB |
+| drawn per episode, 1.5x render | 16,993 | 6.3 GB |
+
+## Still to measure
 
 - Madrona batch-render throughput and VRAM delta at 1.5x (`240x180`) and
   70–82 deg FOV vs 1x (`160x120`) at 52 deg across 64–1,024 envs.
