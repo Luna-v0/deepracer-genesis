@@ -51,7 +51,7 @@ def build_route(points_xy, half_width: float, n_waypoints: int = 150,
     smoothing, even arclength resampling, and half_width border offsets.
 
     Args:
-        points_xy: Any (P, 2) sequence of corner points (P >= 3), traversed
+        points_xy (Sequence[tuple[float, float]]): Any (P, 2) sequence of corner points (P >= 3), traversed
             in order and closed automatically.
         half_width: Border offset from the centerline in meters (half the
             track width).
@@ -102,7 +102,7 @@ def route_from_waypoints(waypoints_xy, width: float,
     densifying the polyline so downstream localization features stay valid.
 
     Args:
-        waypoints_xy: (P, 2) centerline points in meters, in driving order.
+        waypoints_xy (Sequence[tuple[float, float]]): (P, 2) centerline points in meters, in driving order.
             The loop closes automatically (a repeated last point is dropped).
         width: full track width in meters (official tracks: ~1.06).
         n_waypoints: exact number of output waypoints. Overrides
@@ -607,25 +607,36 @@ def build_track_mesh(route: np.ndarray, out_obj: str, *,
         v = _write_strip(f, inner, inner - normal * line_width, 0.002, v, flip)
         v = _write_strip(f, outer, outer + normal * line_width, 0.002, v, not flip)
 
-        # dashed centerline: quads along arclength. Endpoints INTERPOLATE
-        # between waypoints (like _dash_quads.at): extrapolating along the
-        # waypoint tangent walked dashes off the road on coarse tracks
-        # (~0.9 m spacing), since the residual can be a full segment long.
+        # dashed centerline: one TRUE rectangle per dash, oriented by the
+        # tangent at the dash midpoint. The midpoint position interpolates
+        # along the polyline (stays on the road); a single cross-road normal
+        # across the whole dash makes all four corners right angles. Using the
+        # two endpoint-waypoint normals (normal[a], normal[b]) skewed every
+        # dash that spans a waypoint boundary into a trapezoid -- the "bent"
+        # centerline. Straight dashes chord across tight curves (sagitta well
+        # inside the road half-width), matching the printed mat.
         f.write("usemtl centerline\n")
         seg = np.linalg.norm(np.roll(center, -1, axis=0) - center, axis=1)
         cum = np.concatenate([[0.0], np.cumsum(seg)])
         nxt = np.roll(center, -1, axis=0)
+        half_thick = line_width * 1.2
         s, total = 0.0, cum[-1]
         while s < total - dash_len:
-            a = np.searchsorted(cum, s, side="right") - 1
-            b = np.searchsorted(cum, s + dash_len, side="right") - 1
-            a, b = min(a, len(center) - 1), min(b, len(center) - 1)
-            fa = (s - cum[a]) / max(seg[a], 1e-9)
-            fb = (s + dash_len - cum[b]) / max(seg[b], 1e-9)
-            pa = center[a] * (1 - fa) + nxt[a] * fa
-            pb = center[b] * (1 - fb) + nxt[b] * fb
-            na, nb = normal[a] * (line_width * 1.2), normal[b] * (line_width * 1.2)
-            f.writelines(f"v {p[0]:.5f} {p[1]:.5f} 0.003\n" for p in (pa + na, pa - na, pb - nb, pb + nb))
+            sm = s + dash_len / 2.0
+            i = int(np.clip(np.searchsorted(cum, sm, side="right") - 1,
+                            0, len(center) - 1))
+            fm = (sm - cum[i]) / max(seg[i], 1e-9)
+            mid = center[i] * (1 - fm) + nxt[i] * fm
+            t = nxt[i] - center[i]
+            t = t / max(np.linalg.norm(t), 1e-9)
+            n = np.array([-t[1], t[0]])
+            if np.dot(n, normal[i]) < 0:
+                n = -n
+            p0 = mid - t * (dash_len / 2.0)
+            p1 = mid + t * (dash_len / 2.0)
+            f.writelines(f"v {p[0]:.5f} {p[1]:.5f} 0.003\n" for p in (
+                p0 + n * half_thick, p0 - n * half_thick,
+                p1 - n * half_thick, p1 + n * half_thick))
             _quad(f, v, flip)
             v += 4
             s += dash_len + dash_gap

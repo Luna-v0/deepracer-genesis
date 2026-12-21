@@ -83,3 +83,41 @@ def test_baked_dashes_stay_on_the_road_of_a_coarse_track(tmp_path):
     # dash half-thickness is line_width*1.2 = 0.048; anything beyond the
     # road half-width means the dash left the asphalt
     assert off.max() <= half_width, f"dash vertex {off.max():.3f} m off-center"
+
+
+def _dash_quads(obj_path):
+    """(D, 4, 2) xy of each centerline dash quad (four vertices per dash)."""
+    verts = _dash_vertices(obj_path)
+    assert len(verts) % 4 == 0, f"centerline vertex count {len(verts)} not /4"
+    return verts.reshape(-1, 4, 2)
+
+
+def test_baked_dashes_are_true_rectangles(tmp_path):
+    """Every dash must be a rectangle oriented by its midpoint tangent.
+
+    Regression: emitting each dash from the two endpoint-waypoint normals
+    (normal[a], normal[b]) skewed any dash spanning a waypoint boundary into
+    a trapezoid -- the "bent" centerline. A single midpoint tangent/normal
+    makes all four corners right angles.
+    """
+    from deepracer_genesis.tools.track_builder import build_track_mesh
+
+    n, radius, half_width = 16, 3.0, 0.15   # coarse circle, narrow road
+    theta = np.linspace(0.0, 2 * np.pi, n, endpoint=False)
+    center = radius * np.stack([np.cos(theta), np.sin(theta)], axis=1)
+    inward = -np.stack([np.cos(theta), np.sin(theta)], axis=1)
+    route = np.concatenate([center, center + inward * half_width,
+                            center - inward * half_width], axis=1)
+    obj = build_track_mesh(route, str(tmp_path / "coarse.obj"))
+
+    quads = _dash_quads(obj)
+    assert len(quads) >= 4
+    for q in quads:
+        for k in range(4):                       # interior angle at each corner
+            u = q[(k - 1) % 4] - q[k]
+            w = q[(k + 1) % 4] - q[k]
+            cosang = np.dot(u, w) / max(np.linalg.norm(u) * np.linalg.norm(w), 1e-12)
+            ang = np.degrees(np.arccos(np.clip(cosang, -1.0, 1.0)))
+            assert abs(ang - 90.0) < 0.05, f"corner {ang:.3f} deg != 90"
+        # parallelogram defect: v0 + v2 == v1 + v3 (OBJ 5-decimal floor ~1e-5)
+        assert np.linalg.norm(q[0] + q[2] - q[1] - q[3]) < 1e-3
