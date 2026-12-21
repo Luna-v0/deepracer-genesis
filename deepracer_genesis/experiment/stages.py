@@ -799,6 +799,8 @@ class DomainRandomizationActions(Stage):
         throttle_deadband: Static-friction threshold on the throttle
             fraction below which the car does not move (speed forced to 0);
             needs ``throttle_scale`` set.
+        steer_curve: Measured steering response knots
+            ``((command, degrees), ...)``, or None for the linear 30 deg map.
         KIND: Stage category tag (action_dr).
     """
 
@@ -813,6 +815,7 @@ class DomainRandomizationActions(Stage):
     steer_asym_symmetric_frac: float = 0.0
     throttle_scale: float | None = None
     throttle_deadband: float = 0.0
+    steer_curve: tuple[tuple[float, float], ...] | None = None
 
     KIND = "action_dr"
 
@@ -833,6 +836,8 @@ class DomainRandomizationActions(Stage):
             throttle_scale=(float(self.throttle_scale)
                             if self.throttle_scale is not None else None),
             throttle_deadband=float(self.throttle_deadband),
+            steer_curve=(tuple((float(x), float(d)) for x, d in self.steer_curve)
+                         if self.steer_curve else None),
         ))
 
 

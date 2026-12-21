@@ -117,6 +117,10 @@ class CarMeasurements:
             (lo, hi), log-uniform.
         steer_asym_trim: ± steering-trim draw magnitude.
         steer_asym_symmetric_frac: Fraction of episodes forced symmetric.
+        real_steer_curve: Measured steering response ``((command, deg), ...)``,
+            + = left: 17.8 deg left and 13.7 deg right at full command, 4.7 deg
+            right at zero. Not part of ``calibrated()``: pass it explicitly as
+            ``DomainRandomizationActions(steer_curve=real_steer_curve())``.
         track_width_edge_to_edge_m: Printed mat, border to border (m).
         track_width_line_centre_m: Printed mat, between the white lines'
             centres (m) — the selfcal W.
@@ -175,6 +179,9 @@ class CarMeasurements:
     steer_asym_ratio_range: tuple[float, float] = (1.0 / 1.7, 1.7)
     steer_asym_trim: float = 0.12
     steer_asym_symmetric_frac: float = 0.2
+    real_steer_curve: tuple[tuple[float, float], ...] = (
+        (-1.00, -13.7), (-0.83, -12.4), (-0.67, -10.6), (-0.50, -9.7), (0.00, -4.7),
+        (0.50, 11.4), (0.67, 15.2), (0.83, 17.5), (1.00, 17.8))
     # Track (printed mat)
     track_width_edge_to_edge_m: float = 0.74
     track_width_line_centre_m: float = 0.70
@@ -351,6 +358,16 @@ class CarMeasurements:
             "Share of episodes forced to the symmetric draw; a training "
             "choice, not a car property.",
             f"{_CALIBRATION_DOC}#steering-asymmetry"),
+        "real_steer_curve": Provenance(
+            "measured", "2026-12-21",
+            "Carpet, throttle 0.35: turn radius from onboard visual odometry "
+            "scaled x1.32 to four outside anchors, converted to a bicycle "
+            "angle; repeats within 2 %, absolute +-10 %, not linear. Left "
+            "-0.5/-0.67/-0.83 are not measured (interpolated); the zero-command "
+            "pull of 4.7 deg right is from the mat. Only one car, one surface.",
+            "reports/2026-12-21_swarm/maneuvers.md; "
+            f"{_CALIBRATION_DOC}#steering-response",
+            uncertainty=0.10),
         "track_width_edge_to_edge_m": Provenance(
             "measured", "undated (printed mat)",
             "Border-to-border width of the printed track mat.",
@@ -573,6 +590,18 @@ class CarCameraConfig:
     env: dict
     camera_dr: dict
     action_dr: dict
+
+
+def real_steer_curve(ms: CarMeasurements | None = None) -> tuple[tuple[float, float], ...]:
+    """The measured steering response, ready for ``steer_curve``.
+
+    Args:
+        ms: Measurement set to read, or None for ``current()``.
+
+    Returns:
+        Knots ``((command, degrees), ...)``, + = left.
+    """
+    return (current() if ms is None else ms).real_steer_curve
 
 
 def calibrated(ms: CarMeasurements | None = None) -> CarCameraConfig:

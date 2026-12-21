@@ -142,7 +142,9 @@ def strip_dr(spec: ExperimentSpec,
     keep = tuple(spec.eval.keep_dr if keep is None else keep)
     env = (replace(spec.env, obs_noise=None, random_direction=False)
            if spec.env is not None else None)
-    nominal = replace(spec, env=env, obs_dr=ObsDRSpec(), action_dr=ActionDRSpec())
+    # the steering response is the car itself, not randomisation, so it stays
+    car = ActionDRSpec(steer_curve=getattr(spec.action_dr, "steer_curve", None))
+    nominal = replace(spec, env=env, obs_dr=ObsDRSpec(), action_dr=car)
     if not keep:
         return nominal
     from ..randomization.catalog import BY_NAME
@@ -424,7 +426,9 @@ HASH_EXEMPT_ACTION_DR_WHEN_UNSET = (
     # steering asymmetry + throttle curve (2026-10-17 calibration round):
     # added after launch, so pre-existing run hashes stay stable while unset
     "steer_asym_ratio_range", "steer_asym_trim", "steer_asym_symmetric_frac",
-    "throttle_scale", "throttle_deadband")
+    "throttle_scale", "throttle_deadband",
+    # measured steering response (2026-12-21); None = the linear 30 deg map
+    "steer_curve")
 
 
 @dataclass(frozen=True)
@@ -694,6 +698,10 @@ class ActionDRSpec:
         throttle_deadband: static-friction threshold on the throttle
             fraction below which the car does not move (speed forced to 0);
             needs ``throttle_scale`` set.
+        steer_curve: measured command-to-angle response as knots
+            ``((command, degrees), ...)`` from -1 to +1, or None for the
+            linear ``command * 30 deg``. It is the car, not randomisation:
+            ``strip_dr`` keeps it. Features keep the nominal 30 deg bicycle.
     """
 
     steer_noise: float = 0.0
@@ -714,6 +722,7 @@ class ActionDRSpec:
     steer_asym_symmetric_frac: float = 0.0
     throttle_scale: float | None = None
     throttle_deadband: float = 0.0
+    steer_curve: tuple[tuple[float, float], ...] | None = None
 
     @property
     def timing_active(self) -> bool:
@@ -728,7 +737,8 @@ class ActionDRSpec:
         and the builder's ``action_dr`` config emission key off."""
         return bool(self.steer_noise or self.speed_noise or self.delay_steps
                     or self.timing_active or self.steer_asym_ratio_range
-                    or self.steer_asym_trim or self.throttle_scale)
+                    or self.steer_asym_trim or self.throttle_scale
+                    or bool(self.steer_curve))
 
 
 @dataclass(frozen=True)
@@ -1438,6 +1448,32 @@ class ExperimentSpec:
         elif ad.throttle_deadband and ad.throttle_scale is None:
             raise SpecError("throttle_deadband needs throttle_scale set")
 
+    def _validate_steer_curve(self) -> None:
+        """Check the measured steering curve: increasing commands over [-1, 1].
+
+        Raises:
+            SpecError: If the knots are malformed, do not span [-1, 1], the
+                angle falls as the command rises, or an angle is beyond the
+                +-57 deg hinge limit, or a steering PID is set.
+        """
+        curve = self.action_dr.steer_curve
+        if not curve:
+            return
+        try:
+            xs = [float(k[0]) for k in curve]
+            ys = [float(k[1]) for k in curve]
+        except (TypeError, IndexError, ValueError):
+            raise SpecError(f"steer_curve must be ((command, deg), ...); got {curve!r}") from None
+        if len(xs) < 2 or xs[0] != -1.0 or xs[-1] != 1.0:
+            raise SpecError("steer_curve needs >= 2 knots from command -1 to +1")
+        if any(b <= a for a, b in zip(xs, xs[1:])) or any(b < a for a, b in zip(ys, ys[1:])):
+            raise SpecError("steer_curve commands must increase and angles not decrease")
+        if max(abs(y) for y in ys) > 57.0:
+            raise SpecError("steer_curve angles must stay within the +-57 deg hinge limit")
+        if self.control is not None and self.control.steer is not None:
+            raise SpecError("steer_curve is not compatible with the steering PID "
+                            "(its gains are in rad at the linear 30 deg map)")
+
     def _validate_action_dr(self) -> None:
         """Check action-DR magnitudes, the timing ranges, and their exclusions.
 
@@ -1461,6 +1497,7 @@ class ExperimentSpec:
             if r_lo <= 0 or r_hi < r_lo:
                 raise SpecError("steer_asym_ratio_range must satisfy "
                                 f"0 < lo <= hi; got {ad.steer_asym_ratio_range!r}")
+        self._validate_steer_curve()
         if ad.steer_asym_trim < 0:
             raise SpecError("steer_asym_trim must be >= 0")
         if not 0.0 <= ad.steer_asym_symmetric_frac <= 1.0:

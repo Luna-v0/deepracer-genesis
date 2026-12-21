@@ -41,21 +41,46 @@ def map_action(env: DeepRacerEnv) -> tuple[torch.Tensor, torch.Tensor]:
     return map_command(env, env.actions)
 
 
+def steer_curve_rad(curve, command: torch.Tensor) -> torch.Tensor:
+    """Interpolate a measured command-to-angle curve.
+
+    Args:
+        curve: Knots ``((command, degrees), ...)``, commands increasing.
+        command: Normalized steering command, any shape; clamped to the knot range.
+
+    Returns:
+        The steering angle in radians, same shape as ``command``.
+    """
+    xs = torch.tensor([k[0] for k in curve], dtype=command.dtype, device=command.device)
+    ys = torch.tensor([k[1] for k in curve], dtype=command.dtype, device=command.device)
+    c = command.clamp(float(xs[0]), float(xs[-1]))
+    i = torch.searchsorted(xs, c, right=True).clamp(1, len(xs) - 1)
+    t = (c - xs[i - 1]) / (xs[i] - xs[i - 1])
+    return torch.deg2rad(ys[i - 1] + t * (ys[i] - ys[i - 1]))
+
+
 def map_command(env: DeepRacerEnv, command: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Map one normalized ``(N, 2)`` command to physical steering and speed.
 
     Args:
         env: The live env; reads the action caps from ``env.cfg["action"]``
             and, when set, ``env.action_dr["throttle_scale"]`` /
-            ``["throttle_deadband"]`` (the stock throttle-curve knobs).
+            ``["throttle_deadband"]`` (the stock throttle-curve knobs) and
+            ``["steer_curve"]`` (a measured steering response replacing the
+            linear ``command * max_steering_deg``).
         command: ``(N, 2)`` ``[steer, throttle]`` in ``[-1, 1]``.
 
     Returns:
         ``(steer, speed)``, each ``(N, 1)``, as :func:`map_action`.
     """
     act = env.cfg["action"]
-    steer = command[:, 0:1] * math.radians(act["max_steering_deg"])
     action_dr = getattr(env, "action_dr", None) or {}
+    if action_dr.get("steer_curve"):
+        # measured plant: the car's own command-to-angle response replaces the
+        # linear map. The policy's features still use the nominal bicycle.
+        steer = steer_curve_rad(action_dr["steer_curve"], command[:, 0:1])
+    else:
+        steer = command[:, 0:1] * math.radians(act["max_steering_deg"])
     scale = action_dr.get("throttle_scale")
     if scale:
         # stock navigation-node throttle law: throttle = scale * f(x),

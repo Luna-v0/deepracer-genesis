@@ -171,6 +171,8 @@ class Builder:
                 extra_dr["action_dr"].update({
                     "throttle_scale": ad.throttle_scale,
                     "throttle_deadband": ad.throttle_deadband})
+            if ad.steer_curve:
+                extra_dr["action_dr"]["steer_curve"] = tuple(map(tuple, ad.steer_curve))
         if obs_dr.image_aug:
             extra_dr["image_aug"] = dict(obs_dr.image_aug)
         # Opt-in output controller: emitted as the top-level ``control`` key the

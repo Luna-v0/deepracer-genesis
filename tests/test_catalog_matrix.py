@@ -126,9 +126,10 @@ def test_neutral_physics_covers_exactly_the_rand_physics_geometry_leaves():
 
 # ------------------------------------------------- 5. action-DR lock
 def test_action_dr_leaves_match_action_dr_spec_fields():
-    """action_dr.* leaves == the ActionDRSpec dataclass field names."""
+    """action_dr.* leaves == the ActionDRSpec fields, bar the car's own response."""
     fields = {f.name for f in dataclasses.fields(ActionDRSpec)}
-    assert _leaves("action_dr.") == fields
+    # steer_curve describes the car and is never randomised, so it is not a knob
+    assert _leaves("action_dr.") == fields - {"steer_curve"}
 
 
 # ------------------------------------------------- 6. visual rand.* lock

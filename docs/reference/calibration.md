@@ -225,11 +225,26 @@ Sources, by the names used below:
   R10), but on 10-17 the videos showed that the steering sign alone does not
   give the driving direction.
 
+### Steering response
+
+- **Set:** `DomainRandomizationActions(steer_curve=measurements.real_steer_curve())`.
+  Not part of `calibrated()`; off unless asked for.
+- **Measured (2026-12-21, carpet, throttle 0.35):** full command turns 17.8 deg
+  left (0.51 m radius) and 13.7 deg right (0.67 m), not 30; the response is not
+  linear in the command; at zero command the car curves right by 4.7 deg
+  (radius 1.9-2.0 m). Left is 1.2-1.4x tighter than right.
+- **Source:** `reports/2026-12-21_swarm/maneuvers.md`.
+- **Status:** measured, +-10 % on the angles (scaled x1.32 to outside anchors),
+  one car, one surface; the left points at -0.5 to -0.83 are interpolated.
+- The policy's steer-error features keep the nominal 30 deg bicycle
+  (`MAX_STEER_RAD`), so with the curve they read the lost authority as an error.
+  The car code must compute them with the same 30 deg.
+
 ## Not calibrated yet
 
 - **Speed per throttle** (m/s): unmeasured; `car-straight` gives it.
-- **Steering lock** (the sim's 30° at full command) and **steering bias**:
-  unmeasured; `car-radius` and `car-straight` runs.
+- **Steering lock** and **bias**: first measurement above (steering response);
+  needs a repeat on the track mat.
 - **Distortion bias**: the library's knob is zero-mean (above).
 - **Lens fore-aft position**: about 1.5 cm behind the bumper tip on the car;
   the sim does not model it.
