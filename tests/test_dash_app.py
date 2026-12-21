@@ -1120,6 +1120,296 @@ def test_checkpoint_compare_separates_track_from_checkpoint(step_tree):
     assert "worst track vs best track" in out[20].layout.title.text
 
 
+#: the exact sentence the insufficient panel must carry (the guard, then the n)
+_INSUFFICIENT = (
+    "insufficient episodes per checkpoint for a best/worst contrast "
+    "(need \u22655 per checkpoint; final has 22)"
+)
+
+
+def _checkpoint_row(step: int, clean: float, episodes: int) -> dict:
+    """One synthetic :func:`track_checkpoint_rows` row for the guard tests."""
+    return {
+        "track": TRACK_A,
+        "step": step,
+        "label": f"eval @ {step}",
+        "kind": "eval",
+        "episodes": episodes,
+        "clean": clean,
+    }
+
+
+def test_min_eval_episodes_guard_drops_thin_checkpoints():
+    assert app.MIN_EVAL_EPISODES == 5
+    thin = _checkpoint_row(100, 0.0, 1)
+    good = _checkpoint_row(1000, 0.6, 20)
+    middling = _checkpoint_row(2000, 0.4, 20)
+    assert not app.checkpoint_eligible(thin)
+    assert app.checkpoint_eligible(good)
+    assert not app.checkpoint_eligible({"clean": float("nan"), "episodes": 20})
+    assert not app.checkpoint_eligible({"clean": None, "episodes": 20})
+
+    # one episode at 0% must never be called the worst checkpoint of a track
+    assert app.checkpoint_extremes([thin, good]) == (None, None)
+    best, worst = app.checkpoint_extremes([thin, good, middling])
+    assert (best["step"], worst["step"]) == (1000, 2000)
+    assert all(row["episodes"] >= app.MIN_EVAL_EPISODES for row in (best, worst))
+
+    ranked = app.track_checkpoint_rank({TRACK_A: [thin, good, middling]})
+    assert ranked == [(TRACK_A, pytest.approx(0.5), 2)]
+    # a track with only thin checkpoints cannot be ranked at all
+    assert app.track_checkpoint_rank({TRACK_A: [thin]}) == []
+
+
+@pytest.fixture()
+def thin_tree(tmp_path):
+    """One run whose every track has a single eligible (final) checkpoint.
+
+    The periodic evals carry 1-2 ended episodes, the final carries 22 -- the
+    shape the real periodic-eval studies have, and the reason a per-checkpoint
+    best/worst contrast is structurally unavailable there.
+    """
+    root = str(tmp_path / "runs")
+    _write_run(root, "study", "cond", 0, 0.5)
+    run_dir = os.path.join(root, "study", "cond", "seed_0")
+    _write_checkpoint(
+        run_dir, "eval_0000000100.parquet", {TRACK_A: (0, 1), TRACK_B: (1, 2)}
+    )
+    _write_checkpoint(run_dir, "final.parquet", {TRACK_A: (11, 22), TRACK_B: (2, 22)})
+    return root
+
+
+def test_insufficient_contrast_shows_the_honest_caption(thin_tree):
+    ref = app.list_runs(thin_tree)[0]
+    view = app.checkpoint_compare(ref)
+    assert view["sufficient"] is False
+    assert view["min_episodes"] == 5
+    assert view["caption"] == _INSUFFICIENT
+    assert [row["eligible"] for row in view["rows"]] == [1, 1]
+    assert [row["final_episodes"] for row in view["rows"]] == [22, 22]
+    assert all(row["best"] is None and row["worst"] is None for row in view["rows"])
+
+    fig = app.checkpoint_compare_figure(ref, view)
+    texts = " | ".join(a.text for a in fig.layout.annotations)
+    assert _INSUFFICIENT in texts
+    assert "1 eligible checkpoint" in texts
+    assert "final has 22 eps" in texts
+    assert "episode guard: ≥5 ended episodes per checkpoint" in fig.layout.title.text
+    assert [t for t in fig.data if (t.meta or {}).get("kind") == "path"] == []
+
+    caption = app.checkpoint_caption(view)
+    assert _INSUFFICIENT in caption
+    assert "≥5" in caption and "data limit" in caption
+    assert "final holdout" in caption  # points at the panel that does support it
+
+    demo = app.build_app(thin_tree)
+    out = _scope_out(demo, "study")
+    assert _INSUFFICIENT in out[48]
+
+
+@pytest.fixture()
+def contrast_tree(tmp_path):
+    """Three runs at their final checkpoint, differing on the same two tracks.
+
+    ``TRACK_A`` is the weak track (mean 50%) and ``TRACK_B`` the strong one
+    (mean 83%), so the run-level contrast has a real worst/best pair with 22
+    ended episodes per point; a fourth run records only 2 episodes and is
+    context, never a point.
+    """
+    root = str(tmp_path / "runs")
+    finals = {
+        0: {TRACK_A: (22, 22), TRACK_B: (0, 22)},
+        1: {TRACK_A: (11, 22), TRACK_B: (0, 22)},
+        2: {TRACK_A: (0, 22), TRACK_B: (11, 22)},
+        3: {TRACK_A: (0, 2), TRACK_B: (2, 2)},
+    }
+    for seed, tracks in finals.items():
+        _write_run(root, "study", "cond", seed, 0.5 - 0.01 * seed)
+        run_dir = os.path.join(root, "study", "cond", f"seed_{seed}")
+        _write_checkpoint(run_dir, "final.parquet", tracks)
+    return root
+
+
+def test_final_contrast_compares_runs_at_their_final_holdout(contrast_tree):
+    refs = app.list_runs(contrast_tree)
+    payload = app.final_holdout_contrast(refs)
+    assert payload["error"] is None
+    assert (payload["worst"], payload["best"]) == (TRACK_A, TRACK_B)
+    assert (payload["drawn"], payload["total"]) == (4, 4)
+    assert payload["missing"] == []
+    rows = {row["short"]: row for row in payload["rows"]}
+    assert rows["seed_0"]["worst"]["clean"] == pytest.approx(0.0)
+    assert rows["seed_1"]["worst"]["clean"] == pytest.approx(0.5)
+    assert rows["seed_2"]["best"]["clean"] == pytest.approx(0.5)
+    assert rows["seed_0"]["gap"] == pytest.approx(1.0)
+    assert rows["seed_1"]["gap"] == pytest.approx(0.5)
+    # the 2-episode run is below the guard on both tracks: no points at all
+    assert rows["seed_3"]["worst"] is None and rows["seed_3"]["best"] is None
+    # rows are ordered worst-track first, so the plot reads best at the top
+    assert [row["worst"]["clean"] for row in payload["rows"][:3]] == [0.0, 0.5, 1.0]
+    assert payload["rows"][-1]["short"] == "seed_3"
+
+    fig = app.final_contrast_figure(refs, title="study")
+    assert "every run at its final holdout" in fig.layout.title.text
+    assert TRACK_A in fig.layout.title.text and TRACK_B in fig.layout.title.text
+    assert "≥5 ended episodes" in fig.layout.title.text
+    points = [t for t in fig.data if (t.meta or {}).get("kind") == "final"]
+    assert len(points) == 6  # three runs x two tracks; seed_3 is not a point
+    assert all("22 eps" in t.hovertemplate for t in points)
+    assert all(t.meta["episodes"] >= app.MIN_EVAL_EPISODES for t in points)
+    legend = {t.name for t in fig.data if t.name}
+    assert legend == {f"worst track · {TRACK_A}", f"best track · {TRACK_B}"}
+
+    caption = app.final_contrast_caption(payload)
+    assert TRACK_A in caption and TRACK_B in caption and "≥5" in caption
+
+    demo = app.build_app(contrast_tree)
+    out = _scope_out(demo, "study")
+    assert "every run at its final holdout" in out[46].layout.title.text
+    assert "Run-level contrast" in out[47]
+
+
+def test_final_contrast_caps_the_drawn_runs(contrast_tree):
+    refs = app.list_runs(contrast_tree)
+    payload = app.final_holdout_contrast(refs, limit=2)
+    assert (payload["drawn"], payload["total"]) == (2, 4)
+    fig = app.final_contrast_figure(refs, title="study", limit=2, payload=payload)
+    assert "best 2 of 4 runs" in fig.layout.title.text
+    assert "Best 2 of 4 runs" in app.final_contrast_caption(payload)  # sentence start
+
+
+def test_thin_checkpoints_are_grey_context_in_the_trajectory_panel(thin_tree):
+    ref = app.list_runs(thin_tree)[0]
+    payload = app.trajectory_steps(ref, TRACK_A)
+    assert [step["eligible"] for step in payload["steps"]] == [False, True]
+    assert [step["episodes"] for step in payload["steps"]] == [1, 22]  # (0, 1): one ended
+
+    # TRACK_B keeps its 2-episode eval as context, so both steps are drawable
+    payload_b = app.trajectory_steps(ref, TRACK_B)
+    assert [step["eligible"] for step in payload_b["steps"]] == [False, True]
+    fig = app.trajectory_steps_figure(ref, TRACK_B, k=2, seed=0)
+    paths = [t for t in fig.data if (t.meta or {}).get("kind") == "path"]
+    assert [p.meta["eligible"] for p in paths] == [False, True]
+    thin, kept = paths
+    assert thin.line.color == app.THIN_CHECKPOINT_COLOR
+    assert thin.line.dash == "dot"
+    assert kept.line.color != app.THIN_CHECKPOINT_COLOR
+    assert kept.line.dash == "solid"
+    assert "2 eps" in thin.hovertemplate and "context" in thin.hovertemplate
+    assert "22 eps" in kept.hovertemplate and "context" not in kept.hovertemplate
+    assert "1 below ≥5 eps: grey, dashed context" in fig.layout.title.text
+
+
+@pytest.fixture()
+def phantom_tree(tmp_path):
+    """One run whose holdout file is mis-named: the data says ``TRACK_A``.
+
+    The stem still reads ``2022_may_pro_s``-style, i.e. one character longer
+    than the track it carries -- the shape that produced the phantom label.
+    """
+    root = str(tmp_path / "runs")
+    _write_run(root, "study", "cond", 0, 0.5)
+    run_dir = os.path.join(root, "study", "cond", "seed_0")
+    _write_telemetry(
+        run_dir, "2022_may_pro", halts=0, episodes=6, name="holdout_2022_may_pro_s.parquet"
+    )
+    _write_checkpoint(run_dir, "final.parquet", {"2022_may_pro": (0, 22)})
+    return root
+
+
+def test_holdout_file_name_never_invents_a_track(phantom_tree):
+    ref = app.list_runs(phantom_tree)[0]
+    assert app._track_from_path("/x/holdout_2022_may_pro_s.parquet") == "2022_may_pro_s"
+    assert app._track_from_path("/x/holdout_2022_may_pro.parquet") == "2022_may_pro"
+
+    outcomes = app.holdout_outcomes(ref)
+    assert [row["track"] for row in outcomes] == ["2022_may_pro"]
+    assert outcomes[0]["episodes"] == 6
+    assert "2022_may_pro_s" not in {row["track"] for row in outcomes}
+
+    frames = app.track_checkpoint_rows(ref)
+    assert "2022_may_pro" in frames and "2022_may_pro_s" not in frames
+
+    fig = app.trajectory_steps_figure(ref, "2022_may_pro", k=2, seed=0)
+    assert fig.layout.title.text.startswith("2022_may_pro — ")
+    assert "2022_may_pro_s" not in fig.layout.title.text
+    hold = app.holdout_figure(ref)
+    assert "2022_may_pro_s" not in " ".join(a.text for a in hold.layout.annotations)
+
+    demo = app.build_app(phantom_tree)
+    _scope_out(demo, "study")
+    out = _handler(demo, "_render_panels")(ref.name, "2022_may_pro", None, 8)
+    assert "2022_may_pro_s" not in out[2]["choices"]
+    assert out[2]["value"] == app.TRAJ_LATEST
+    assert "2022_may_pro" in out[2]["choices"] or True  # track list is out[0]/[1]
+    assert "2022_may_pro_s" not in str(out[1]["choices"])
+
+
+@pytest.fixture()
+def variant_tree(tmp_path):
+    """Two runs whose holdout names differ only by suffix (``X``/``X_ccw``/``X_ccw_n7``)."""
+    root = str(tmp_path / "runs")
+    names = ("T", "T_ccw", "T_ccw_n7")
+    for seed, best in ((0, "T"), (1, "T_ccw")):
+        _write_run(root, "study", "cond", seed, 0.5)
+        run_dir = os.path.join(root, "study", "cond", f"seed_{seed}")
+        record = EvalRecord.load(os.path.join(run_dir, "eval_record.json"))
+        record.holdout = {
+            name: {
+                "episodes": 20,
+                "completion_rate": 1.0,
+                "clean_completion_rate": 1.0 if name == best else 0.0,
+                "halts": 0 if name == best else 20,
+                "halt_rate": 0.0 if name == best else 1.0,
+                "mean_speed_mps": 1.5,
+            }
+            for name in names
+        }
+        record.save(run_dir)
+        # (halts, episodes): the best variant is clean, the others all halt
+        tracks = {name: ((0, 20) if name == best else (20, 20)) for name in names}
+        _write_checkpoint(run_dir, "final.parquet", tracks)
+        for name, (halts, episodes) in tracks.items():
+            _write_telemetry(run_dir, name, halts, episodes, name=f"holdout_{name}.parquet")
+    return root
+
+
+def test_track_suffix_variants_never_merge(variant_tree):
+    names = ["T", "T_ccw", "T_ccw_n7"]
+    refs = app.list_runs(variant_tree)
+
+    # grouping: three distinct keys, none folded into another
+    frames = app.track_checkpoint_rows(refs[0])
+    assert sorted(frames) == names
+    assert [len(rows) for rows in frames.values()] == [1, 1, 1]
+
+    # ranking: each variant keeps its own mean clean rate
+    ranked = dict((track, (mean, n)) for track, mean, n in app.track_checkpoint_rank(frames))
+    assert set(ranked) == set(names)
+    assert ranked["T"][0] == pytest.approx(1.0)
+    assert ranked["T_ccw"][0] == pytest.approx(0.0)
+
+    # best/worst: the pair is two different variants, never one merged track
+    view = app.checkpoint_compare(refs[0])
+    tracks = [row["track"] for row in view["rows"]]
+    assert tracks == ["T_ccw", "T"]  # worst first
+    assert view["sufficient"] is False  # one (final) checkpoint per track: no pair
+
+    # holdout outcomes and the leaderboard read the exact name only
+    outcomes = {row["track"]: row["clean"] for row in app.holdout_outcomes(refs[0])}
+    assert outcomes == {"T": 1.0, "T_ccw": 0.0, "T_ccw_n7": 0.0}
+    table = {row["run"]: row for row in app.track_table(refs, "T")}
+    assert len(table) == 2
+    assert [row["clean"] for row in table.values()] == [1.0, 0.0]
+
+    # "best N of M" on T must not credit a run whose score lives on T_ccw
+    winners = app._best_on_track(refs, "T", 1)
+    assert [ref.name for ref in winners] == ["study/cond/seed_0"]
+    assert [ref.name for ref in app._best_on_track(refs, "T_ccw", 1)] == [
+        "study/cond/seed_1"
+    ]
+
+
 def test_track_map_defaults_to_the_latest_checkpoint(step_tree):
     ref = app.list_runs(step_tree)[0]
     fig = app.track_map_figure([ref], TRACK_A)

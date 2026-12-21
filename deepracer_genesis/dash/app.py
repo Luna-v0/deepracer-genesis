@@ -87,6 +87,27 @@ TRAJ_LATEST = "latest"
 #: episodes drawn per panel of the best/worst-checkpoint comparison
 CHECKPOINT_DRAW_EPISODES = 8
 
+#: ended episodes a checkpoint needs before it can be called best or worst
+MIN_EVAL_EPISODES = 5
+
+#: runs compared in the run-level final-holdout contrast (one holdout read each)
+FINAL_CONTRAST_RUN_LIMIT = 24
+
+#: colour of a checkpoint kept as context because it is below the episode guard
+THIN_CHECKPOINT_COLOR = "#9e9e9e"
+
+#: the columns the outcome counts need, so a run-level read stays cheap
+_COUNT_COLUMNS = (
+    "track",
+    "env",
+    "episode",
+    "progress_delta",
+    "track_len",
+    "dt",
+    "done",
+    "off_track",
+)
+
 #: models drawn on the MODELS learning curve (each may read its eval parquets)
 CURVE_RUN_LIMIT = 25
 
@@ -2718,28 +2739,30 @@ def track_checkpoint_rows(ref: RunRef) -> dict[str, list[dict]]:
             )
     step = _record_step(ref)
     for path in sorted(glob.glob(os.path.join(ref.frames_dir or "", "holdout_*.parquet"))):
-        track = os.path.basename(path)[len("holdout_"):-len(".parquet")]
-        if track in out:
-            continue
         try:
             d = telemetry.load_telemetry(path, columns=_CHECKPOINT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
-            print(f"[dash] holdout {track!r} unreadable ({type(e).__name__}: {e})")
+            print(
+                f"[dash] holdout {_track_from_path(path)!r} unreadable "
+                f"({type(e).__name__}: {e})"
+            )
             continue
-        if "track" in d.columns:
-            d = d[d["track"] == track]
-        if not len(d):
-            continue
-        out[track] = [
-            {
-                "track": track,
-                "step": step,
-                "label": f"final @ {step:,}" if step else "final",
-                "kind": "final",
-                **_holdout_counts(d),
-                "frames": d,
-            }
-        ]
+        for track in _telemetry_tracks(path, d):
+            if track in out:
+                continue
+            frames = d[d["track"] == track] if "track" in d.columns else d
+            if not len(frames):
+                continue
+            out[track] = [
+                {
+                    "track": track,
+                    "step": step,
+                    "label": f"final @ {step:,}" if step else "final",
+                    "kind": "final",
+                    **_holdout_counts(frames),
+                    "frames": frames,
+                }
+            ]
     for track, rows in out.items():
         by_step: dict[int, dict] = {}
         for row in rows:
@@ -2750,78 +2773,237 @@ def track_checkpoint_rows(ref: RunRef) -> dict[str, list[dict]]:
     return out
 
 
+def checkpoint_eligible(
+    row: dict, min_episodes: int = MIN_EVAL_EPISODES
+) -> bool:
+    """True when a checkpoint's track cell is a usable outcome estimate.
+
+    A checkpoint with fewer than ``min_episodes`` ended episodes is context
+    only: its clean-lap rate moves by a whole episode per result and cannot be
+    called best or worst.
+
+    Args:
+        row: One checkpoint row from :func:`track_checkpoint_rows`.
+        min_episodes: Ended episodes a checkpoint needs to be eligible.
+
+    Returns:
+        True when the row has a finite clean-lap rate over at least
+        ``min_episodes`` ended episodes.
+    """
+    clean = row.get("clean")
+    if clean is None:
+        return False
+    try:
+        value = float(clean)
+        episodes = int(row.get("episodes") or 0)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(value) and episodes >= min_episodes
+
+
+def eligible_checkpoints(
+    rows: Sequence[dict], min_episodes: int = MIN_EVAL_EPISODES
+) -> list[dict]:
+    """The checkpoints of one track that clear the episode guard, oldest first.
+
+    Args:
+        rows: One track's checkpoint rows from :func:`track_checkpoint_rows`.
+        min_episodes: Ended episodes a checkpoint needs to be eligible.
+
+    Returns:
+        The eligible rows in eval-step order; empty when none qualifies.
+    """
+    return sorted(
+        (row for row in rows if checkpoint_eligible(row, min_episodes)),
+        key=lambda row: row["step"],
+    )
+
+
 def track_checkpoint_rank(
     rows_by_track: dict[str, list[dict]],
+    min_episodes: int = MIN_EVAL_EPISODES,
 ) -> list[tuple[str, float, int]]:
-    """Tracks ranked by mean clean-lap rate over their checkpoints, worst first.
+    """Tracks ranked by mean clean-lap rate over their eligible checkpoints.
+
+    Checkpoints below the episode guard are ignored: a one-episode eval would
+    otherwise decide which track is called worst.
 
     Args:
         rows_by_track: :func:`track_checkpoint_rows` output.
+        min_episodes: Ended episodes a checkpoint needs to be eligible.
 
     Returns:
-        ``(track, mean_clean, n_checkpoints)`` tuples, worst first; tracks
-        whose checkpoints all lack a finished episode are dropped.
+        ``(track, mean_clean, n_eligible)`` tuples, worst first; tracks with
+        no eligible checkpoint are dropped because nothing can rank them.
     """
     ranked: list[tuple[str, float, int]] = []
     for track, rows in rows_by_track.items():
-        values = [row["clean"] for row in rows if math.isfinite(row["clean"])]
+        values = [row["clean"] for row in eligible_checkpoints(rows, min_episodes)]
         if values:
             ranked.append((track, float(np.mean(values)), len(values)))
     return sorted(ranked, key=lambda row: (row[1], row[0]))
 
 
 def checkpoint_extremes(
-    rows: Sequence[dict],
+    rows: Sequence[dict], min_episodes: int = MIN_EVAL_EPISODES
 ) -> tuple[dict | None, dict | None]:
-    """The best and worst clean-lap checkpoint of one track.
+    """The best and worst eligible checkpoint of one track.
 
     Ties break towards the ends of training — the latest step for the best, the
     earliest for the worst — so the pair stays a training-time contrast instead
-    of collapsing onto the same checkpoint.
+    of collapsing onto the same checkpoint. Checkpoints below the episode guard
+    never become best or worst.
 
     Args:
         rows: One track's checkpoint rows from :func:`track_checkpoint_rows`.
+        min_episodes: Ended episodes a checkpoint needs to be eligible.
 
     Returns:
-        ``(best, worst)``; ``(None, None)`` when no checkpoint ever finished
-        an episode.
+        ``(best, worst)`` among eligible checkpoints; ``(None, None)`` when
+        fewer than two qualify, since a single checkpoint is not a contrast.
     """
-    scored = [row for row in rows if math.isfinite(row["clean"])]
-    if not scored:
+    scored = eligible_checkpoints(rows, min_episodes)
+    if len(scored) < 2:
         return None, None
     best = max(scored, key=lambda row: (row["clean"], row["step"]))
     worst = min(scored, key=lambda row: (row["clean"], row["step"]))
     return best, worst
 
 
-def checkpoint_compare(ref: RunRef) -> dict:
+def _final_episodes(rows: Sequence[dict]) -> int:
+    """Ended episodes at the newest checkpoint of one track (0 when none)."""
+    if not rows:
+        return 0
+    newest = max(rows, key=lambda row: row["step"])
+    try:
+        return int(newest.get("episodes") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _contrast_caption(
+    rows: Sequence[dict], min_episodes: int
+) -> str:
+    """The plain-text verdict of the episode guard for one comparison.
+
+    Args:
+        rows: The view's per-track rows (each with ``eligible`` and
+            ``final_episodes``); empty when no track could be ranked.
+        min_episodes: Ended episodes a checkpoint needs to be eligible.
+
+    Returns:
+        A sentence naming the threshold, and the shortfall when the contrast
+        is not available.
+    """
+    if not rows or any(int(row.get("eligible") or 0) < 2 for row in rows):
+        have = max((_final_episodes_count(row) for row in rows), default=0)
+        return (
+            "insufficient episodes per checkpoint for a best/worst contrast "
+            f"(need ≥{min_episodes} per checkpoint; final has {have})"
+        )
+    return (
+        f"best/worst contrast available (two or more checkpoints with "
+        f"≥{min_episodes} ended episodes on both tracks)"
+    )
+
+
+def _final_episodes_count(row: dict) -> int:
+    """``final_episodes`` of a comparison row as an int (0 when absent)."""
+    try:
+        return int(row.get("final_episodes") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def checkpoint_compare(
+    ref: RunRef, min_episodes: int = MIN_EVAL_EPISODES
+) -> dict:
     """The run's worst and best track, each at its best and worst checkpoint.
 
-    Tracks are ranked by mean clean-lap rate over their own checkpoints, so a
-    track is never called worst because of one bad eval.
+    Tracks are ranked by mean clean-lap rate over their eligible checkpoints,
+    so a track is never called worst because of one thin eval, and a contrast is
+    only offered when both tracks have two or more eligible checkpoints.
 
     Args:
         ref: The run whose eval telemetry is read.
+        min_episodes: Ended episodes a checkpoint needs to be eligible.
 
     Returns:
         Dict with ``run``, ``rows`` (``label`` "worst track" / "best track",
-        ``track``, and the ``best`` / ``worst`` checkpoint rows) and ``error``
-        (a reason when nothing could be compared, else None).
+        ``track``, ``best`` / ``worst`` checkpoint rows, ``eligible`` count and
+        ``final_episodes``), ``sufficient`` (both rows carry a real contrast),
+        ``caption`` (the plain-text guard verdict), ``min_episodes`` and
+        ``error`` (a reason when nothing could be ranked, else None).
     """
     by_track = track_checkpoint_rows(ref)
-    ranked = track_checkpoint_rank(by_track)
+    ranked = track_checkpoint_rank(by_track, min_episodes)
     if not ranked:
-        return {
+        view = {
             "run": ref.name,
             "rows": [],
-            "error": "no eval telemetry to compare checkpoints",
+            "sufficient": False,
+            "min_episodes": min_episodes,
+            "caption": "",
+            "error": (
+                f"no eval checkpoint has ≥{min_episodes} ended episodes "
+                "on any track"
+            ),
         }
-    contrasted = [row for row in ranked if row[2] >= 2] or ranked
+        view["caption"] = _contrast_caption([], min_episodes)
+        return view
     rows = []
-    for label, track in (("worst track", contrasted[0][0]), ("best track", contrasted[-1][0])):
-        best, worst = checkpoint_extremes(by_track[track])
-        rows.append({"label": label, "track": track, "best": best, "worst": worst})
-    return {"run": ref.name, "rows": rows, "error": None}
+    for label, track in (("worst track", ranked[0][0]), ("best track", ranked[-1][0])):
+        entries = by_track[track]
+        best, worst = checkpoint_extremes(entries, min_episodes)
+        rows.append(
+            {
+                "label": label,
+                "track": track,
+                "best": best,
+                "worst": worst,
+                "eligible": len(eligible_checkpoints(entries, min_episodes)),
+                "final_episodes": _final_episodes(entries),
+            }
+        )
+    sufficient = all(row["eligible"] >= 2 for row in rows)
+    return {
+        "run": ref.name,
+        "rows": rows,
+        "sufficient": sufficient,
+        "min_episodes": min_episodes,
+        "caption": _contrast_caption(rows, min_episodes),
+        "error": None,
+    }
+
+
+def checkpoint_caption(view: dict) -> str:
+    """The on-screen guard line under the checkpoint comparison.
+
+    Args:
+        view: A :func:`checkpoint_compare` result.
+
+    Returns:
+        Markdown naming the threshold, and — when the contrast is not
+        available — why, how thin the evals are, and which panel carries the
+        contrast the data does support.
+    """
+    need = view["min_episodes"]
+    if view["error"]:
+        return (
+            f"**Checkpoint contrast — not available.** {view['error']}. "
+            f"The guard needs ≥{need} ended episodes per checkpoint."
+        )
+    if view["sufficient"]:
+        return f"**Checkpoint contrast.** {view['caption']}."
+    have = max((_final_episodes_count(row) for row in view["rows"]), default=0)
+    return (
+        "**Checkpoint contrast — not available (data limit, not a bug).** "
+        f"{view['caption']}. The periodic evals record only 1–2 episodes per "
+        "track, so every track has a single eligible checkpoint and there is no "
+        "best-vs-worst pair to draw. The panel below compares runs at their "
+        f"final holdout instead, where each point carries {have} episodes."
+    )
+
 
 
 def _compare_titles(row: dict) -> list[str]:
@@ -2838,6 +3020,49 @@ def _compare_titles(row: dict) -> list[str]:
     return titles
 
 
+def _insufficient_contrast_figure(ref: RunRef, view: dict) -> go.Figure:
+    """The honest placeholder when no track has two eligible checkpoints.
+
+    Args:
+        ref: The run the panel describes.
+        view: A :func:`checkpoint_compare` result whose ``sufficient`` is False.
+
+    Returns:
+        A figure stating the guard, the sample size and what each track has,
+        so the panel reads as a data limit rather than a failure.
+    """
+    fig = go.Figure()
+    detail = "<br>".join(
+        f"{row['label']}: {row['track']} — {row['eligible']} eligible "
+        f"checkpoint{'s' if row['eligible'] != 1 else ''}, "
+        f"final has {row['final_episodes']:,} eps"
+        for row in view["rows"]
+    )
+    text = view["caption"]
+    if detail:
+        text = f"{text}<br><br>{detail}"
+    fig.add_annotation(
+        text=text,
+        showarrow=False,
+        xref="paper",
+        yref="paper",
+        x=0.5,
+        y=0.5,
+        align="left",
+        font={"size": 13, "color": "#444444"},
+    )
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False)
+    fig.update_layout(
+        title=f"{ref.name}<br>worst track vs best track, at their best and worst eval"
+        f"<br><sup>episode guard: ≥{view['min_episodes']} ended episodes per checkpoint</sup>",
+        height=360,
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 100, "b": 20},
+    )
+    return fig
+
+
 def checkpoint_compare_figure(ref: RunRef, view: dict | None = None) -> go.Figure:
     """2x2: the run's worst and best track, each at its best and worst eval.
 
@@ -2850,11 +3075,14 @@ def checkpoint_compare_figure(ref: RunRef, view: dict | None = None) -> go.Figur
         view: Optional cached :func:`checkpoint_compare` result.
 
     Returns:
-        The plotly figure, or the message figure when nothing is comparable.
+        The plotly figure, or the message figure when nothing is comparable or
+        no track clears the episode guard twice.
     """
     view = checkpoint_compare(ref) if view is None else view
     if view["error"]:
         return _empty_fig(f"{ref.name} — {view['error']}")
+    if not view["sufficient"]:
+        return _insufficient_contrast_figure(ref, view)
     fig = make_subplots(
         rows=2,
         cols=2,
@@ -3390,9 +3618,10 @@ def trajectory_steps(ref: RunRef, track: str, k: int = 0, seed: int = 0) -> dict
 
     Returns:
         Dict with ``steps`` (one entry per checkpoint: ``label``, ``step``,
-        ``episodes_total``, ``episodes_drawn``, ``polylines``, ``exits``),
-        ``colors`` (one colour per checkpoint, oldest first), ``lo``/``hi``
-        (the step range) and ``error`` (a reason when nothing is drawable).
+        ``episodes_total``, ``episodes`` (ended), ``clean``, ``eligible``,
+        ``episodes_drawn``, ``polylines``, ``exits``), ``colors`` (one colour
+        per checkpoint, oldest first), ``lo``/``hi`` (the step range) and
+        ``error`` (a reason when nothing is drawable).
     """
     entries = track_step_frames(ref, track)
     if not entries:
@@ -3409,15 +3638,23 @@ def trajectory_steps(ref: RunRef, track: str, k: int = 0, seed: int = 0) -> dict
         keys = _episode_keys(d)
         drawn = _episode_subset(d, sample_episodes(keys, k, seed))
         try:
+            counts = _holdout_counts(d)
+        except (KeyError, ValueError):
+            counts = {"episodes": 0, "clean": float("nan")}
+        try:
             polylines = _polylines(drawn)
             exits = trackplots._crash_positions(drawn)
         except (KeyError, ValueError):
             polylines, exits = [], np.zeros((0, 2))
+        row = {"clean": counts["clean"], "episodes": counts["episodes"]}
         steps.append(
             {
                 "label": entry["label"],
                 "step": entry["step"],
                 "episodes_total": len(keys),
+                "episodes": counts["episodes"],
+                "clean": counts["clean"],
+                "eligible": checkpoint_eligible(row),
                 "episodes_drawn": len(polylines),
                 "polylines": polylines,
                 "exits": exits,
@@ -3456,10 +3693,18 @@ def trajectory_steps_figure(
     fig.add_trace(_start_trace(route))
     total = 0
     drawn = 0
+    thin = 0
     for entry, color in zip(payload["steps"], payload["colors"]):
         total += entry["episodes_total"]
         drawn += entry["episodes_drawn"]
-        hover = f"{ref.name} · {entry['label']}<extra></extra>"
+        if not entry["eligible"]:
+            thin += 1
+            color = THIN_CHECKPOINT_COLOR
+        hover = (
+            f"{ref.name} · {entry['label']} · {entry['episodes']:,} eps"
+            f"{'' if entry['eligible'] else ' (context: below the episode guard)'}"
+            "<extra></extra>"
+        )
         if entry["polylines"]:
             xs, ys = _polyline_xy(entry["polylines"])
             fig.add_trace(
@@ -3467,10 +3712,20 @@ def trajectory_steps_figure(
                     x=xs,
                     y=ys,
                     mode="lines",
-                    line={"color": color, "width": 1.2},
+                    line={
+                        "color": color,
+                        "width": 1.2,
+                        "dash": "solid" if entry["eligible"] else "dot",
+                    },
                     name=entry["label"],
                     hovertemplate=hover,
-                    meta={"kind": "path", "run": ref.name, "step": entry["step"]},
+                    meta={
+                        "kind": "path",
+                        "run": ref.name,
+                        "step": entry["step"],
+                        "episodes": entry["episodes"],
+                        "eligible": entry["eligible"],
+                    },
                 )
             )
         exits = entry["exits"]
@@ -3489,15 +3744,69 @@ def trajectory_steps_figure(
             )
     if len({entry["step"] for entry in payload["steps"]}) > 1:
         fig.add_trace(_step_colorbar(payload["lo"], payload["hi"]))
+    guard = (
+        f" · {thin} below ≥{MIN_EVAL_EPISODES} eps: grey, dashed context"
+        if thin
+        else ""
+    )
     fig = _map_layout(
         fig,
         f"{track} — {ref.name}<br>{len(payload['steps'])} checkpoints · colour = eval step "
         f"{payload['lo']:,}→{payload['hi']:,}<br><sup>showing {drawn:,} of {total:,} "
-        f"episodes per checkpoint (seeded sample)</sup>",
+        f"episodes per checkpoint (seeded sample){guard}</sup>",
     )
     fig.update_xaxes(visible=False)
     fig.update_yaxes(visible=False)
     return fig
+
+
+def _track_from_path(path: str) -> str:
+    """The track name a telemetry file is named for, with no extension guessing.
+
+    ``holdout_2022_may_pro.parquet`` -> ``2022_may_pro``; only the exact
+    ``.parquet`` suffix and the ``holdout_`` prefix are removed, so a file with
+    any other suffix cannot grow a phantom character into the track name.
+
+    Args:
+        path: A telemetry ``.parquet`` path.
+
+    Returns:
+        The file stem with the ``holdout_`` prefix removed.
+    """
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if stem.startswith("holdout_"):
+        stem = stem[len("holdout_"):]
+    return stem
+
+
+def _frame_track_names(df: pd.DataFrame) -> list[str]:
+    """The distinct ``track`` values a telemetry table carries, first-seen order.
+
+    Args:
+        df: A telemetry table.
+
+    Returns:
+        The data's own track names (empty when the table has no ``track``
+        column), so a mis-named file can never rename a track on screen.
+    """
+    if "track" not in df.columns:
+        return []
+    values = pd.unique(df["track"].dropna().astype(str))
+    return [str(value) for value in values]
+
+
+def _telemetry_tracks(path: str, df: pd.DataFrame) -> list[str]:
+    """The track names one telemetry file stands for: its data, else its name.
+
+    Args:
+        path: The telemetry ``.parquet`` path.
+        df: The table read from it.
+
+    Returns:
+        The table's own ``track`` values when it has any; otherwise the exact
+        track the file is named for.
+    """
+    return _frame_track_names(df) or [_track_from_path(path)]
 
 
 def _holdout_counts(df: pd.DataFrame) -> dict:
@@ -3560,9 +3869,10 @@ def holdout_payload(ref: RunRef) -> dict:
 
     Returns:
         Dict with ``rows`` (one per read track: outcome counts plus sampled
-        ``polylines``/``exits``), ``files`` (track names found), ``unreadable``
-        (tracks whose file failed), ``record_only`` (record holdout tracks
-        with no parquet) and ``missing`` (True when no holdout file exists).
+        ``polylines``/``exits``), ``files`` (track names found, taken from each
+        table's own ``track`` column), ``unreadable`` (tracks whose file
+        failed), ``record_only`` (record holdout tracks with no parquet) and
+        ``missing`` (True when no holdout file exists).
     """
     data = tbdash._as_dict(ref.record)
     record_tracks = sorted(data["holdout"])
@@ -3576,34 +3886,47 @@ def holdout_payload(ref: RunRef) -> dict:
     unreadable: list[str] = []
     found: list[str] = []
     for path in files:
-        track = os.path.basename(path)[len("holdout_"):-len(".parquet")]
-        found.append(track)
         try:
             df = telemetry.load_telemetry(path, columns=_HOLDOUT_COLUMNS)
-            counts = _holdout_counts(df)
         except Exception as e:  # noqa: BLE001 - one bad track never hides the rest
-            print(f"[dash] holdout telemetry {track!r} unreadable ({type(e).__name__}: {e})")
-            unreadable.append(track)
-            continue
-        d = df[df["track"] == track] if "track" in df.columns else df
-        try:
-            sample = _episode_subset(
-                d, sample_episodes(_episode_keys(d), HOLDOUT_DRAW_EPISODES, 0)
+            print(
+                f"[dash] holdout telemetry {_track_from_path(path)!r} unreadable "
+                f"({type(e).__name__}: {e})"
             )
-            polylines = _polylines(sample)
-            exits = trackplots._crash_positions(sample)
-        except (KeyError, ValueError) as e:
-            print(f"[dash] holdout paths {track!r} skipped ({type(e).__name__}: {e})")
-            polylines, exits = [], np.zeros((0, 2))
-        rows.append(
-            {
-                "track": track,
-                **counts,
-                "polylines": polylines,
-                "exits": exits,
-                "episodes_drawn": len(polylines),
-            }
-        )
+            unreadable.append(_track_from_path(path))
+            continue
+        for track in _telemetry_tracks(path, df):
+            found.append(track)
+            d = df[df["track"] == track] if "track" in df.columns else df
+            if not len(d):
+                continue
+            try:
+                counts = _holdout_counts(d)
+            except Exception as e:  # noqa: BLE001 - one bad track never hides the rest
+                print(
+                    f"[dash] holdout telemetry {track!r} unreadable "
+                    f"({type(e).__name__}: {e})"
+                )
+                unreadable.append(track)
+                continue
+            try:
+                sample = _episode_subset(
+                    d, sample_episodes(_episode_keys(d), HOLDOUT_DRAW_EPISODES, 0)
+                )
+                polylines = _polylines(sample)
+                exits = trackplots._crash_positions(sample)
+            except (KeyError, ValueError) as e:
+                print(f"[dash] holdout paths {track!r} skipped ({type(e).__name__}: {e})")
+                polylines, exits = [], np.zeros((0, 2))
+            rows.append(
+                {
+                    "track": track,
+                    **counts,
+                    "polylines": polylines,
+                    "exits": exits,
+                    "episodes_drawn": len(polylines),
+                }
+            )
     return {
         "rows": rows,
         "files": found,
@@ -3626,6 +3949,316 @@ def holdout_outcomes(ref: RunRef) -> list[dict]:
     """
     keys = ("track", "episodes", "completion", "clean", "halts", "mean_speed")
     return [{k: row[k] for k in keys} for row in holdout_payload(ref)["rows"]]
+
+
+def final_outcomes(ref: RunRef) -> list[dict]:
+    """Per-track outcome counts at one run's final checkpoint.
+
+    The final checkpoint is ``final.parquet`` (the periodic track set) plus
+    each ``holdout_<track>.parquet`` recording, which ``final.parquet`` does
+    not carry; a holdout recording wins when a track appears in both.
+
+    Args:
+        ref: The run whose final telemetry is read.
+
+    Returns:
+        One dict per track with ``track``, ``episodes``, ``completion``,
+        ``clean``, ``halts``, ``mean_speed`` and ``source`` (``"final"`` or
+        ``"holdout"``), sorted by track; empty when the run kept neither.
+    """
+    rows: dict[str, dict] = {}
+    directory = ref.frames_dir
+    if not directory:
+        return []
+    final = os.path.join(directory, "final.parquet")
+    if os.path.isfile(final):
+        try:
+            df = telemetry.load_telemetry(final, columns=_COUNT_COLUMNS)
+        except Exception as e:  # noqa: BLE001 - an unreadable file is a view state
+            print(f"[dash] final checkpoint unreadable ({type(e).__name__}: {e})")
+            df = None
+        if df is not None and "track" in df.columns:
+            for track, d in df.groupby("track", observed=True):
+                try:
+                    counts = _holdout_counts(d)
+                except ValueError:
+                    continue
+                rows[str(track)] = {
+                    "track": str(track),
+                    **counts,
+                    "source": "final",
+                }
+    for path in sorted(glob.glob(os.path.join(directory, "holdout_*.parquet"))):
+        try:
+            d = telemetry.load_telemetry(path, columns=_COUNT_COLUMNS)
+        except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
+            print(
+                f"[dash] holdout {_track_from_path(path)!r} unreadable "
+                f"({type(e).__name__}: {e})"
+            )
+            continue
+        for track in _telemetry_tracks(path, d):
+            frames = d[d["track"] == track] if "track" in d.columns else d
+            if not len(frames):
+                continue
+            try:
+                counts = _holdout_counts(frames)
+            except ValueError:
+                continue
+            rows[track] = {
+                "track": track,
+                **counts,
+                "source": "holdout",
+            }
+    return [rows[track] for track in sorted(rows)]
+
+
+def _score_key(ref: RunRef) -> tuple[float, str]:
+    """Ascending sort key by a run's headline score; unscored runs last."""
+    return (_rank_key(tbdash._run_score(tbdash._as_dict(ref.record))), ref.name)
+
+
+def final_holdout_contrast(
+    runs: Sequence[RunRef],
+    limit: int = FINAL_CONTRAST_RUN_LIMIT,
+    min_episodes: int = MIN_EVAL_EPISODES,
+) -> dict:
+    """Every run's final-holdout clean rate on the study's worst and best track.
+
+    The run-level counterpart of :func:`checkpoint_compare`: periodic evals are
+    too thin for a per-checkpoint contrast, but each run's final recording has
+    22+ ended episodes per track, so runs can be compared on the track they all
+    struggle with and the one they all solve.
+
+    Args:
+        runs: Runs of the study; the best ``limit`` by headline score are used.
+        limit: Draw at most this many runs (``<= 0`` draws every run).
+        min_episodes: Ended episodes a track needs in a run to count as a point.
+
+    Returns:
+        Dict with ``worst`` / ``best`` (track names), ``rows`` (one per drawn
+        run: ``run``, ``short``, ``worst`` / ``best`` track cells or None and
+        ``gap``), ``drawn`` / ``total``, ``missing`` (runs with no final
+        telemetry), ``min_episodes`` and ``error`` (a reason when no run-level
+        contrast exists, else None).
+    """
+    refs = list(runs)
+    total = len(refs)
+    base = {
+        "worst": None,
+        "best": None,
+        "rows": [],
+        "drawn": 0,
+        "total": total,
+        "missing": [],
+        "min_episodes": min_episodes,
+        "error": None,
+    }
+    if not refs:
+        return {**base, "error": "no run in the study to compare"}
+    ordered = sorted(refs, key=_score_key)
+    drawn = ordered if limit <= 0 else ordered[:limit]
+    points: dict[str, list[float]] = {}
+    per_run: list[dict] = []
+    missing: list[str] = []
+    for ref in drawn:
+        outcomes = final_outcomes(ref)
+        if not outcomes:
+            missing.append(ref.name)
+        cells: dict[str, dict] = {}
+        for row in outcomes:
+            if not checkpoint_eligible(row, min_episodes):
+                continue
+            cells[row["track"]] = row
+            points.setdefault(row["track"], []).append(row["clean"])
+        per_run.append(
+            {
+                "run": ref.name,
+                "short": ref.name.rsplit("/", 1)[-1],
+                "cells": cells,
+            }
+        )
+    ranked = sorted(
+        (float(np.mean(values)), track)
+        for track, values in points.items()
+        if len(values) >= 2
+    )
+    if len(ranked) < 2:
+        return {
+            **base,
+            "drawn": len(drawn),
+            "missing": missing,
+            "error": (
+                "a worst and a best track need two tracks with "
+                f"≥{min_episodes} ended episodes in two or more runs"
+            ),
+        }
+    worst_track, best_track = ranked[0][1], ranked[-1][1]
+    rows = []
+    for entry in per_run:
+        worst = entry["cells"].get(worst_track)
+        best = entry["cells"].get(best_track)
+        rows.append(
+            {
+                "run": entry["run"],
+                "short": entry["short"],
+                "worst": worst,
+                "best": best,
+                "gap": (best["clean"] - worst["clean"]) if worst and best else None,
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            row["worst"]["clean"] if row["worst"] else float("inf"),
+            row["short"],
+        )
+    )
+    return {
+        **base,
+        "worst": worst_track,
+        "best": best_track,
+        "rows": rows,
+        "drawn": len(drawn),
+        "missing": missing,
+    }
+
+
+def final_contrast_figure(
+    runs: Sequence[RunRef],
+    title: str = "",
+    limit: int = FINAL_CONTRAST_RUN_LIMIT,
+    payload: dict | None = None,
+) -> go.Figure:
+    """Dumbbell of every run's final clean rate on its worst and best track.
+
+    Args:
+        runs: Runs of the study; the best ``limit`` by headline score are drawn.
+        title: Study name for the figure title.
+        limit: Draw at most this many runs (``<= 0`` draws every run).
+        payload: Optional cached :func:`final_holdout_contrast` result, so the
+            telemetry is not read twice for one panel.
+
+    Returns:
+        The plotly figure, or the message figure when no run-level contrast
+        exists.
+    """
+    payload = final_holdout_contrast(runs, limit=limit) if payload is None else payload
+    if payload["error"]:
+        return _empty_fig(f"run-level contrast unavailable — {payload['error']}")
+    drawn = payload["drawn"]
+    capped = f" · best {drawn} of {payload['total']:,} runs" if drawn < payload["total"] else ""
+    fig = go.Figure()
+    for name, color in (
+        (f"worst track · {payload['worst']}", "#d62728"),
+        (f"best track · {payload['best']}", "#2ca02c"),
+    ):
+        fig.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker={"size": 9, "color": color},
+                name=name,
+                hoverinfo="skip",
+            )
+        )
+    for row in payload["rows"]:
+        for key, color in (("worst", "#d62728"), ("best", "#2ca02c")):
+            cell = row[key]
+            if cell is None:
+                continue
+            fig.add_trace(
+                go.Scatter(
+                    x=[cell["clean"]],
+                    y=[row["short"]],
+                    mode="markers",
+                    marker={"size": 9, "color": color},
+                    showlegend=False,
+                    hovertemplate=(
+                        f"{row['run']} · {cell['track']} · "
+                        f"{_pct(cell['clean'])} clean · {cell['episodes']:,} eps"
+                        "<extra></extra>"
+                    ),
+                    meta={
+                        "kind": "final",
+                        "run": row["run"],
+                        "track": cell["track"],
+                        "episodes": cell["episodes"],
+                    },
+                )
+            )
+        if row["worst"] is not None and row["best"] is not None:
+            fig.add_trace(
+                go.Scatter(
+                    x=[row["worst"]["clean"], row["best"]["clean"]],
+                    y=[row["short"], row["short"]],
+                    mode="lines",
+                    line={"color": "#c8c8c8", "width": 1},
+                    hoverinfo="skip",
+                    showlegend=False,
+                )
+            )
+    fig.update_xaxes(
+        title={"text": "clean-lap rate at the final checkpoint"},
+        tickformat=".0%",
+        range=[-0.02, 1.02],
+        showgrid=True,
+        gridcolor="#eeeeee",
+    )
+    fig.update_layout(
+        title=(
+            f"{title or 'the study'}<br>every run at its final holdout — "
+            f"worst track vs best track{capped}"
+            f"<br><sup>worst {payload['worst']} · best {payload['best']} · "
+            f"clean-lap rate · ≥{payload['min_episodes']} ended episodes per "
+            "point (n in hover) · tracks ranked by their mean rate across the "
+            "runs</sup>"
+        ),
+        height=max(360, 26 * max(len(payload["rows"]), 1) + 180),
+        plot_bgcolor="white",
+        margin={"l": 20, "r": 20, "t": 110, "b": 40},
+        legend={"orientation": "h", "y": 1.02, "x": 0},
+    )
+    return fig
+
+
+def final_contrast_caption(payload: dict) -> str:
+    """The guard line under the run-level final-holdout contrast.
+
+    Args:
+        payload: A :func:`final_holdout_contrast` result.
+
+    Returns:
+        Markdown naming the tracks, the threshold and the runs drawn.
+    """
+    if payload["error"]:
+        return (
+            f"**Run-level contrast — not available.** {payload['error']}. "
+            f"The guard needs ≥{payload['min_episodes']} ended episodes per "
+            "track, per run."
+        )
+    capped = (
+        f"best {payload['drawn']:,} of {payload['total']:,} runs by objective"
+        if payload["drawn"] < payload["total"]
+        else f"all {payload['drawn']:,} runs"
+    )
+    note = ""
+    if payload["missing"]:
+        note = (
+            f" {len(payload['missing']):,} run(s) kept no final telemetry: "
+            + ", ".join(f"`{name}`" for name in payload["missing"][:3])
+            + (" …" if len(payload["missing"]) > 3 else "")
+            + "."
+        )
+    return (
+        f"**Run-level contrast — worst track `{payload['worst']}` vs best track "
+        f"`{payload['best']}` at the final checkpoint.** {capped.capitalize()}; "
+        f"every point needs ≥{payload['min_episodes']} ended episodes and "
+        "carries its n on hover. Tracks are ranked by their mean clean-lap rate "
+        "across the drawn runs, so this is the best/worst contrast the final "
+        "recordings support." + note
+    )
+
 
 
 def _pct(value: float) -> str:
@@ -4131,6 +4764,7 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         "traj_cache": {},
         "holdout_cache": {},
         "ckpt_tracks_cache": {},
+        "contrast_cache": {},
         "best_name": None,
         "top_names": [],
         "anchors_path": _discover_anchors(root, anchors_path),
@@ -4152,6 +4786,7 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         state["traj_cache"] = {}
         state["holdout_cache"] = {}
         state["ckpt_tracks_cache"] = {}
+        state["contrast_cache"] = {}
 
     def _apply_scope(study: str | None) -> None:
         """Point every tab at one study; an unknown/None study clears them."""
@@ -4307,6 +4942,39 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             if ref is not None and trajectory_checkpoints(ref):
                 return ref
         return card
+
+    def _final_contrast_panel() -> tuple[go.Figure, str, str]:
+        """The run-level final-holdout contrast for the study in scope, cached.
+
+        Returns:
+            The figure, the guard caption and the study name, so a study change
+            reads the final telemetry once and every later render is free.
+        """
+        key = (state["study"], tuple(ref.name for ref in state["runs"]))
+        cache = state["contrast_cache"]
+        if key not in cache:
+            payload = final_holdout_contrast(state["runs"])
+            if payload["error"]:
+                figure = _empty_fig(
+                    f"{state['study'] or 'no study'} — run-level contrast "
+                    f"unavailable: {payload['error']}"
+                )
+            else:
+                figure = final_contrast_figure(
+                    state["runs"], title=state["study"] or "", payload=payload
+                )
+            cache.clear()
+            cache[key] = (figure, final_contrast_caption(payload), state["study"] or "")
+        return cache[key]
+
+    def _checkpoint_panel() -> tuple[go.Figure, str]:
+        """The checkpoint-level contrast (figure, guard caption) for the subject run."""
+        subject = _checkpoint_subject()
+        if subject is None:
+            message = "no model in the selection to compare checkpoints for"
+            return _empty_fig(message), f"**Checkpoint contrast** — {message}."
+        view = checkpoint_compare(subject)
+        return checkpoint_compare_figure(subject, view), checkpoint_caption(view)
 
     def _render_track_table(
         track: str | None, sort_by: str, sort_dir: str
@@ -4495,14 +5163,15 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
 
         The final checkpoint reads each holdout track from its own
         ``holdout_<track>.parquet``, so those tracks count as drawable even
-        though ``final.parquet`` never carries them.
+        though ``final.parquet`` never carries them. Names come from each
+        file's own ``track`` column (the file name is only a fallback), so a
+        mis-named file cannot put a track on screen that the data lacks.
         """
         tracks = set(_cached_tracks(checkpoint["path"]))
         if checkpoint["kind"] == "final" and ref.frames_dir:
             for path in glob.glob(os.path.join(ref.frames_dir, "holdout_*.parquet")):
-                name = os.path.basename(path)[len("holdout_"):-len(".parquet")]
-                if name:
-                    tracks.add(name)
+                names = _cached_tracks(path) or [_track_from_path(path)]
+                tracks.update(name for name in names if name)
         return sorted(tracks)
 
     def _traj_ckpt_choices(checkpoints: Sequence[dict]) -> list[tuple[str, str]]:
@@ -4911,12 +5580,8 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             (row["runs"] for row in condition_summary(state["index"])), default=0
         )
         models = _models_values(top_k, subset, kept_picked, model_track, halt_k, window)
-        subject = _checkpoint_subject()
-        compare_fig = (
-            checkpoint_compare_figure(subject)
-            if subject is not None
-            else _empty_fig("no model in the selection to compare checkpoints for")
-        )
+        compare_fig, checkpoint_md = _checkpoint_panel()
+        final_fig, final_md, _ = _final_contrast_panel()
         panels = _panel_values(
             state["top_names"], panel_run, traj_track, traj_ckpt, traj_k
         )
@@ -4989,6 +5654,9 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             panels["holdout"],
             panels["caption"],
             gr.update(choices=run_choices(state["index"]), value=None),
+            final_fig,
+            final_md,
+            checkpoint_md,
         )
 
     def _refresh(
@@ -5264,9 +5932,21 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                     "For the best model of the MODELS selection: row 1 is its worst "
                     "track and row 2 its best; the left column is each track's best "
                     "clean-lap checkpoint and the right its worst — a track that is "
-                    "only bad early separates from one that is bad at every eval."
+                    "only bad early separates from one that is bad at every eval. "
+                    "A checkpoint needs ≥5 ended episodes to count as best or worst; "
+                    "thinner ones are context only."
                 )
                 checkpoint_plot = gr.Plot(value=initial[20])
+                checkpoint_md = gr.Markdown(initial[48])
+                gr.Markdown(
+                    "#### Every run at its final holdout — worst track vs best track\n"
+                    "The contrast the final recordings do support: one row per run, "
+                    "its clean-lap rate on the track the study struggles with and on "
+                    "the one it solves. Points need ≥5 ended episodes; the count is "
+                    "in hover."
+                )
+                final_plot = gr.Plot(value=initial[46])
+                final_md = gr.Markdown(initial[47])
             with gr.Tab("Analysis"):
                 analysis_md = gr.Markdown(initial[23])
                 with gr.Row():
@@ -5343,7 +6023,7 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
             strip_fig, runs_df_ui, run_summary, thumbs, conds_cbg, seeds_cbg,
             run_dd, best_k_sl, scope_md, summary_df_ui, scores_plot, bestk_df_ui,
             panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_plot, holdout_plot,
-            panels_md, tv_run_dd,
+            panels_md, tv_run_dd, final_plot, final_md, checkpoint_md,
         ]
         panel_outputs = [panel_run_dd, traj_track_dd, traj_ckpt_dd, traj_plot,
                          holdout_plot, panels_md]
