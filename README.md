@@ -309,7 +309,8 @@ interactive flow lives in `notebooks/track_designer.ipynb`; the zoo tools
 TensorBoard always (event file per run dir): per-iteration training metrics
 plus per-term episode reward sums — the breakdown includes the terminal
 `crash_penalty`, so the rows add up to the reward the learner actually saw.
-Every run writes `eval_record.json` (spec dump, seed, metrics, eval history);
+Every run writes `eval_record.json` (spec dump, seed, metrics, eval history, and the
+commit that produced it; see [the run record](docs/reference/run-record.md));
 `build_report("runs")` aggregates records into comparison tables. Periodic
 eval telemetry records a configurable env subset (`telemetry_envs`) so long
 runs don't grow unbounded.

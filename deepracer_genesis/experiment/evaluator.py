@@ -1,119 +1,20 @@
-"""Episodic metric aggregation and EvalRecord over torchrl-agnostic (T, N) tensors."""
+"""Episodic metric aggregation over torchrl-agnostic (T, N) tensors."""
 
 from __future__ import annotations
 
-import dataclasses
-import json
 import os
-import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
+
+from .records import EvalRecord  # noqa: F401 - its historical import path
 
 if TYPE_CHECKING:
     from tensordict import TensorDict
 
     from ..envs.deepracer_env import DeepRacerEnv
     from .spec import ExperimentSpec
-
-
-@dataclass
-class EvalRecord:
-    """One run's provenance and measurements; the Reporter's input unit.
-
-    Attributes:
-        spec_id: Identifier of the experiment spec that produced this run.
-        spec: One-way dump of the ExperimentSpec.
-        seed: Random seed used for the run.
-        group: Run-grouping tag (the runs/<group>/ folder), if set.
-        variant: Variant name within the group, if any.
-        metrics: Final scalar evaluation metrics.
-        train: Training-side stats (steps_per_s, wall_clock_s, ...).
-        eval_history: Periodic evals as [{frames, **metrics}] entries.
-        onboard_feature_caps: The caps envs/features.py's PerceptionFeatures
-            used to build the 22 on-board features this run trained with
-            (empty for records written before this field existed — the
-            train-time code version is still recoverable from "max_speed"'s
-            PRESENCE in ``spec["env"]``: absent means pre-373b5de, a key
-            predating any resolved-cap plumbing). Mirrors deploy/
-            perception_onnx.py's own ``onboard_feature_caps`` block, so a
-            feature-actor export can read this run's own record instead of
-            inferring the run's code version from git history.
-        determinism: The effective ``DR_DETERMINISTIC`` switch and GPU-kernel
-            flags this process trained with (``seeding.determinism_state()``:
-            env value, cudnn deterministic/benchmark, TF32 on/off,
-            use_deterministic_algorithms + warn_only, torch/CUDA/cuDNN
-            versions). Empty for records written before the field existed —
-            read as "switch state unknown" when auditing old runs.
-        scenario_bank: The CRN scenario bank this run replayed when
-            ``spec.crn`` was on: ``{hash, path, episodes, version}`` (empty
-            otherwise — "no bank", not "bank with an unknown hash").
-        episode_guard: The episode caps this run evaluated under: the lap
-            target, the pace floor, whether the time cap was derived, and the
-            per-track cap in seconds and whole control steps (empty when no
-            lap target was set).
-        eval_conditions: The conditions the two eval paths actually ran under —
-            ``{"periodic": {"sim", "active_knobs"}, "holdout": {"policy",
-            "keep_dr", "active_knobs", "random_direction", "random_start"}}``.
-            The holdout block is the auditable answer to "was the study's
-            condition active at evaluation?"; records written before the field
-            exist load empty, meaning "unknown", not "nominal".
-        created_at: Timestamp string set when the record is saved.
-    """
-
-    spec_id: str
-    spec: dict                      # one-way dump of the ExperimentSpec
-    seed: int
-    group: str | None
-    variant: str | None
-    metrics: dict = field(default_factory=dict)
-    train: dict = field(default_factory=dict)   # steps_per_s, wall_clock_s, ...
-    eval_history: list[dict] = field(default_factory=list)  # periodic evals: [{frames, **metrics}]
-    holdout: dict[str, dict] = field(default_factory=dict)  # out-of-loop per-track eval: {track: {metrics}}
-    onboard_feature_caps: dict = field(default_factory=dict)  # see docstring
-    determinism: dict = field(default_factory=dict)  # see docstring
-    scenario_bank: dict = field(default_factory=dict)  # {hash, path, episodes, version}
-    eval_conditions: dict = field(default_factory=dict)  # see docstring
-    episode_guard: dict = field(default_factory=dict)    # see docstring
-    created_at: str = ""
-
-    def save(self, run_dir: str) -> str:
-        """Write this record as eval_record.json under `run_dir`.
-
-        Args:
-            run_dir: Run directory (created if missing).
-
-        Returns:
-            Path of the written JSON file.
-        """
-        os.makedirs(run_dir, exist_ok=True)
-        path = os.path.join(run_dir, "eval_record.json")
-        payload = dataclasses.asdict(self)
-        payload["created_at"] = payload["created_at"] or time.strftime("%Y-%m-%dT%H:%M:%S")
-        with open(path, "w") as f:
-            json.dump(payload, f, indent=2)
-        return path
-
-    @staticmethod
-    def load(path: str) -> EvalRecord:
-        """Load a record previously written by save().
-
-        Args:
-            path: Path to an eval_record.json file (records written before
-                the ``ablation_group`` → ``group`` rename load fine, and
-                records predating ``determinism`` load with an empty block —
-                meaning "switch state unknown", not "switch off").
-
-        Returns:
-            The reconstructed EvalRecord.
-        """
-        with open(path) as f:
-            payload = json.load(f)
-        if "ablation_group" in payload:              # pre-rename records
-            payload["group"] = payload.pop("ablation_group")
-        return EvalRecord(**payload)
 
 
 def evaluate_policy(sim: DeepRacerEnv,

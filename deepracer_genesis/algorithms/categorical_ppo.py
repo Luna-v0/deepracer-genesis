@@ -286,7 +286,9 @@ def run_categorical(spec, root: str = "runs", on_eval=None,
         ValueError: If the spec is not a feature-modality discrete spec.
     """
     from ..experiment.builder import Builder
-    from ..experiment.evaluator import EvalRecord, evaluate_policy
+    from ..experiment.evaluator import evaluate_policy
+    from ..experiment.provenance import capture_provenance
+    from ..experiment.records import EvalRecord
     from ..experiment.rsl_backend import _early_stop_hit
 
     if spec.policy is None or not spec.policy.actions:
@@ -296,6 +298,7 @@ def run_categorical(spec, root: str = "runs", on_eval=None,
                          "envs; camera discrete policies are not wired")
 
     det_block = seed_everything(spec.seed)
+    provenance = capture_provenance()  # now: the tree may change while we train
     sim = Builder(spec).sim()
     device = str(sim.device)
     run_dir = spec.run_dir(root)
@@ -389,6 +392,7 @@ def run_categorical(spec, root: str = "runs", on_eval=None,
         spec_id=spec.id(), spec=spec.to_dict(), seed=spec.seed,
         group=spec.group, variant=spec.variant, metrics=metrics,
         eval_history=eval_history, determinism=det_block, scenario_bank=crn_meta,
+        kind="run_categorical", provenance=provenance,
         train={"wall_clock_s": round(wall, 1), "total_env_steps": frames,
                "steps_per_s": round(frames / max(wall, 1e-9), 1),
                "checkpoint": ckpt, "backend": "categorical_ppo",

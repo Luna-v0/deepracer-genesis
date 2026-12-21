@@ -117,6 +117,7 @@ nav:
       - Deployment (ONNX): guides/deployment.md
       - Sim-to-sim and onto the car: guides/sim-to-sim.md
   - Reference:
+      - Run record: reference/run-record.md
       - Reward parameters: reference/reward-parameters.md
       - DR catalog: reference/dr-catalog.md
       - Car calibration: reference/calibration.md
@@ -130,6 +131,7 @@ nav:
           - run: api/experiment/run.md
           - training backend (rsl-rl): api/experiment/trainer.md
           - evaluator: api/experiment/evaluator.md
+          - records & provenance: api/experiment/records.md
           - overrides: api/experiment/overrides.md
           - report: api/experiment/report.md
           - visualize: api/experiment/visualize.md
