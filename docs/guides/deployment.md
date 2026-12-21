@@ -122,6 +122,20 @@ The camera entry of `observations` states the timing the policy trained at
 
 The `STATE` entry of a feature policy carries `control_dt_s` too.
 
+## Perception encoder schema
+
+`export_perception_cnn` also embeds a versioned **feature schema** in the
+perception ONNX metadata and writes a `perception_schema.json` sidecar beside
+it. The schema names each output channel, its unit and its inverse
+normalisation, pins the input/output names and shapes, and records the source
+checkpoint hash. Car-side loaders validate it at startup; legacy models without
+metadata still load with a warning.
+
+The format, both registered versions (`perception-features/1`, the current
+7-channel contract, and `perception-features/2`, the pruned 6-channel variant),
+the implementation map and the deployment procedure are in
+[ADR 0006](../decisions/0006-perception-deploy-contract.md).
+
 ## Camera geometry in the model card
 
 Since 2026-10-13 the camera entry also states the geometry the policy trained

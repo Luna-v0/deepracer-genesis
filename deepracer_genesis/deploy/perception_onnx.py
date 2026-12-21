@@ -235,56 +235,225 @@ def build_feature_actor(checkpoint, *, obs_dim: int = 29,
     return actor
 
 
+def _checkpoint_sha256(checkpoint) -> str:
+    """Return a sha256 identifying the weights being exported.
+
+    Args:
+        checkpoint: Path to a checkpoint file, or an already-loaded payload.
+
+    Returns:
+        Lowercase hex digest of the file; for an in-memory payload, a digest
+        over its metadata plus every tensor's name, dtype, shape and bytes.
+    """
+    import hashlib
+
+    if not isinstance(checkpoint, dict):
+        digest = hashlib.sha256()
+        with open(checkpoint, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    payload = checkpoint
+    state_dict = payload.get("state_dict")
+    if state_dict is None:
+        # A bare stock state dict: every entry is a tensor, none is metadata.
+        state_dict = payload
+        meta = {}
+    else:
+        meta = {key: value for key, value in payload.items()
+                if key != "state_dict"}
+    digest = hashlib.sha256(json.dumps(
+        meta, sort_keys=True, default=list, ensure_ascii=False).encode("utf-8"))
+    for name in sorted(state_dict):
+        tensor = state_dict[name]
+        digest.update(name.encode())
+        digest.update(str(tensor.dtype).encode())
+        digest.update(str(tuple(tensor.shape)).encode())
+        digest.update(tensor.detach().cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _resolve_feature_schema(requested, *, n_targets: int,
+                            payload_channels, in_channels: int,
+                            image_hw: tuple[int, int]):
+    """Resolve the versioned schema an export should embed.
+
+    Args:
+        requested: A ``FeatureSchema``, a version string, or None to infer.
+        n_targets: Output width of the rebuilt network.
+        payload_channels: Channel names the checkpoint records, if any.
+        in_channels: Stacked input channels the network reads.
+        image_hw: Frame size the network expects.
+
+    Returns:
+        A bound-less schema template, or None when the channel order is
+        unknown and the export must stay in legacy schema-free mode.
+
+    Raises:
+        SchemaError: If an explicit schema's channel count disagrees with the
+            checkpoint.
+    """
+    from deepracer_genesis.perception.schema import (
+        FeatureSchema,
+        SchemaError,
+        infer_schema,
+        schema_by_version,
+    )
+
+    if isinstance(requested, str):
+        requested = schema_by_version(requested)
+    if requested is not None and not isinstance(requested, FeatureSchema):
+        raise TypeError(
+            "schema must be a FeatureSchema, a version string, or None; got "
+            f"{type(requested).__name__}")
+    if requested is None:
+        requested = infer_schema(n_targets, channels=payload_channels,
+                                 in_channels=in_channels, image_hw=image_hw)
+    if requested is None:
+        return None
+    if requested.channel_count != n_targets:
+        raise SchemaError(
+            f"schema {requested.schema_version} declares "
+            f"{requested.channel_count} channels but the checkpoint outputs "
+            f"{n_targets}")
+    return requested
+
+
 def export_perception_cnn(checkpoint: str, out_dir: str, *,
                           frame_stack: int = 4,
                           input_hw: tuple[int, int] = (120, 160),
-                          opset: int = DEFAULT_OPSET) -> str:
+                          opset: int = DEFAULT_OPSET,
+                          schema=None) -> str:
     """Export the frozen perception CNN to ONNX plus a JSON card.
 
+    The versioned feature schema travels in the ONNX metadata and in a
+    ``perception_schema.json`` sidecar; a model whose channel order is unknown
+    still exports, but without schema metadata (legacy behaviour).
+
     Args:
-        checkpoint: Path to a ``PerceptionCNN`` state dict.
+        checkpoint: Path to a ``PerceptionCNN`` checkpoint, or its payload.
         out_dir: Directory the graph and card are written to.
-        frame_stack: Camera frames stacked along the channel axis.
+        frame_stack: Camera frames stacked along the channel axis (the
+            checkpoint's own width wins for arch-carrying payloads).
         input_hw: Frame height and width a BARE state dict was trained for;
             arch-carrying checkpoints record their own and ignore this.
         opset: ONNX opset to emit.
+        schema: A ``FeatureSchema`` or version string (``"1"``/``"2"``) to
+            embed; None infers v1 for the stock 7-channel geometry, and
+            otherwise exports legacy schema-free.
 
     Returns:
         Path to the written ``.onnx`` file.
 
     Raises:
         RuntimeError: If genesis is loaded, or the graph diverges from torch.
+        SchemaError: If a requested schema contradicts the checkpoint.
+        SchemaMismatchError: If the embedded and sidecar schemas disagree.
     """
     _require_genesis_free()
     import torch
 
     from deepracer_genesis.perception.model import CHANNEL_NAMES, SIGMA
+    from deepracer_genesis.perception.schema import (
+        SIDECAR_NAME,
+        verify_artefact_schema,
+        write_onnx_metadata,
+        write_sidecar,
+    )
 
-    net = build_perception_cnn(checkpoint, input_hw=input_hw)
+    payload = (checkpoint if isinstance(checkpoint, dict)
+               else torch.load(checkpoint, map_location="cpu",
+                               weights_only=True))
+    net = build_perception_cnn(payload, input_hw=input_hw)
     in_channels = net.arch["in_channels"]
     n_targets = net.arch["n_targets"]
     input_hw = tuple(net.arch["input_hw"])   # arch-carrying payloads win
+    if in_channels % 3:
+        raise ValueError(
+            f"checkpoint reads {in_channels} channels, not a 3 x frame_stack "
+            "RGB stack")
+    payload_channels = payload.get("channels") if isinstance(payload, dict) else None
+
+    template = _resolve_feature_schema(
+        schema, n_targets=n_targets, payload_channels=payload_channels,
+        in_channels=in_channels, image_hw=input_hw)
+    bound = None
+    if template is not None:
+        bound = template.bind(
+            source_checkpoint_sha256=_checkpoint_sha256(checkpoint),
+            frame_interval_s=getattr(net, "frame_interval_s", None),
+            frame_stack=in_channels // 3,
+            image_hw=input_hw,
+        )
+        input_name, output_name = bound.input_name, bound.output_name
+        if input_name != PERCEPTION_INPUT or output_name != PERCEPTION_OUTPUT:
+            raise ValueError(
+                f"schema names {input_name!r}/{output_name!r} disagree with "
+                f"the perception export names {PERCEPTION_INPUT!r}/"
+                f"{PERCEPTION_OUTPUT!r}")
+    else:
+        input_name, output_name = PERCEPTION_INPUT, PERCEPTION_OUTPUT
+        logger.warning(
+            "no registered feature schema matches this checkpoint "
+            "(n_targets=%s, channels=%s); exporting without schema metadata",
+            n_targets, payload_channels)
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "perception.onnx")
     h, w = input_hw
     dummy = torch.zeros(1, in_channels, h, w)
     torch.onnx.export(net, dummy, path, opset_version=opset,
-                      input_names=[PERCEPTION_INPUT],
-                      output_names=[PERCEPTION_OUTPUT],
+                      input_names=[input_name],
+                      output_names=[output_name],
                       dynamo=False)
+    if bound is not None:
+        write_onnx_metadata(path, bound)
+        write_sidecar(os.path.join(out_dir, SIDECAR_NAME), bound)
     with torch.no_grad():
         reference = net(dummy)
-    diff = _verify(path, dummy, reference, PERCEPTION_INPUT)
+    diff = _verify(path, dummy, reference, input_name)
+    if bound is not None:
+        # The metadata block must round-trip, not merely exist: prove the
+        # graph and its sidecar carry byte-identical canonical documents.
+        verify_artefact_schema(path, os.path.join(out_dir, SIDECAR_NAME))
+
+    channels = (list(bound.channel_names) if bound is not None
+                else list(CHANNEL_NAMES[:n_targets]))
+    outputs = {
+        "shape": [1, n_targets], "dtype": "float32",
+        "channels": channels,
+    }
+    if bound is None:
+        outputs["normalization"] = (
+            "lateral_offset, heading_err/pi, speed/4, yaw_rate/5, "
+            "sideslip_beta/0.5, curvature/2.5")
+        outputs["validation_rmse"] = list(SIGMA[:n_targets])
+    else:
+        outputs["normalization"] = {
+            "form": "physical = value * scale + mean",
+            "per_channel": [
+                {"name": channel.name, "mean": channel.mean,
+                 "scale": channel.scale, "unit": channel.unit}
+                for channel in bound.channels],
+        }
+        if bound.channel_names == tuple(CHANNEL_NAMES[:n_targets]):
+            outputs["validation_rmse"] = list(SIGMA[:n_targets])
 
     card = {
         "kind": "perception_cnn",
-        "source_checkpoint": os.path.basename(checkpoint),
+        "source_checkpoint": os.path.basename(str(checkpoint)),
         "opset": opset,
         "arch": {k: list(v) if isinstance(v, tuple) else v
                  for k, v in net.arch.items()},
         "parameters": sum(p.numel() for p in net.parameters()),
-        "inputs": {PERCEPTION_INPUT: {
+        "feature_schema": (None if bound is None else {
+            "schema_version": bound.schema_version,
+            "sha256": bound.digest(),
+            "sidecar": SIDECAR_NAME,
+            "channels": list(bound.channel_names),
+        }),
+        "inputs": {input_name: {
             "shape": [1, in_channels, h, w], "dtype": "float32",
             "range": "[0, 1]",
             "layout": f"NCHW; {in_channels // 3} stacked RGB frames, OLDEST "
@@ -293,13 +462,9 @@ def export_perception_cnn(checkpoint: str, out_dir: str, *,
                        "occur on a real camera",
             # seconds between stacked frames at training (ADR 0005); None
             # for checkpoints that predate the field
-            "frame_interval_s": getattr(net, "frame_interval_s", None)}},
-        "outputs": {PERCEPTION_OUTPUT: {
-            "shape": [1, n_targets], "dtype": "float32",
-            "channels": list(CHANNEL_NAMES[:n_targets]),
-            "normalization": "lateral_offset, heading_err/pi, speed/4, "
-                             "yaw_rate/5, sideslip_beta/0.5, curvature/2.5",
-            "validation_rmse": list(SIGMA[:n_targets])}},
+            "frame_interval_s": (bound.frame_interval_s if bound is not None
+                                 else getattr(net, "frame_interval_s", None))}},
+        "outputs": {output_name: outputs},
         "onnx_vs_torch_max_abs_diff": diff,
         "notes": "Predicts the channels of PerceptionFeatures a camera can "
                  "recover. Not a driving model: it emits no action.",
