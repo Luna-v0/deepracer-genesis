@@ -20,18 +20,21 @@ class SightFeatures(FeatureSet):
 
     def __init__(self, env, params: dict) -> None:
         super().__init__(env, params)
-        sight = float(params["sight_m"])
-        if sight not in SIGHTS_M:
-            raise ValueError(f"Expected a sight distance in {SIGHTS_M}, got {sight}")
-        self.preview = torch.arange(1, POINTS + 1, device=env.device) * (
-            (sight - 0.001) / POINTS
-        )
+        self.preview = self._preview_offsets()
         self.cursor_offsets = torch.linspace(0, CURSOR_WINDOW_M, 5, device=env.device)
         self.chord = torch.tensor([0.0, -0.05], device=env.device)
         self.station = torch.zeros(env.num_envs, device=env.device)
         self.previous_pos = torch.zeros((env.num_envs, 2), device=env.device)
         self.previous_step = torch.full(
             (env.num_envs,), -1, dtype=torch.long, device=env.device
+        )
+
+    def _preview_offsets(self) -> torch.Tensor:
+        sight = float(self.params["sight_m"])
+        if sight not in SIGHTS_M:
+            raise ValueError(f"Expected a sight distance in {SIGHTS_M}, got {sight}")
+        return torch.arange(1, POINTS + 1, device=self.env.device) * (
+            (sight - 0.001) / POINTS
         )
 
     @property

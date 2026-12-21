@@ -11,7 +11,7 @@
 
 **Measured in simulation.** The four corner cells used 47 training tracks, 2,211,840 transitions per run, and three training seeds (503057950, 2015481703, 1717718458). Each final checkpoint ran the same 192 first-episode scenarios (12 unseen tracks × 16 cars, seed 20261221) with the measured steering curve, a 90 s guard, and `laps_target=1`. All failures were off-track exits. Speed is body-forward velocity averaged over each car’s active steps, then averaged across cars and seeds.
 
-**Controls.** Every forward metre earned the same reward in every cell, with a shared −10 crash penalty. The observation passed hidden-road replacement tests at all four designed horizons. Tests also confirmed that visible edits change the vector. Ten points per horizon kept network input size fixed and made the wider view sample the near road more coarsely. [Design](DESIGN.md) · [Observation tests](tests/test_sight_speed_features.py)
+**Controls.** Every forward metre earned the same reward in every cell, with a shared −10 crash penalty. The observation passed hidden-road replacement tests at all four designed horizons. Tests also confirmed that visible edits change the vector. Ten points per horizon kept network input size fixed and made the wider view sample the near road more coarsely. [Design](experiments/sight_speed_DESIGN.md) · [Observation tests](tests/test_sight_speed_features.py)
 
 **What would refute it.** At equal measured high speeds, repeatably high clean-lap rates within 10 percentage points across horizons would count against a material sight effect over that speed range. The slow control was already near the scoring ceiling.
 

@@ -100,7 +100,7 @@ def make_sim(spec: ExperimentSpec, scenario_seed: int) -> VectorDeepRacerEnv:
     if any(is_reserved_circuit(t) for t in spec.env.tracks):
         raise ValueError("Pilot cannot use a reserved track")
     cfg = Builder(spec).sim_cfg()
-    ensure_init("gpu")
+    ensure_init(spec.env.backend)
     random_start = cfg["spawn"]["random_start"]
     # Construction has no scenario bank yet. Use the known waypoint-zero anchor
     # during construction, then use explicit scenario anchors for every trial.
@@ -116,7 +116,11 @@ def make_sim(spec: ExperimentSpec, scenario_seed: int) -> VectorDeepRacerEnv:
 
 @torch.inference_mode()
 def first_laps(
-    sim: VectorDeepRacerEnv, policy: Callable[[TensorDict], torch.Tensor]
+    sim: VectorDeepRacerEnv,
+    policy: Callable[[TensorDict], torch.Tensor],
+    *,
+    on_step: Callable[[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]], None]
+    | None = None,
 ) -> dict:
     sim.enable_step_snapshot()
     device = sim.device
@@ -125,8 +129,12 @@ def first_laps(
     steps = torch.zeros_like(terminal)
     speed_sum = torch.zeros(sim.num_envs, device=device)
     for _ in range(sim.max_episode_length):
+        if on_step is not None:
+            station = sim.progress_m.clone()
         _, _, dones, _ = sim.step(policy(sim.get_observations()))
         info = sim.step_info
+        if on_step is not None:
+            on_step(station, active, info)
         steps += active.long()
         speed_sum += torch.where(active, info["v_forward"], 0.0)
         new = active & dones

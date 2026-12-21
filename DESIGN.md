@@ -1,13 +1,124 @@
-# Exploratory sight–speed pilot
+# Exploratory waypoint policy pilot
 
-**Question.** Does shorter forward road sight reduce clean first-lap completion at high measured speed? The stopping-distance expression motivates the pilot. Braking and delay are outside its measurements.
+The goal is one spacing and count for the simulator, camera model, policy, and car.
+The real camera resolves about 2 m of road at the network input size. The simulator
+default supplies waypoints ahead through 4.5 m. Track points are the fixed,
+irregularly spaced points in a track file. Waypoints ahead move with the car and
+sample the centre line at fixed arclength distances in its driving direction.
 
-**Grid.** Cross sight {0.5, 1, 2, 3} m with command cap {1, 2, 3, 4} m/s. Run the smallest factorial with a slow control, the four corners (0.5/3 m × 1/4 m/s), using seeds 503057950, 2015481703 and 1717718458. Keep the band_A split (47 training and 12 unseen evaluation tracks), randomized spawns and directions, 70 ms decisions, two 256-unit ReLU layers, and PPO settings. Use headless GPU physics, the measured steering curve throughout, 256 training cars, and 16 evaluation cars per track with common scenario seed 20261221.
+| Arm | Count | Spacing (m) | Reach (m) |
+|---|---:|---:|---:|
+| A2 | 2 | 1.00 | 2.0 |
+| A4 | 4 | 0.50 | 2.0 |
+| A8 | 8 | 0.25 | 2.0 |
+| A6 | 6 | 0.50 | 3.0 |
+| A10 | 10 | 0.45 | 4.5 |
 
-**Observation.** Actor and critic share 28 channels. Use body-forward speed / 4, lateral velocity, yaw rate / 5, previous chosen steering and throttle, signed lateral offset / 0.5 m, and sine and cosine of heading error. Include ten centerline points in body-frame x and y / 3 m, equally spaced through d − 1 mm for boundary roundoff. A route cursor starts at the spawn waypoint and projects onto a contiguous slice within 0.48 m of its previous station, on the side indicated by car displacement. A 0.05 m backward chord gives the tangent. The vector uses no global localization, curvature, corner summaries, width, track ID or lap progress. Test exact equality after hidden-road replacements, including a nearby distractor, in both directions. A detour changing loop length and waypoint count must preserve the vector within floating-point tolerance. A visible edit must change it.
+A2, A4 (the owner's proposal), and A8 compare spacing at 2 m. A4 versus A6
+adds reach at fixed spacing. A10 represents the current default geometry and
+changes both reach and spacing relative to A4 and A6.
 
-**Reward and scoring.** Pay max(body-forward velocity, 0) × dt and charge −10 per crash, identically in every cell. This pays the same for each forward metre and replaces band_A’s speed envelope and curvature penalty. Train with a 30 s guard. Evaluate the final weights on the first episode per car with a 90 s guard and `laps_target=1`. Off-track or flip wins a same-step tie with lap completion. Report clean laps and measured body-forward speed for all cars and for clean laps.
+## Observation and training
 
-**Budget.** The cold timing job ran 20 rollouts (122,880 transitions) in 9.34 s of training and 100 s end to end, peaking at 621 MiB sampled GPU use. Freeze 360 rollouts (2,211,840 transitions) per run. At 0.467 s per rollout plus cold overhead, budget 4.3 minutes per run and 0.89 GPU-hours including timing. The full 16-cell grid at three seeds would take about 3.5 GPU-hours. Log sequential background jobs with a 3,450 s batch deadline and a 7,500 MiB VRAM watchdog.
+Every arm caps the commanded speed at 2 m/s and trains a state policy with
+the same actor and critic inputs. Each uses 38 channels, comprising the
+previous pilot's eight motion, local pose, and previous command channels,
+ten signed body-frame x coordinates, ten signed body-frame y coordinates, and
+ten validity flags. Coordinates share a 3 m scale across all arms. The local
+route cursor starts at the scenario's spawn track point. It projects onto a
+contiguous slice up to 0.48 m from its previous station in the direction of
+car motion. A backward 0.05 m chord estimates the local tangent. Both distances
+fit the common local observation. Waypoints ahead use distances spacing through
+count × spacing from the cursor. Pad unused coordinate slots with zeros and
+set their flags to zero after interpolating only the valid distances. Both
+networks have the same shape, normalization configuration, optimizer settings,
+and parameter budget. The observation tests change hidden road, including nearby
+distractors and loop length, in both driving directions at each arm's reach.
+A separate test verifies that interpolation only requests real slots.
 
-**Refutation.** At comparable high measured speeds, high clean completion with both sights and a repeatable sight gap under 10 percentage points would count against a material effect in the tested range. Slowdown, failed low-speed controls, floor or ceiling effects throughout, or wide seed or track variability would leave the threshold unresolved.
+Reuse the prior sight–speed pilot's band_A split (47 training tracks and 12
+unseen evaluation tracks), randomized spawn and direction, 70 ms control
+period, PPO, two 256-unit ReLU layers per network, and seeds 503057950,
+2015481703, and 1717718458. Each run trains 256 cars for 360 rollouts of
+24 steps (2,211,840 transitions), with a 30 s guard. The reward is
+max(body-forward velocity, 0) × control period, with a −10 crash penalty.
+Both phases use the measured steering curve. The earlier pilot also trained
+with it. Its `build_spec` sets the curve before building the training sim,
+and the archived run configs record the same curve for training and evaluation.
+[Earlier design](experiments/sight_speed_DESIGN.md) · [Earlier pilot code](experiments/sight_speed_pilot.py)
+
+## Evaluation and reporting
+
+Use the final checkpoint and the first episode of each of the same 192
+scenarios (12 unseen tracks × 16 cars, scenario seed 20261221). The evaluation
+guard is 90 s with one full lap length required from the spawn. An off-track
+or flipped step takes precedence over a same-step lap finish. Clean-lap rate
+uses all 192 episodes. Actual speed is signed body-forward velocity measured
+by the simulator. Average it over each car's active steps, including the final
+step, then average over cars.
+
+For evaluation only, map each track's centre line onto an even circular
+arclength grid with cells no wider than 0.05 m. At each cell start, compute
+signed circumcircle curvature from centre-line interpolations at the
+station and at ±0.20 m. A tight bend is a contiguous run of the same
+curvature sign with |curvature| strictly above 1/1.5 m⁻¹. Runs can span the
+track seam. Reverse driving swaps left and right. For each control step,
+traverse the cells between the simulator's two localized stations along
+the shorter circular arc. Count each entry as a passage, including a
+spawn inside a bend and a bend crossed entirely between control samples.
+Re-entry starts another passage. Allocate the step's measured speed to
+each crossed cell by its share of arclength traversed, assuming uniform
+motion within the step. For stationary steps, localization jumps greater
+than 1.5 × command cap × control period, and off-track exits, use the
+start-of-step cell. This prevents a terminal position or respawn from
+reassigning the exit. Flips and timeouts still contribute any visits made.
+The left and right rates are off-track exits per attempted passage.
+Actual speed on each side is averaged over the estimated time spent on
+that side, including exit steps. The scorer only observes each car's
+first episode. Different early exits can change which bends contribute,
+and close or crossing track sections can affect simulator localization.
+
+Report each arm at each seed with clean laps and their denominator, actual
+speed, and left and right bend exits, passages, and actual speeds. Also
+report an arm mean with equal weights across seeds and summed counts.
+Retain per-scenario records and the scenario manifest for inspection.
+
+## Decision registered before the full run
+
+Use three rate measures. Maximize clean first-lap rate and minimize left
+and right exits per passage. At a given seed, or on the three-seed means,
+an arm qualifies when it is within **5 percentage points** of the best
+arm on each rate and within **0.15 m/s** of the corresponding best arm
+on that rate's actual-speed measure. Check the overall speed for clean
+laps, left-bend speed for left exits, and right-bend speed for right exits.
+Use all tied best arms for the speed comparisons. Among qualifying arms,
+choose the shortest reach, then the smallest count at that reach. This
+prefers a viable configuration within the camera's 2 m reach.
+
+Report **3 seeds cannot tell** if the smallest qualifying arm differs
+across seeds or from the mean choice, or if any of those four comparisons
+has no qualifying arm. Also report it if any arm-seed has fewer than 30
+passages on either side or if any seed has less than 5% clean laps even
+in its best arm. These rules cover pace mismatch, trade-offs, sparse bend
+exposure, and a failed lap-completion floor. They are exploratory agreement
+criteria. The three training seeds do not support a statistical equivalence
+claim.
+
+A recommendation at 2 m is within the known camera reach and remains a
+candidate for a camera and car test. A recommendation beyond 2 m identifies
+a requirement under the state-policy test that the current camera reach
+cannot supply. That outcome leaves a camera-compatible standard unresolved.
+
+## Execution
+
+Run the 15 GPU cells sequentially, seed first, in the table's arm order.
+Use a 12-minute limit per cell. Freeze input provenance across resumes,
+retain failed attempt logs, and publish each completed cell atomically.
+A rerun reuses published cells and starts unfinished cells from their seed.
+The runner queries the chosen GPU before starting any cell and refuses if
+a reported process uses more than 1 GB of GPU memory or its use is unknown.
+
+The CPU smoke runs all five arms for one rollout each, with four training
+cars on one training track, four evaluation cars on one unseen track, and
+a 2 s evaluation guard. It exercises the runner, training, checkpoint,
+evaluation, and summary without applying the full-run decision rule.
