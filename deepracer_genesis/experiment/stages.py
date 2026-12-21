@@ -545,6 +545,15 @@ class DomainRandomizationCamera(Stage):
             The car's stalls lasted at least 1 s (the drive watchdog cut them
             there), so the upper bound is a choice (see
             docs/reference/calibration.md).
+        car_lens: Nominal real-car fisheye lens remap (ADR 0013): ``True`` for
+            the 2026-12-21 nominal ``(f=510, k1=-0.12, render_scale=1.0)``, a
+            dict with ``f`` (px at 640x480), ``k1`` (<= 0, barrel) and optional
+            ``render_scale`` (>= 1.0, e.g. 1.5), or None (off). Kept by
+            ``strip_dr``.
+        car_lens_f_range: Per-episode ``(lo, hi)`` focal-length range in px at
+            640x480 around ``car_lens`` (e.g. ``(485, 535)``), or None.
+        car_lens_k1_range: Per-episode ``(lo, hi)`` barrel distortion ``k1``
+            range (always <= 0, e.g. ``(-0.15, -0.09)``), or None.
         KIND: Stage category tag (obs_dr_camera).
     """
 
@@ -568,6 +577,9 @@ class DomainRandomizationCamera(Stage):
     pixel_noise: float = 0.0       # gaussian render-path noise (renderer applies)
     camera_jitter: bool | dict = False
     camera_mount_height_m: tuple[float, float] | float | None = None
+    car_lens: bool | dict | None = None
+    car_lens_f_range: tuple[float, float] | None = None
+    car_lens_k1_range: tuple[float, float] | None = None
 
     KIND = "obs_dr_camera"
 
@@ -604,9 +616,39 @@ class DomainRandomizationCamera(Stage):
             jitter["height_m"] = ((float(h), float(h))
                                   if isinstance(h, (int, float))
                                   else tuple(float(v) for v in h))
-        return replace(spec, obs_dr=replace(spec.obs_dr, image_aug=aug,
-                                            camera_jitter=jitter,
-                                            pixel_noise=self.pixel_noise))
+        lens = None
+        if self.car_lens is True:
+            from ..randomization.car_lens import NOMINAL_F_PX, NOMINAL_K1
+            lens = {"f": NOMINAL_F_PX, "k1": NOMINAL_K1, "render_scale": 1.0}
+        elif isinstance(self.car_lens, dict):
+            from ..randomization.car_lens import NOMINAL_F_PX, NOMINAL_K1
+            lens = {
+                "f": NOMINAL_F_PX,
+                "k1": NOMINAL_K1,
+                "render_scale": 1.0,
+                **self.car_lens,
+            }
+        elif self.car_lens not in (None, False):
+            lens = self.car_lens
+        f_range = (
+            tuple(self.car_lens_f_range)
+            if isinstance(self.car_lens_f_range, (list, tuple))
+            else self.car_lens_f_range
+        )
+        k1_range = (
+            tuple(self.car_lens_k1_range)
+            if isinstance(self.car_lens_k1_range, (list, tuple))
+            else self.car_lens_k1_range
+        )
+        return replace(spec, obs_dr=replace(
+            spec.obs_dr,
+            image_aug=aug,
+            camera_jitter=jitter,
+            pixel_noise=self.pixel_noise,
+            car_lens=lens,
+            car_lens_f_range=f_range,
+            car_lens_k1_range=k1_range,
+        ))
 
 
 @dataclass(frozen=True)

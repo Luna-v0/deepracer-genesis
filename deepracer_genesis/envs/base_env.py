@@ -1161,6 +1161,19 @@ class DeepRacerEnv:
                     self.obs_noise_std[env_ids] = n_lo
 
         self.renderer.resample_appearance(env_ids)   # world-color DR (vision only)
+        resample_lens = getattr(self.renderer, "resample_lens", None)
+        if resample_lens is not None:
+            f_vals = (
+                torch.tensor([float(s.dr["car_lens_f"]) for s in scen],
+                             dtype=torch.float32, device=self.device)
+                if scen is not None and "car_lens_f" in scen[0].dr else None
+            )
+            k1_vals = (
+                torch.tensor([float(s.dr["car_lens_k1"]) for s in scen],
+                             dtype=torch.float32, device=self.device)
+                if scen is not None and "car_lens_k1" in scen[0].dr else None
+            )
+            resample_lens(env_ids, f_vals=f_vals, k1_vals=k1_vals)
 
         qpos = torch.zeros(n, 13, device=self.device)
         qpos[:, 0:2] = pos_xy

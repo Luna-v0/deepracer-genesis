@@ -61,6 +61,24 @@ class Builder:
             # per-env FOV DR: each env's view is a crop of the fov render
             cfg["vision"]["camera_fov_range"] = (float(fov_range[0]),
                                                  float(fov_range[1]))
+        if obs_dr.car_lens is not None:
+            scale = float(obs_dr.car_lens.get("render_scale", 1.0))
+            if scale != 1.0:
+                w, h = env.resolution
+                cfg["vision"]["camera_res"] = (round(w * scale), round(h * scale))
+                cfg["vision"]["policy_res"] = (w, h)
+            cfg["vision"]["car_lens"] = {
+                "f": float(obs_dr.car_lens["f"]),
+                "k1": float(obs_dr.car_lens["k1"]),
+            }
+            if obs_dr.car_lens_f_range is not None:
+                cfg["vision"]["car_lens_f_range"] = tuple(
+                    map(float, obs_dr.car_lens_f_range)
+                )
+            if obs_dr.car_lens_k1_range is not None:
+                cfg["vision"]["car_lens_k1_range"] = tuple(
+                    map(float, obs_dr.car_lens_k1_range)
+                )
         cfg["vision"]["frame_stack"] = env.frame_stack
         # the exporter writes these same caps into model_card/model_metadata
         cfg["action"].update(action_caps(env))

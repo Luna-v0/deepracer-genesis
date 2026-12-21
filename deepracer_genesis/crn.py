@@ -21,6 +21,12 @@ START_STOP_KNOBS = (
     "throttle_start_delay_s",
 )
 
+#: Per-episode car-lens DR knobs (ADR 0013).
+CAR_LENS_KNOBS = (
+    "car_lens_f_range",
+    "car_lens_k1_range",
+)
+
 #: Bumped whenever the draw order or schema changes; v1 mixed tracks with baked
 #: tile offsets and no per-env slot, so v2 refuses v1 files cleanly.
 SCHEMA_VERSION = 2
@@ -277,6 +283,7 @@ def _draws(
     throttle_mps_range: tuple | None = None,
     throttle_deadband_range: tuple | None = None,
     start_stop: dict | None = None,
+    car_lens_dr: dict | None = None,
 ) -> dict:
     """Draw one ``(track, env_slot, episode)`` tuple's spawn and DR values."""
     g = np.random.Generator(
@@ -340,6 +347,16 @@ def _draws(
             if name in start_stop:
                 lo, hi = start_stop[name]
                 dr[name] = float(lo + (hi - lo) * u3[i])
+    if car_lens_dr:
+        # a fourth block, drawn only when a car-lens range is set, so every
+        # older bank keeps its draws (ADR 0013)
+        u4 = g.random(2)
+        if "f" in car_lens_dr:
+            f0, f1 = car_lens_dr["f"]
+            dr["car_lens_f"] = float(f0 + (f1 - f0) * u4[0])
+        if "k1" in car_lens_dr:
+            k0, k1 = car_lens_dr["k1"]
+            dr["car_lens_k1"] = float(k0 + (k1 - k0) * u4[1])
     return {
         "wp_frac": wp_frac,
         "lateral_m": lat,
@@ -401,6 +418,23 @@ def _throttle_range_cfg(env_cfg: dict, key: str) -> tuple[float, float] | None:
     return (float(raw[0]), float(raw[1])) if raw is not None else None
 
 
+def _car_lens_dr_cfg(env_cfg: dict) -> dict | None:
+    """Extract active per-episode car-lens DR ranges from ``env_cfg``, or None."""
+    vis = env_cfg.get("vision") or {}
+    if not vis.get("car_lens"):
+        return None
+    f_rng = vis.get("car_lens_f_range")
+    k1_rng = vis.get("car_lens_k1_range")
+    if f_rng is None and k1_rng is None:
+        return None
+    out: dict[str, list[float]] = {}
+    if f_rng is not None:
+        out["f"] = [float(f_rng[0]), float(f_rng[1])]
+    if k1_rng is not None:
+        out["k1"] = [float(k1_rng[0]), float(k1_rng[1])]
+    return out
+
+
 def _latency_range(env_cfg: dict) -> tuple[float, float] | None:
     """Return the active per-episode latency range in ms, or None."""
     dr = env_cfg.get("action_dr", {}) or {}
@@ -453,6 +487,9 @@ def _resolve_from_sig(
     db = env_sig.get("throttle_deadband_range")
     db_range = tuple(db) if db is not None else None
     start_stop = {k: tuple(v) for k, v in (env_sig.get("start_stop") or {}).items()}
+    car_lens_dr = {
+        k: tuple(v) for k, v in (env_sig.get("car_lens_dr") or {}).items()
+    }
 
     d = _draws(
         seed,
@@ -471,6 +508,7 @@ def _resolve_from_sig(
         throttle_mps_range=mps_range,
         throttle_deadband_range=db_range,
         start_stop=start_stop or None,
+        car_lens_dr=car_lens_dr or None,
     )
     n_wps = int(track_geom.n_wps_v[ti])
     wp = min(int(d["wp_frac"] * n_wps), n_wps - 1)
@@ -530,6 +568,7 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
         k: list(r) for k in START_STOP_KNOBS
         if (r := _throttle_range_cfg(cfg, k)) is not None
     }
+    car_lens_dr = _car_lens_dr_cfg(cfg)
     env_sig: dict = {
         "spawn": {
             k: spawn[k]
@@ -555,6 +594,8 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
         env_sig["throttle_deadband_range"] = list(db_range)
     if start_stop:
         env_sig["start_stop"] = start_stop
+    if car_lens_dr:
+        env_sig["car_lens_dr"] = car_lens_dr
 
     variant_idx = getattr(env.track, "variant_idx", None)
     if variant_idx is not None:

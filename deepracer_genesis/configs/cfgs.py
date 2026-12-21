@@ -115,6 +115,11 @@ def get_env_cfg(vision: bool = False, track: str | list[str] = "reinvent_base",
             # emulated by a centre crop-zoom of the frame rendered at camera_fov
             # (randomization.visual.apply_fov_zoom); None = every env at camera_fov
             "camera_fov_range": None,
+            # real-car fisheye lens remap (ADR 0013): {"f": px@640x480, "k1": <=0}
+            # plus optional per-episode ranges; None = plain pinhole render
+            "car_lens": None,
+            "car_lens_f_range": None,
+            "car_lens_k1_range": None,
             "policy_res": None,         # downscale target for the policy (None = camera_res)
             "frame_stack": 4,           # frames stacked along channels (1 = single frame);
                                         # 4 is the contract default: ego-velocity is

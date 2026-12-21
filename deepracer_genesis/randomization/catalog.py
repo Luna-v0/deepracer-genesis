@@ -218,6 +218,18 @@ CATALOG: list[Knob] = [
          "of the frame rendered at EnvSpec.fov, so hi must not exceed fov",
          wide=(38.0, 52.0), target=("obs_dr.camera_jitter", "fov_deg"),
          modalities=_CAMERA, group="observation"),
+    Knob("car_lens_f_range", FloatRange(485.0, 535.0), "visual",
+         "vision.car_lens_f_range", ("camera",),
+         "per-episode car-lens focal-length range in px at 640x480 (nominal "
+         "510); needs car_lens set; None = off",
+         wide=(485.0, 535.0), target=("obs_dr", "car_lens_f_range"),
+         requires=("car_lens",), modalities=_CAMERA, group="observation"),
+    Knob("car_lens_k1_range", FloatRange(-0.15, -0.09), "visual",
+         "vision.car_lens_k1_range", ("camera",),
+         "per-episode car-lens barrel distortion k1 range (always <= 0, "
+         "nominal -0.12); needs car_lens set; None = off",
+         wide=(-0.15, -0.09), target=("obs_dr", "car_lens_k1_range"),
+         requires=("car_lens",), modalities=_CAMERA, group="observation"),
     Knob("pixel_noise", FloatRange(0.0, 0.05), "visual", "vision.pixel_noise",
          ("camera",), "gaussian pixel noise scale",
          wide=0.02, target=("obs_dr", "pixel_noise"),

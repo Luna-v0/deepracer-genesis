@@ -143,9 +143,12 @@ def strip_dr(spec: ExperimentSpec,
     keep = tuple(spec.eval.keep_dr if keep is None else keep)
     env = (replace(spec.env, obs_noise=None, random_direction=False)
            if spec.env is not None else None)
-    # the steering response is the car itself, not randomisation, so it stays
+    # the steering response and the car's nominal lens are the car itself,
+    # not randomisation, so they stay
+    lens = getattr(spec.obs_dr, "car_lens", None)
+    car_obs = ObsDRSpec(car_lens=dict(lens) if lens else None)
     car = ActionDRSpec(steer_curve=getattr(spec.action_dr, "steer_curve", None))
-    nominal = replace(spec, env=env, obs_dr=ObsDRSpec(), action_dr=car)
+    nominal = replace(spec, env=env, obs_dr=car_obs, action_dr=car)
     if not keep:
         return nominal
     from ..randomization.catalog import BY_NAME
@@ -241,6 +244,10 @@ def active_knobs(spec: ExperimentSpec) -> list[tuple]:
              "multiplier": BY_NAME["env_map_multiplier"]}, "obs_dr.env_map")
     if spec.obs_dr.pixel_noise:
         active.append((BY_NAME["pixel_noise"], spec.obs_dr.pixel_noise))
+    if spec.obs_dr.car_lens_f_range is not None:
+        active.append((BY_NAME["car_lens_f_range"], spec.obs_dr.car_lens_f_range))
+    if spec.obs_dr.car_lens_k1_range is not None:
+        active.append((BY_NAME["car_lens_k1_range"], spec.obs_dr.car_lens_k1_range))
     if spec.env is not None and _obs_noise_active(spec.env.obs_noise):
         active.append((BY_NAME["obs_noise"], spec.env.obs_noise))
     if spec.env is not None and _direction_active(spec.env.random_direction):
@@ -421,6 +428,11 @@ HASH_EXEMPT_ENV_WHEN_NONE = ("crash_penalty", "episode_length_s", "max_laps",
                              "laps_target", "v_floor",
                              "control_dt_s", "frame_interval_s",
                              "camera_tilt_deg", "look", "obs_noise")
+#: ``ObsDRSpec`` fields added after launch: absent from ``id()`` while None, so
+#: pre-existing hashes and run dirs stay valid (ADR 0013)
+HASH_EXEMPT_OBS_DR_WHEN_NONE = (
+    "car_lens", "car_lens_f_range", "car_lens_k1_range",
+)
 #: ``ActionDRSpec`` timing fields: absent from ``id()`` while unset (falsy)
 HASH_EXEMPT_ACTION_DR_WHEN_UNSET = (
     "latency_ms", "latency_jitter_ms", "decision_drop",
@@ -623,6 +635,12 @@ class ObsDRSpec:
     # Part P.1: per-env Nyx sky DR ({"tint": (lo,hi), "multiplier": (lo,hi)}),
     # baked at scene.build() -> per-env-fixed (per run), not per-episode.
     env_map: dict = field(default_factory=dict)
+    # Real-car fisheye lens remap (ADR 0013): nominal lens dict
+    # {"f": px@640x480, "k1": <=0, "render_scale": >=1.0} (kept by strip_dr)
+    # and optional per-episode ranges around it (stripped by strip_dr).
+    car_lens: dict | None = None
+    car_lens_f_range: tuple[float, float] | None = None
+    car_lens_k1_range: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -1024,6 +1042,11 @@ class ExperimentSpec:
             for late in HASH_EXEMPT_ACTION_DR_WHEN_UNSET:
                 if not action_p.get(late):
                     action_p.pop(late, None)
+        obs_p = payload.get("obs_dr")
+        if obs_p:
+            for late in HASH_EXEMPT_OBS_DR_WHEN_NONE:
+                if obs_p.get(late) is None:
+                    obs_p.pop(late, None)
         control_p = payload.get("control")
         if control_p is not None:
             if not control_p.get("observe_state"):
@@ -1425,9 +1448,13 @@ class ExperimentSpec:
                 "track meshes load into every env (render + memory scale ~K); "
                 "benchmark aggregate steps/sec before scaling the track count"
                 % len(env.tracks), stacklevel=2)
-        if (obs_dr.image_aug or obs_dr.camera_jitter or obs_dr.pixel_noise) \
+        if (obs_dr.image_aug or obs_dr.camera_jitter or obs_dr.pixel_noise
+                or obs_dr.car_lens is not None
+                or obs_dr.car_lens_f_range is not None
+                or obs_dr.car_lens_k1_range is not None) \
                 and env.modality != "camera":
             raise SpecError("DomainRandomizationCamera requires a camera env")
+        self._validate_car_lens()
         fov_range = obs_dr.camera_jitter.get("fov_deg")
         if fov_range is not None:
             lo, hi = _range_pair(
@@ -1448,6 +1475,107 @@ class ExperimentSpec:
                 raise SpecError(
                     "camera_jitter['height_m'] must satisfy lo <= hi; "
                     f"got {height_range!r}")
+
+    def _validate_car_lens(self) -> None:
+        """Check the car-lens remap, mutual exclusions, and render FOV coverage.
+
+        Raises:
+            SpecError: If ranges lack ``car_lens``, parameters are invalid or
+                pincushion (``k1 > 0``), crop zoom or zero-mean distortion is
+                also set, or ``env.fov`` is too narrow to cover the frame.
+        """
+        env, obs_dr = self.env, self.obs_dr
+        lens = obs_dr.car_lens
+        has_lens_dr = (
+            obs_dr.car_lens_f_range is not None
+            or obs_dr.car_lens_k1_range is not None
+        )
+        if has_lens_dr and lens is None:
+            raise SpecError(
+                "car_lens_f_range / car_lens_k1_range need car_lens set"
+            )
+        if lens is None:
+            return
+        if not isinstance(lens, dict):
+            raise SpecError(f"car_lens must be a dict or None; got {lens!r}")
+        unknown = sorted(set(lens) - {"f", "k1", "render_scale"})
+        if unknown:
+            raise SpecError(
+                f"car_lens has unknown key(s) {unknown}; "
+                "allowed: ['f', 'k1', 'render_scale']"
+            )
+        if "f" not in lens or "k1" not in lens:
+            raise SpecError(f"car_lens must specify 'f' and 'k1'; got {lens!r}")
+        f_nom, k1_nom = lens["f"], lens["k1"]
+        scale = lens.get("render_scale", 1.0)
+        if (isinstance(f_nom, bool) or not isinstance(f_nom, (int, float))
+                or not math.isfinite(f_nom) or f_nom <= 0.0):
+            raise SpecError(f"car_lens['f'] must be finite and > 0; got {f_nom!r}")
+        if (isinstance(k1_nom, bool) or not isinstance(k1_nom, (int, float))
+                or not math.isfinite(k1_nom) or k1_nom > 0.0):
+            raise SpecError(
+                f"car_lens['k1'] must be finite and <= 0 (always barrel); got {k1_nom!r}"
+            )
+        if (isinstance(scale, bool) or not isinstance(scale, (int, float))
+                or not math.isfinite(scale) or scale < 1.0):
+            raise SpecError(
+                f"car_lens['render_scale'] must be finite and >= 1.0; got {scale!r}"
+            )
+        # Mutual exclusions: car_lens replaces crop zoom and old zero-mean distortion
+        if obs_dr.camera_jitter.get("fov_deg") is not None:
+            raise SpecError(
+                "car_lens replaces camera_jitter['fov_deg'] (crop zoom); "
+                "set one or the other, not both"
+            )
+        if obs_dr.image_aug.get("crop"):
+            raise SpecError(
+                "car_lens replaces image_aug['crop'] (crop zoom); "
+                "set one or the other, not both"
+            )
+        if obs_dr.image_aug.get("distortion"):
+            raise SpecError(
+                "car_lens replaces image_aug['distortion'] (zero-mean distortion); "
+                "set one or the other, not both"
+            )
+        f_min = float(f_nom)
+        if obs_dr.car_lens_f_range is not None:
+            f_lo, f_hi = _range_pair(
+                obs_dr.car_lens_f_range,
+                "car_lens_f_range must be a (lo, hi) range in px at 640x480",
+            )
+            if not (math.isfinite(f_lo) and math.isfinite(f_hi)) or f_lo <= 0.0 or f_hi < f_lo:
+                raise SpecError(
+                    "car_lens_f_range must satisfy 0 < lo <= hi; "
+                    f"got {obs_dr.car_lens_f_range!r}"
+                )
+            f_min = min(f_min, f_lo)
+        k1_min = float(k1_nom)
+        if obs_dr.car_lens_k1_range is not None:
+            k1_lo, k1_hi = _range_pair(
+                obs_dr.car_lens_k1_range,
+                "car_lens_k1_range must be a (lo, hi) barrel range (<= 0)",
+            )
+            if (not (math.isfinite(k1_lo) and math.isfinite(k1_hi))
+                    or k1_hi < k1_lo or k1_hi > 0.0):
+                raise SpecError(
+                    "car_lens_k1_range must satisfy lo <= hi <= 0 (always barrel); "
+                    f"got {obs_dr.car_lens_k1_range!r}"
+                )
+            k1_min = min(k1_min, k1_lo)
+
+        from ..randomization.car_lens import min_render_fov_deg
+
+        w, h = env.resolution
+        try:
+            req_fov = min_render_fov_deg(f_min, k1_min, aspect=float(w) / float(h))
+        except ValueError as exc:
+            raise SpecError(str(exc)) from None
+        if float(env.fov) < req_fov:
+            raise SpecError(
+                f"car_lens (f_min={f_min:.1f} px, k1_min={k1_min:.3f}) needs "
+                f"render fov >= {req_fov:.2f} deg at resolution {w}x{h}; "
+                f"got fov={env.fov}"
+            )
 
     def _validate_control(self) -> None:
         """Check the optional output-controller config.

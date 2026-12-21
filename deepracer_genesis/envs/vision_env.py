@@ -31,8 +31,9 @@ class VisionDeepRacerEnv(DeepRacerEnv):
                 the number of frames stacked along the channel axis.
         """
         w, h = env_cfg["vision"]["camera_res"]
-        self.image_buf = torch.zeros(self.num_envs, 3, h, w, device=self.device)
-        # policy may train below render resolution (demo videos); render() sets both
+        pw, ph = env_cfg["vision"].get("policy_res") or (w, h)
+        self.image_buf = torch.zeros(self.num_envs, 3, ph, pw, device=self.device)
+        # policy may train below render resolution (demo videos / 1.5x car_lens)
         self.obs_image_buf = self.image_buf
         # Frame stacking (deployment contract, mirrored by the car node):
         # k frames along channels, OLDEST FIRST (newest = last 3 channels);
@@ -44,14 +45,14 @@ class VisionDeepRacerEnv(DeepRacerEnv):
         self._ring = None
         if self._frame_stack > 1:
             self._stack_buf = torch.zeros(
-                self.num_envs, 3 * self._frame_stack, h, w, device=self.device)
+                self.num_envs, 3 * self._frame_stack, ph, pw, device=self.device)
             self._stack_prime = torch.ones(self.num_envs, dtype=torch.bool,
                                            device=self.device)
             if self.frame_stride > 1:
                 # ADR 0005: the stack holds every stride-th frame, so a ring
                 # of (k-1)*stride+1 frames backs it; stride 1 needs no ring.
                 depth = (self._frame_stack - 1) * self.frame_stride + 1
-                self._ring = torch.zeros(self.num_envs, depth, 3, h, w,
+                self._ring = torch.zeros(self.num_envs, depth, 3, ph, pw,
                                          device=self.device)
         else:
             self._stack_buf = None

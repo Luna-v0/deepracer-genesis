@@ -98,9 +98,21 @@ class CarMeasurements:
             zero-mean knob.
         distortion_zero_mean_k: Library knob: zero-mean per-frame draw
             k ~ U(−d, +d).
-        fisheye_f_px: Fisheye-fit focal length (px) at ``image_hw``.
-        fisheye_k1: Fisheye radial coefficient k1 (normalised coordinates).
-        fisheye_k2: Fisheye radial coefficient k2 (normalised coordinates).
+        fisheye_f_px: Fisheye-fit focal length (px) at ``image_hw`` (October).
+        fisheye_k1: Fisheye radial coefficient k1 (normalised coordinates, October).
+        fisheye_k2: Fisheye radial coefficient k2 (normalised coordinates, October).
+        refit_fisheye_f_px: 2026-12-21 camera-refit focal length (px) at
+            ``image_hw``; not wired into ``calibrated()`` until a checkerboard
+            settles the October tape/height discrepancy.
+        refit_fisheye_k1: 2026-12-21 camera-refit radial coefficient k1.
+        refit_fisheye_k2: 2026-12-21 camera-refit radial coefficient k2 (0).
+        refit_hfov_deg: 2026-12-21 edge-to-edge horizontal FOV (deg).
+        refit_vfov_edge_deg: 2026-12-21 edge-to-edge vertical FOV (deg).
+        refit_vfov_centre_deg: 2026-12-21 centre-equivalent vertical FOV (deg).
+        refit_fisheye_f_range_px: Proposed per-episode focal-length DR range
+            ``(lo, hi)`` in px at ``image_hw`` (ADR 0013).
+        refit_fisheye_k1_range: Proposed per-episode barrel k1 DR range
+            ``(lo, hi)``, always <= 0 (ADR 0013).
         image_hw: Real onboard frame size (H, W) in px.
         control_dt_s: Policy decision period (s).
         frame_interval_s: Spacing of the stacked frames (s).
@@ -169,6 +181,16 @@ class CarMeasurements:
     fisheye_f_px: float = 600.0
     fisheye_k1: float = -0.157
     fisheye_k2: float = -0.058
+    # 2026-12-21 camera refit (640x480; October defaults above stay active
+    # until a checkerboard settles the tape/height discrepancy; ADR 0013)
+    refit_fisheye_f_px: float = 510.0
+    refit_fisheye_k1: float = -0.12
+    refit_fisheye_k2: float = 0.0
+    refit_hfov_deg: float = 76.0
+    refit_vfov_edge_deg: float = 55.5
+    refit_vfov_centre_deg: float = 50.4
+    refit_fisheye_f_range_px: tuple[float, float] = (485.0, 535.0)
+    refit_fisheye_k1_range: tuple[float, float] = (-0.15, -0.09)
     image_hw: tuple[int, int] = (480, 640)
     # Timing
     control_dt_s: float = 0.11
@@ -296,6 +318,55 @@ class CarMeasurements:
             "measured", "2026-10-16",
             "Radial coefficient of the same fisheye fit.",
             f"{_CALIBRATION_DOC}#vertical-fov"),
+        "refit_fisheye_f_px": Provenance(
+            "measured", "2026-12-21",
+            "Refit across 3 tape-free pose photos (499 px), printed mat "
+            "(501 px), range scene (484-526 px) and tape-free October frames "
+            "(508-524 px) in r = f*(t + k1*t^3) at 640x480; October 600 px "
+            "stays default until a checkerboard settles the tape/height input.",
+            "reports/2026-12-21_camera_refit/REPORT.md",
+            uncertainty=15.0),
+        "refit_fisheye_k1": Provenance(
+            "measured", "2026-12-21",
+            "Cubic radial coefficient k1 in r = f*(t + k1*t^3) from the same "
+            "2026-12-21 refit (always barrel).",
+            "reports/2026-12-21_camera_refit/REPORT.md",
+            uncertainty=0.02),
+        "refit_fisheye_k2": Provenance(
+            "measured", "2026-12-21",
+            "Fifth-order radial term fixed to 0 in the 2026-12-21 refit "
+            "(one-parameter barrel distortion fits to 0.3 px on pose photos).",
+            "reports/2026-12-21_camera_refit/REPORT.md"),
+        "refit_hfov_deg": Provenance(
+            "derived", "2026-12-21",
+            "Edge-to-edge horizontal FOV of the 2026-12-21 refit lens "
+            "(f=510 px, k1=-0.12 at 640x480).",
+            "reports/2026-12-21_camera_refit/REPORT.md",
+            uncertainty=2.0),
+        "refit_vfov_edge_deg": Provenance(
+            "derived", "2026-12-21",
+            "Edge-to-edge vertical FOV of the 2026-12-21 refit lens "
+            "(f=510 px, k1=-0.12 at 640x480).",
+            "reports/2026-12-21_camera_refit/REPORT.md",
+            uncertainty=1.5),
+        "refit_vfov_centre_deg": Provenance(
+            "derived", "2026-12-21",
+            "Centre-equivalent pinhole vertical FOV 2*atan(240/510) of the "
+            "2026-12-21 refit lens.",
+            "reports/2026-12-21_camera_refit/REPORT.md",
+            uncertainty=1.3),
+        "refit_fisheye_f_range_px": Provenance(
+            "choice", "2026-12-21",
+            "Recommended per-episode focal-length randomisation range "
+            "(510 +/- 25 px, covering ~1.7 s.d., H 73-80 deg, V 53-58 deg).",
+            "reports/2026-12-21_camera_refit/REPORT.md; "
+            "docs/decisions/0013-car-lens.md"),
+        "refit_fisheye_k1_range": Provenance(
+            "choice", "2026-12-21",
+            "Recommended per-episode barrel distortion k1 range (-0.15 to "
+            "-0.09, always barrel).",
+            "reports/2026-12-21_camera_refit/REPORT.md; "
+            "docs/decisions/0013-car-lens.md"),
         "image_hw": Provenance(
             "measured", "2026-10-16",
             "Real onboard frame size (H, W) the intrinsics were fit at.",

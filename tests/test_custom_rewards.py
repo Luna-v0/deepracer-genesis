@@ -12,6 +12,7 @@ from deepracer_genesis.envs import mdp
 from deepracer_genesis.experiment.spec import (
     HASH_EXEMPT_ACTION_DR_WHEN_UNSET,
     HASH_EXEMPT_ENV_WHEN_NONE,
+    HASH_EXEMPT_OBS_DR_WHEN_NONE,
     AlgorithmSpec,
     EnvSpec,
     ExperimentSpec,
@@ -160,6 +161,9 @@ def test_empty_reward_params_keep_pre_p12_content_hashes():
     for late in HASH_EXEMPT_ACTION_DR_WHEN_UNSET:
         if not payload["action_dr"].get(late):
             payload["action_dr"].pop(late, None)
+    for late in HASH_EXEMPT_OBS_DR_WHEN_NONE:
+        if payload["obs_dr"].get(late) is None:
+            payload["obs_dr"].pop(late, None)
     for key in ("telemetry_envs", "keep_checkpoints", "best_metric"):
         payload["eval"].pop(key)                     # ADR 0004: output-only
     payload["eval"]["charts"] = True    # canonicalised: output-only, not identity

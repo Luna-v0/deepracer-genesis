@@ -85,6 +85,9 @@ class VisionConfig(TypedDict):
     camera_fov: float
     camera_pitch_deg: float
     camera_fov_range: tuple | None   # per-env vertical FOV DR (lo, hi) deg, or None
+    car_lens: dict | None            # nominal car lens {"f": px, "k1": <=0}, or None
+    car_lens_f_range: tuple | None   # per-episode focal-length range (lo, hi) px
+    car_lens_k1_range: tuple | None  # per-episode barrel k1 range (lo, hi) <= 0
     policy_res: tuple | None
     frame_stack: int
     frame_stride: int      # control steps between stacked frames (1 = consecutive)

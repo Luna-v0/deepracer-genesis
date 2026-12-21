@@ -126,6 +126,9 @@ def _wrap(k: Knob) -> EditorKnob:
         if k.name.startswith("camera_"):    # mount jitter and the FOV range
             return EditorKnob(schedule="per_run", liveness="reroll",
                               kind="mount", **common)
+        if k.name.startswith("car_lens_"):  # per-episode car-lens f/k1 ranges
+            return EditorKnob(schedule="per_episode", liveness="reroll",
+                              kind="mount", **common)
         if k.name.startswith("env_map"):
             return EditorKnob(schedule="per_run", liveness="rebuild",
                               kind="env_map", **common)

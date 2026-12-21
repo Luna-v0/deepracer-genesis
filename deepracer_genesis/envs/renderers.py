@@ -16,6 +16,12 @@ import torch
 
 # Visual DR *definitions* live in randomization/visual.py; the renderer is the
 # application site that imports and calls them (Part L).
+from ..randomization.car_lens import (
+    apply_car_lens,
+    build_lens_grid,
+    min_render_fov_deg,
+    work_hw_for,
+)
 from ..randomization.visual import (
     add_pixel_noise,
     apply_fov_zoom,
@@ -250,6 +256,15 @@ class Renderer:
                 (typically the envs resetting this step).
         """
 
+    def resample_lens(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        f_vals: torch.Tensor | None = None,
+        k1_vals: torch.Tensor | None = None,
+    ) -> None:
+        """Redraw per-episode car-lens parameters for the given envs (no-op base)."""
+
     def randomize_mount(self, env: DeepRacerEnv, env_ids: torch.Tensor) -> None:
         """Jitter the camera mount per episode for the given envs.
 
@@ -334,6 +349,9 @@ class _CameraRenderer(Renderer):
         fov_deg: Per-env vertical FOV in degrees under FOV DR, else None.
     """
 
+    #: Nominal lens dict (ADR 0013); None = the plain pinhole path.
+    _car_lens: dict | None = None
+
     has_camera = True
 
     def finalize(self, env: DeepRacerEnv, vision_cfg: dict) -> None:
@@ -372,6 +390,67 @@ class _CameraRenderer(Renderer):
         self._fov_gen = None
         if vision_cfg.get("camera_fov_range"):
             self.randomize_fov(env, torch.arange(env.num_envs, device=env.device))
+
+        # real-car fisheye lens remap (ADR 0013): None = plain pinhole path
+        self._car_lens = vision_cfg.get("car_lens")
+        self._lens_f: torch.Tensor | None = None
+        self._lens_k1: torch.Tensor | None = None
+        self._lens_grid: torch.Tensor | None = None
+        self._lens_f_range: tuple[float, float] | None = None
+        self._lens_k1_range: tuple[float, float] | None = None
+        self._lens_gen: torch.Generator | None = None
+        if self._car_lens is not None:
+            if vision_cfg.get("camera_fov_range"):
+                raise ValueError(
+                    "car_lens cannot be combined with camera_fov_range (crop zoom)"
+                )
+            aug = getattr(env, "image_aug", None) or {}
+            if aug.get("crop") or aug.get("distortion"):
+                raise ValueError(
+                    "car_lens cannot be combined with image_aug crop or distortion"
+                )
+            f_nom = float(self._car_lens["f"])
+            k1_nom = float(self._car_lens["k1"])
+            if f_nom <= 0.0 or k1_nom > 0.0:
+                raise ValueError(
+                    f"car_lens requires f > 0 and k1 <= 0; got f={f_nom}, k1={k1_nom}"
+                )
+            self._lens_nom_f = f_nom
+            self._lens_nom_k1 = k1_nom
+            raw_f = vision_cfg.get("car_lens_f_range")
+            raw_k1 = vision_cfg.get("car_lens_k1_range")
+            self._lens_f_range = (
+                (float(raw_f[0]), float(raw_f[1])) if raw_f is not None else None
+            )
+            self._lens_k1_range = (
+                (float(raw_k1[0]), float(raw_k1[1])) if raw_k1 is not None else None
+            )
+            f_min = min(f_nom, self._lens_f_range[0]) if self._lens_f_range else f_nom
+            k1_min = min(k1_nom, self._lens_k1_range[0]) if self._lens_k1_range else k1_nom
+            cw, ch = self._camera_res
+            pw, ph = self.policy_res
+            req_fov = min_render_fov_deg(f_min, k1_min, aspect=float(pw) / float(ph))
+            if self._render_fov < req_fov:
+                raise ValueError(
+                    f"car_lens (f_min={f_min:.1f}, k1_min={k1_min:.3f}) needs "
+                    f"camera_fov >= {req_fov:.2f} deg; got {self._render_fov}"
+                )
+            n = env.num_envs
+            self._lens_f = torch.full((n,), f_nom, device=env.device)
+            self._lens_k1 = torch.full((n,), k1_nom, device=env.device)
+            if self._lens_f_range is None and self._lens_k1_range is None:
+                # fixed lens: precompute ONE shared grid for the whole run
+                self._lens_grid = build_lens_grid(
+                    (ch, cw), (ph, pw), self._render_fov, f_nom, k1_nom,
+                    device=env.device, dtype=torch.float32,
+                )
+            else:
+                work_h, work_w = work_hw_for((ch, cw), (ph, pw))
+                nom_grid = build_lens_grid(
+                    (ch, cw), (ph, pw), self._render_fov, f_nom, k1_nom,
+                    device=env.device, dtype=torch.float32,
+                )
+                self._lens_grid = nom_grid.expand(n, work_h, work_w, 2).clone()
 
     def randomize_fov(self, env: DeepRacerEnv, env_ids: torch.Tensor,
                       generator: torch.Generator | None = None) -> None:
@@ -505,6 +584,7 @@ class _CameraRenderer(Renderer):
         if seed is None:
             self._world_color_gen = None
             self._pixel_noise_gen = None
+            self._lens_gen = None
             return
         from ..crn import eval_stream_seed
 
@@ -514,6 +594,9 @@ class _CameraRenderer(Renderer):
         )
         self._pixel_noise_gen = torch.Generator(device=dev).manual_seed(
             eval_stream_seed(seed, "pixel_noise")
+        )
+        self._lens_gen = torch.Generator(device=dev).manual_seed(
+            eval_stream_seed(seed, "car_lens")
         )
 
     def render(self, env: DeepRacerEnv) -> tuple[torch.Tensor, torch.Tensor]:
@@ -539,6 +622,22 @@ class _CameraRenderer(Renderer):
             imgf = ((imgf.view(n, h * w, c) @ self.color_mat.transpose(1, 2)
                      + self.color_bias).clamp_(0.0, 1.0).view(n, h, w, c))
         img = imgf.permute(0, 3, 1, 2)
+        if self._car_lens is not None:
+            pw, ph = self.policy_res
+            img = apply_car_lens(
+                img,
+                self._render_fov,
+                self._lens_f,
+                self._lens_k1,
+                out_hw=(ph, pw),
+                grid=self._lens_grid,
+            )
+            img = add_pixel_noise(
+                img,
+                self._pixel_noise,
+                generator=getattr(self, "_pixel_noise_gen", None),
+            )
+            return img, img
         if self._zoom is not None:
             # per-env FOV DR: the narrower pinhole view is the centre crop
             img = apply_fov_zoom(img, self._zoom)
@@ -573,6 +672,54 @@ class _CameraRenderer(Renderer):
         )
         self.color_mat[env_ids] = mat
         self.color_bias[env_ids] = bias
+
+    def resample_lens(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        f_vals: torch.Tensor | None = None,
+        k1_vals: torch.Tensor | None = None,
+    ) -> None:
+        """Redraw per-episode car-lens parameters and update only ``env_ids`` rows.
+
+        Args:
+            env_ids: Indices of the envs resetting this step.
+            f_vals: Optional CRN-supplied focal lengths for ``env_ids``.
+            k1_vals: Optional CRN-supplied ``k1`` values for ``env_ids``.
+        """
+        if self._car_lens is None or (
+            self._lens_f_range is None and self._lens_k1_range is None
+        ):
+            return
+        m = len(env_ids)
+        if m == 0:
+            return
+        dev = self._device
+        gen = getattr(self, "_lens_gen", None)
+        kw = {"device": dev} if gen is None else {"device": dev, "generator": gen}
+        if f_vals is not None:
+            f_new = f_vals.to(device=dev, dtype=torch.float32)
+        elif self._lens_f_range is not None:
+            lo, hi = self._lens_f_range
+            f_new = lo + (hi - lo) * torch.rand(m, **kw)
+        else:
+            f_new = torch.full((m,), self._lens_nom_f, device=dev)
+        if k1_vals is not None:
+            k1_new = k1_vals.to(device=dev, dtype=torch.float32)
+        elif self._lens_k1_range is not None:
+            lo, hi = self._lens_k1_range
+            k1_new = lo + (hi - lo) * torch.rand(m, **kw)
+        else:
+            k1_new = torch.full((m,), self._lens_nom_k1, device=dev)
+
+        self._lens_f[env_ids] = f_new
+        self._lens_k1[env_ids] = k1_new
+        cw, ch = self._camera_res
+        pw, ph = self.policy_res
+        self._lens_grid[env_ids] = build_lens_grid(
+            (ch, cw), (ph, pw), self._render_fov, f_new, k1_new,
+            device=dev, dtype=torch.float32,
+        )
 
 
 class MadronaRenderer(_CameraRenderer):

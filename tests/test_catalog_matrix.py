@@ -94,9 +94,12 @@ def test_image_leaves_match_camera_stage_fields():
     excluded from the field side.
     """
     fields = {f.name for f in dataclasses.fields(DomainRandomizationCamera)}
-    # pixel_noise/camera_jitter/camera_mount_height_m ride the same stage but
-    # land in other cfg locations (vision.pixel_noise, rand.camera_*)
-    fields -= {"pixel_noise", "camera_jitter", "camera_mount_height_m"}
+    # pixel_noise/camera_jitter/camera_mount_height_m/car_lens* ride the same
+    # stage but land in other cfg locations (vision.*, rand.camera_*)
+    fields -= {
+        "pixel_noise", "camera_jitter", "camera_mount_height_m",
+        "car_lens", "car_lens_f_range", "car_lens_k1_range",
+    }
     # background/background_dir ride the studies-side BackgroundDR stage
     # (KIND obs_dr_background), not DomainRandomizationCamera
     leaves = _leaves("obs_dr.image_aug.") - {"background", "background_dir"}
