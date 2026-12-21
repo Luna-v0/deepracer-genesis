@@ -1130,7 +1130,7 @@ def view(zoo_or_names, *, screenshot: str | None = None,
     no CLI (see ``examples/zoos.py``).
 
     Args:
-        zoo_or_names: The :class:`Zoo` manifest (or compiled names).
+        zoo_or_names (Any): The :class:`Zoo` manifest (or compiled names).
         screenshot: Render one top-down overview PNG instead of the viewer.
         seconds: Auto-close the viewer after this long (None = Ctrl+C).
         force: Rebake assets that already exist.
@@ -1154,7 +1154,7 @@ def watch(zoo_or_names, *, num_envs: int = 12, gui: bool = True,
     executed directly — no CLI (see ``examples/zoos.py``).
 
     Args:
-        zoo_or_names: The :class:`Zoo` manifest (or compiled names).
+        zoo_or_names (Any): The :class:`Zoo` manifest (or compiled names).
         num_envs: Parallel cars, balanced across the tiles.
         gui: Open the interactive viewer window (needs a display).
         steps: Stop after this many control steps (None = until Ctrl+C).

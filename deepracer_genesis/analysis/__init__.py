@@ -8,5 +8,7 @@ trajectory/heatmap/hotspot views drawn over the track geometry.
 
 Import weight: :mod:`.telemetry` needs torch + pyarrow (pandas lazily);
 :mod:`.trackplots` needs matplotlib only when a plot is drawn (the
-``charts.py`` convention). Nothing here imports genesis.
+``charts.py`` convention). :mod:`.stats` is pure numpy, :mod:`.anchors` is
+stdlib JSON, and :mod:`.tbdash` needs plotly only when a figure is rendered.
+Nothing here imports genesis.
 """

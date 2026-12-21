@@ -24,14 +24,14 @@ def collect_rollout_dataset(
     to parquet shards sorted (env, t) as a privileged expert drives under DR.
 
     Args:
-        target: Any experiment handle — most usefully a `>>` chain (Stage or
+        target (Any): Any experiment handle — most usefully a `>>` chain (Stage or
             Pipeline) as above; the policy stage is optional for collection
             and ignored. Must build a camera env.
         out: Output dataset directory.
         steps: Control steps to record (per env; total frames = steps x
             num_envs).
         num_envs: Override the pipeline's parallel-env count.
-        agent: Any PrivilegedAgent (see deepracer_genesis.agents); the
+        agent (PrivilegedAgent | None): Any PrivilegedAgent (see deepracer_genesis.agents); the
             default NoisyExpert steers from privileged track state with
             Ornstein-Uhlenbeck noise on top — temporally-correlated
             wandering, so trajectories drift off the centerline and DO go

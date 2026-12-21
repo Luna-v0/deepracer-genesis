@@ -59,7 +59,7 @@ class NoisyExpert(CenterlineFollower):
         Args:
             noise: Stationary standard deviation of the OU process.
             theta: Mean-reversion rate (smaller = longer excursions).
-            **kwargs: Forwarded to CenterlineFollower (k_lateral, k_heading,
+            **kwargs (Any): Forwarded to CenterlineFollower (k_lateral, k_heading,
                 throttle).
         """
         super().__init__(**kwargs)

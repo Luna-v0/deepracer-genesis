@@ -158,11 +158,9 @@ class EditorSession:
         Returns:
             The built session, with ``session.dr``/``session.spec`` set.
         """
-        from dataclasses import replace
-
         from ...experiment.builder import Builder
         from ...experiment.run import build
-        from ...experiment.spec import ActionDRSpec, ObsDRSpec
+        from ...experiment.spec import strip_dr
 
         module, _, clsname = target.partition(":")
         import importlib
@@ -171,7 +169,7 @@ class EditorSession:
             sys.path.insert(0, os.getcwd())
         spec = build(getattr(importlib.import_module(module), clsname))
         dr = dr_from_spec(spec)
-        stripped = replace(spec, obs_dr=ObsDRSpec(), action_dr=ActionDRSpec())
+        stripped = strip_dr(spec)
         cfg = Builder(stripped).sim_cfg()
         cfg["vision"]["topdown_camera"] = True
         cfg["vision"]["spectator"] = bool(spectator)

@@ -169,7 +169,23 @@ if self.cfg["rand"]["randomize"]:
 Selection and reporting must stay separate: evaluating the reported result on
 the same fold that chose the trial makes it optimistic by construction.
 
-## 7. Open design questions
+## 7. Perception data collection (decided 2026-12-10)
+
+The perception CNN predicts **features**, so its targets are the simulator's
+ground truth, not the policy's actions. Policy noise during collection therefore
+cannot corrupt a label; it only decides which states are visited. Collection
+uses noise on the **policy input** (the feature vector the MLP consumes) and/or
+on its output, so the car departs the ideal line and the CNN sees near-edge and
+recovery frames with exact labels. The noise setting is not recorded as a
+correctness field, though a note in the corpus metadata helps reproducibility.
+
+This is distinct from the distillation arms, where the label *is* the teacher's
+action and the rule is: noise what you execute, label with the clean action.
+
+Whether policy-level noise helps the final controller is an HPO-with-DR
+question, tested at the policy level, not in the perception dataset.
+
+## 8. Open design questions
 
 - Should physics resample per episode during training once the cost is measured
   in a real 2M-step run at 4,096 envs? (Probe measured the call, not the loop.)
