@@ -17,11 +17,10 @@ primitives; both are imported by the modules above and by the evaluator.
 
 ## The measurement rule
 
-Every comparison is reported with uncertainty, not as a bare point mean:
-tasks (tracks) and seeds are resampled separately, scores are normalized
-against pre-registered anchors rather than the cohort's min/max, and the
-run count behind each table is printed. See [stats](stats.md) for why the
-two-level bootstrap and fixed anchors change which arm looks best.
+Scores use pre-registered anchors. Each trained policy contributes a
+vector of scores on fixed tracks. The default interval resamples whole
+training seeds within each round. See [stats](stats.md) for the input
+format, comparison rules and small-sample limits.
 
 ## Install
 
