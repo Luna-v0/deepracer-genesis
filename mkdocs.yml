@@ -114,6 +114,7 @@ nav:
       - Track zoo: guides/track-zoo.md
       - HPO: guides/hpo.md
       - K-fold CV + HPO: kfold-cv.md
+      - Distributed HPO (proposal): guides/distributed-hpo.md
       - Deployment (ONNX): guides/deployment.md
       - Sim-to-sim and onto the car: guides/sim-to-sim.md
   - Reference:
@@ -154,5 +155,7 @@ nav:
       - 0004 Run artifact retention: decisions/0004-run-artifact-retention.md
       - 0005 Control timing and latency: decisions/0005-control-timing-and-actuation-latency.md
       - 0006 Perception deploy contract: decisions/0006-perception-deploy-contract.md
+      - 0009 Distributed HPO (proposed): decisions/0009-distributed-hpo.md
+      - 0009 Implementation plan: decisions/0009-implementation-plan.md
       - Evaluation protocol and physics DR: decisions/eval-protocol-and-physics-dr.md
   - Ecosystem: ecosystem.md
