@@ -79,7 +79,12 @@ def split_parts(rgb: np.ndarray, floor: np.ndarray) -> tuple[np.ndarray, np.ndar
         ``(code, size_cm)``, both ``(H, W)`` uint8. An outside pixel spans floor
         distances ``code - OUTSIDE`` to ``code - OUTSIDE + size_cm`` from the road.
     """
-    code = classify(rgb)
+    return encode_parts(classify(rgb), floor)
+
+
+def encode_parts(code: np.ndarray, floor: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Adds distance-to-edge and pixel size to an already classified frame."""
+    code = code.copy()
     size = np.zeros_like(code)
     outside = code == OUTSIDE
     seen = np.isfinite(floor[..., 0])
