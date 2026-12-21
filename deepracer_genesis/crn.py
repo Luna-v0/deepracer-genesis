@@ -14,6 +14,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+#: ``action_dr`` knobs that shape the wheel-speed target over time (ADR 0012).
+START_STOP_KNOBS = (
+    "throttle_accel_limit",
+    "throttle_decel_limit",
+    "throttle_start_delay_s",
+)
+
 #: Bumped whenever the draw order or schema changes; v1 mixed tracks with baked
 #: tile offsets and no per-env slot, so v2 refuses v1 files cleanly.
 SCHEMA_VERSION = 2
@@ -269,6 +276,7 @@ def _draws(
     steer_curve_dr: dict | None = None,
     throttle_mps_range: tuple | None = None,
     throttle_deadband_range: tuple | None = None,
+    start_stop: dict | None = None,
 ) -> dict:
     """Draw one ``(track, env_slot, episode)`` tuple's spawn and DR values."""
     g = np.random.Generator(
@@ -324,6 +332,14 @@ def _draws(
         if throttle_deadband_range is not None:
             d0, d1 = throttle_deadband_range
             dr["throttle_deadband"] = float(d0 + (d1 - d0) * u2[4])
+    if start_stop:
+        # a third block, drawn only when a start/stop knob is set, so every
+        # older bank keeps its draws (ADR 0012)
+        u3 = g.random(len(START_STOP_KNOBS))
+        for i, name in enumerate(START_STOP_KNOBS):
+            if name in start_stop:
+                lo, hi = start_stop[name]
+                dr[name] = float(lo + (hi - lo) * u3[i])
     return {
         "wp_frac": wp_frac,
         "lateral_m": lat,
@@ -436,6 +452,7 @@ def _resolve_from_sig(
     mps_range = tuple(mps) if mps is not None else None
     db = env_sig.get("throttle_deadband_range")
     db_range = tuple(db) if db is not None else None
+    start_stop = {k: tuple(v) for k, v in (env_sig.get("start_stop") or {}).items()}
 
     d = _draws(
         seed,
@@ -453,6 +470,7 @@ def _resolve_from_sig(
         steer_curve_dr=curve_dr,
         throttle_mps_range=mps_range,
         throttle_deadband_range=db_range,
+        start_stop=start_stop or None,
     )
     n_wps = int(track_geom.n_wps_v[ti])
     wp = min(int(d["wp_frac"] * n_wps), n_wps - 1)
@@ -508,6 +526,10 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
     curve_dr = _steer_curve_dr_cfg(cfg)
     mps_range = _throttle_range_cfg(cfg, "throttle_mps_per_unit")
     db_range = _throttle_range_cfg(cfg, "throttle_deadband_range")
+    start_stop = {
+        k: list(r) for k in START_STOP_KNOBS
+        if (r := _throttle_range_cfg(cfg, k)) is not None
+    }
     env_sig: dict = {
         "spawn": {
             k: spawn[k]
@@ -531,6 +553,8 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
         env_sig["throttle_mps_per_unit"] = list(mps_range)
     if db_range is not None:
         env_sig["throttle_deadband_range"] = list(db_range)
+    if start_stop:
+        env_sig["start_stop"] = start_stop
 
     variant_idx = getattr(env.track, "variant_idx", None)
     if variant_idx is not None:

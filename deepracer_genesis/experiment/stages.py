@@ -811,6 +811,12 @@ class DomainRandomizationActions(Stage):
             throttle (needs ``throttle_scale``), or None.
         throttle_deadband_range: Per-episode ``(lo, hi)`` breakaway throttle
             threshold in ``[0, 1)`` (needs ``throttle_scale``), or None.
+        throttle_accel_limit: Per-episode ``(lo, hi)`` rise limit of the
+            wheel-speed target in m/s^2 (needs ``throttle_scale``), or None.
+        throttle_decel_limit: Per-episode ``(lo, hi)`` fall limit of the
+            wheel-speed target in m/s^2 (needs ``throttle_scale``), or None.
+        throttle_start_delay_s: Per-episode ``(lo, hi)`` start delay in seconds
+            (needs ``throttle_scale``), or None.
         KIND: Stage category tag (action_dr).
     """
 
@@ -831,6 +837,9 @@ class DomainRandomizationActions(Stage):
     steer_curve_offset_deg: tuple[float, float] | None = None
     throttle_mps_per_unit: tuple[float, float] | None = None
     throttle_deadband_range: tuple[float, float] | None = None
+    throttle_accel_limit: tuple[float, float] | None = None
+    throttle_decel_limit: tuple[float, float] | None = None
+    throttle_start_delay_s: tuple[float, float] | None = None
 
     KIND = "action_dr"
 
@@ -857,6 +866,9 @@ class DomainRandomizationActions(Stage):
             steer_curve_offset_deg=_pair(self.steer_curve_offset_deg),
             throttle_mps_per_unit=_pair(self.throttle_mps_per_unit),
             throttle_deadband_range=_pair(self.throttle_deadband_range),
+            throttle_accel_limit=_pair(self.throttle_accel_limit),
+            throttle_decel_limit=_pair(self.throttle_decel_limit),
+            throttle_start_delay_s=_pair(self.throttle_start_delay_s),
         ))
 
 

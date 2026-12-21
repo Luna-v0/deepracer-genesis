@@ -84,7 +84,8 @@ def test_schedules_match_verified_application_sites():
                            "steer_asym_trim", "steer_asym_symmetric_frac",
                            "steer_curve_left_gain", "steer_curve_right_gain",
                            "steer_curve_offset_deg", "throttle_mps_per_unit",
-                           "throttle_deadband_range"):
+                           "throttle_deadband_range", "throttle_accel_limit",
+                           "throttle_decel_limit", "throttle_start_delay_s"):
             # the base latency / obs-noise / steering / drive draws are once
             # per episode (ActuationTiming.reset / base_env.reset_idx)
             expected = "per_episode"

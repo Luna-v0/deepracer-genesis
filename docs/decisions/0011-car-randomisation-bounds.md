@@ -33,11 +33,11 @@ car per episode (uniformly per bound, replayed per `(seed, track, slot, k)` in
 
 | Knob (`action_dr.*`) | Proposed range | Measurement behind it | Replaced by today's lab? |
 |---|---|---|---|
-| `steer_curve_left_gain` | `(0.80, 1.20)` | 17.8 deg full left ±10% (carpet, 1 car) + ±10% surface/car margin | No — turning circles dropped today; stays until mat circles or a second car |
-| `steer_curve_right_gain` | `(0.80, 1.20)` | 13.7 deg full right ±10% (carpet, 1 car) + ±10% surface/car margin | No — same as left gain |
-| `steer_curve_offset_deg` | `(-3.0, 6.0)` | −4.7 deg zero-steer pull on mat; spans −7.7 deg pull through 0 deg straight to +1.3 deg | **Partially** — single +0.15 straight check on mat tests whether carpet/mat mixing biased the offset |
-| `throttle_mps_per_unit` | `(1.7, 2.7)` (m/s)/throttle | 0.75–0.80 m/s at throttle 0.35 (≈2.2 m/s per throttle, ±10%) + margin for battery sag and unmeasured higher throttles | **Yes (partially)** — 2.5 s mat pulses refine low-throttle speed; higher-throttle linearity and steady plateau still open |
-| `throttle_deadband_range` | `(0.30, 0.40)` | 0.35 is the observed breakaway limit (intermittent stall/start); 0.45 reliably drove on 10-16 | **Yes** — repeated 0.35 mat starts record stall rate across battery states |
+| `steer_curve_left_gain` | `(0.80, 1.20)` | 17.8 deg full left ±10% (carpet, 1 car) + ±10% surface/car margin | **Checked, kept** — full left on carpet gave about 15.0 deg, gain 0.88 (one run, exploratory), inside the range |
+| `steer_curve_right_gain` | `(0.80, 1.20)` | 13.7 deg full right ±10% (carpet, 1 car) + ±10% surface/car margin | **Checked, kept** — about 12.9 deg, gain 0.91, only if the car went 48 cm ahead (unconfirmed); inside the range |
+| `steer_curve_offset_deg` | `(-3.0, 6.0)` | −4.7 deg zero-steer pull on mat; spans −7.7 deg pull through 0 deg straight to +1.3 deg | **Checked, kept** — zero command pulled 5.5 deg right on carpet (offset -0.8); +0.15 command gave 1.3-1.6 deg right (offset -1.4 to -1.7); same pull on carpet and mat |
+| `throttle_mps_per_unit` | `(1.7, 2.7)` (m/s)/throttle | 0.75–0.80 m/s at throttle 0.35 (≈2.2 m/s per throttle, ±10%) + margin for battery sag and unmeasured higher throttles | **Checked, kept** — 2.25 (m/s)/throttle at 0.40 (end of a 3 s run, not a proven plateau); higher-throttle linearity still open |
+| `throttle_deadband_range` | `(0.28, 0.40)` | 0.35 is the observed breakaway limit (intermittent stall/start); 0.45 reliably drove on 10-16 | **Yes, lower bound 0.30 -> 0.28** — on carpet 0.29 barely moved, 0.32 and 0.35 moved a little, 0.37 was slow (battery level 10, one run each) |
 
 **Steering model:** gains scale excursion around the base curve's zero-command
 angle (`deg = base(0) + offset + (base(c) - base(0)) * (g_L if c > 0 else g_R)`,
@@ -75,4 +75,6 @@ double-count both effects without scaling full-lock angle.
   nominal measured car) and removes per-episode perturbations; `keep=("*",)`
   evaluates under the randomised distribution.
 - Acceleration ramp-up (`0.4 ± 0.1 m/s²`, 0.5–0.7 s start delay) and stopping
-  distance remain unmodelled here; today's lab measures stopping distance first.
+  distance are not part of this ADR; ADR 0012 proposes the start/stop shaping.
+- The camera focal length is not changed here: the two sessions disagree
+  (f 600 vs about 518 px) and are being re-fitted.

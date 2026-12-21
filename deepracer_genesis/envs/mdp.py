@@ -41,6 +41,44 @@ def map_action(env: DeepRacerEnv) -> tuple[torch.Tensor, torch.Tensor]:
     return map_command(env, env.actions)
 
 
+def shape_wheel_speed(
+    target: torch.Tensor,
+    v_cmd: torch.Tensor,
+    wait: torch.Tensor,
+    dt: float,
+    accel: torch.Tensor | None = None,
+    decel: torch.Tensor | None = None,
+    delay: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Move the wheel-speed command towards ``target`` with a start delay and slew limits.
+
+    A car at rest ignores a positive target for ``delay`` seconds; afterwards
+    the command rises by at most ``accel * dt`` and falls by at most ``decel * dt``.
+
+    Args:
+        target: Wanted wheel speed in m/s, ``(N, 1)``.
+        v_cmd: Wheel-speed command after the previous call, ``(N, 1)``.
+        wait: Seconds each car has been waiting to start, ``(N, 1)``.
+        dt: Seconds since the previous call.
+        accel: Per-car rise limit in m/s^2, ``(N, 1)``, or None for no limit.
+        decel: Per-car fall limit in m/s^2, ``(N, 1)``, or None for no limit.
+        delay: Per-car start delay in seconds, ``(N, 1)``, or None for none.
+
+    Returns:
+        The new ``(v_cmd, wait)``.
+    """
+    if delay is not None:
+        waiting = (target > 0.0) & (v_cmd <= 0.0)
+        wait = torch.where(waiting, wait + dt, torch.zeros_like(wait))
+        target = torch.where(waiting & (wait < delay), torch.zeros_like(target), target)
+    step = target - v_cmd
+    if accel is not None:
+        step = torch.minimum(step, accel * dt)
+    if decel is not None:
+        step = torch.maximum(step, -decel * dt)
+    return v_cmd + step, wait
+
+
 _HINGE_LIMIT_DEG = 57.0
 
 

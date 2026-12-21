@@ -12,10 +12,20 @@ import genesis as gs
 import torch
 from tensordict import TensorDict
 
+from ..crn import START_STOP_KNOBS
 from ..randomization.physics import randomize_armature, randomize_physics
 from . import mdp, rules
 from .scene import build_scene
 from .track import MultiTrack
+
+
+#: Wheel torque cap in N*m used when ``throttle_decel_limit`` is set (ADR 0012).
+BRAKE_TORQUE_NM = 8.0
+
+
+def _col(t: torch.Tensor | None) -> torch.Tensor | None:
+    """Make a per-env ``(N,)`` tensor broadcast against ``(N, 1)`` speeds."""
+    return None if t is None else t.unsqueeze(-1)
 
 
 def _scenario_slots_for(variant_idx: torch.Tensor) -> list[int]:
@@ -307,6 +317,13 @@ class DeepRacerEnv:
             (float(raw_db[0]), float(raw_db[1]))
             if has_throttle and raw_db is not None else None
         )
+        # start/stop shaping of the wheel-speed target (ADR 0012): per-episode
+        # ranges for the acceleration limit, deceleration limit and start delay
+        self._start_stop_ranges = {
+            name: (float(raw[0]), float(raw[1]))
+            for name in START_STOP_KNOBS
+            if has_throttle and (raw := self.action_dr.get(name)) is not None
+        }
         # image-space DR config (applied on the camera obs by the vision subclass)
         self.image_aug = dict(env_cfg.get("image_aug", {}))
         # discrete action support: a (K, 2) table of [steer, speed] pairs.
@@ -361,7 +378,12 @@ class DeepRacerEnv:
         self.view = sim.get("view", "none")
         show_viewer = show_viewer or self.view == "gui"
         build_scene(self, env_cfg, show_viewer)      # -> self.renderer, scene, car, track_entity
-        self.car.configure(env_cfg["car"], self.device)
+        car_cfg = dict(env_cfg["car"])
+        if "throttle_decel_limit" in self._start_stop_ranges:
+            # the stock cap brakes at only ~0.7 m/s^2 (the real car: ~1.1), so the
+            # limit, not the motor, must set the stop; the rise is limited separately
+            car_cfg["wheel_max_torque"] = max(car_cfg["wheel_max_torque"], BRAKE_TORQUE_NM)
+        self.car.configure(car_cfg, self.device)
         # mirror the car's dof handles on the env (domain randomization reads them)
         self.steer_dofs = self.car.steer_dofs
         self.wheel_dofs = self.car.wheel_dofs
@@ -593,6 +615,12 @@ class DeepRacerEnv:
             torch.zeros(N, device=self.device)
             if self._throttle_deadband_range is not None else None
         )
+        self._start_stop = {
+            name: torch.zeros(N, device=self.device) for name in self._start_stop_ranges
+        }
+        # shaper state: the limited wheel-speed target and the time spent waiting to start
+        self._v_cmd = torch.zeros(N, 1, device=self.device) if self._start_stop else None
+        self._start_wait = torch.zeros(N, 1, device=self.device) if self._start_stop else None
         # actuation timing DR (ADR 0005): a per-env pending-command queue the
         # substep loop drains; None while every timing knob is unset, so the
         # legacy path stays bit-identical. Its draws come from its own
@@ -704,6 +732,27 @@ class DeepRacerEnv:
         self._post_physics()
 
     # ------------------------------------------------------------------- step
+    def _shape_speed(self, speed: torch.Tensor, dt: float) -> torch.Tensor:
+        """Apply the start delay and slew limits to a wheel-speed target (ADR 0012).
+
+        Args:
+            speed: Wheel-speed target in m/s, ``(N, 1)``.
+            dt: Seconds the shaped command is held for.
+
+        Returns:
+            ``speed`` itself while no start/stop knob is set, else the shaped command.
+        """
+        if self._v_cmd is None:
+            return speed
+        k = self._start_stop
+        self._v_cmd, self._start_wait = mdp.shape_wheel_speed(
+            speed, self._v_cmd, self._start_wait, dt,
+            accel=_col(k.get("throttle_accel_limit")),
+            decel=_col(k.get("throttle_decel_limit")),
+            delay=_col(k.get("throttle_start_delay_s")),
+        )
+        return self._v_cmd
+
     def _build_timing(self, env_cfg: dict):
         """Build the actuation-timing queue, or None when its knobs are unset.
 
@@ -853,7 +902,7 @@ class DeepRacerEnv:
         if self._timing is None:
             self.applied_actions = command
             steer, speed = mdp.map_command(self, command)
-            self.car.drive(steer, speed)
+            self.car.drive(steer, self._shape_speed(speed, self.dt))
             for _ in range(decimation):
                 self.scene.step()
         else:
@@ -864,7 +913,8 @@ class DeepRacerEnv:
             self._timing.issue(command)
             for _ in range(decimation):
                 self.applied_actions = self._timing.advance()
-                self.car.drive(*mdp.map_command(self, self.applied_actions))
+                steer, speed = mdp.map_command(self, self.applied_actions)
+                self.car.drive(steer, self._shape_speed(speed, self.dt / decimation))
                 self.scene.step()
         if self._step_sync:
             torch.cuda.synchronize()   # coarse fence (see __init__); opt-in
@@ -1203,6 +1253,16 @@ class DeepRacerEnv:
                 d0, d1 = self._throttle_deadband_range
                 self._throttle_deadband[env_ids] = (
                     d0 + (d1 - d0) * torch.rand(n, device=self.device))
+        for name, (lo, hi) in getattr(self, "_start_stop_ranges", {}).items():
+            if scen is not None:
+                self._start_stop[name][env_ids] = torch.tensor(
+                    [s.dr[name] for s in scen], dtype=torch.float32, device=self.device)
+            else:
+                self._start_stop[name][env_ids] = lo + (hi - lo) * torch.rand(
+                    n, device=self.device)
+        if getattr(self, "_v_cmd", None) is not None:      # the car restarts at rest
+            self._v_cmd[env_ids] = 0.0
+            self._start_wait[env_ids] = 0.0
         if self._timing is not None:         # drop queued commands, redraw latency
             lat = (torch.tensor([s.dr["latency_ms"] for s in scen],
                                 dtype=torch.float32, device=self.device)

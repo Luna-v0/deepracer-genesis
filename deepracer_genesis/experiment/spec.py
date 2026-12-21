@@ -16,6 +16,7 @@ from ..configs.cfgs import (
     DEFAULT_CONTROL_DT_S,
     SIM_DT,
 )
+from ..crn import START_STOP_KNOBS
 from ..physics.limits import MAX_SPEED, MAX_STEERING_DEG, MIN_SPEED
 
 if TYPE_CHECKING:
@@ -430,7 +431,9 @@ HASH_EXEMPT_ACTION_DR_WHEN_UNSET = (
     # measured steering response + per-episode curve/drive DR (2026-12-21)
     "steer_curve",
     "steer_curve_left_gain", "steer_curve_right_gain", "steer_curve_offset_deg",
-    "throttle_mps_per_unit", "throttle_deadband_range")
+    "throttle_mps_per_unit", "throttle_deadband_range",
+    # slow start and rolling stop of the wheel-speed target (ADR 0012)
+    "throttle_accel_limit", "throttle_decel_limit", "throttle_start_delay_s")
 
 
 @dataclass(frozen=True)
@@ -714,6 +717,12 @@ class ActionDRSpec:
             throttle (needs ``throttle_scale``), or None for the legacy map.
         throttle_deadband_range: per-episode ``(lo, hi)`` breakaway throttle
             fraction in ``[0, 1)`` (needs ``throttle_scale``), or None.
+        throttle_accel_limit: per-episode ``(lo, hi)`` limit in m/s^2 on how
+            fast the wheel-speed target rises (needs ``throttle_scale``), or None.
+        throttle_decel_limit: per-episode ``(lo, hi)`` limit in m/s^2 on how
+            fast the wheel-speed target falls (needs ``throttle_scale``), or None.
+        throttle_start_delay_s: per-episode ``(lo, hi)`` seconds a car at rest
+            ignores a new throttle (needs ``throttle_scale``), or None.
     """
 
     steer_noise: float = 0.0
@@ -740,6 +749,9 @@ class ActionDRSpec:
     steer_curve_offset_deg: tuple[float, float] | None = None
     throttle_mps_per_unit: tuple[float, float] | None = None
     throttle_deadband_range: tuple[float, float] | None = None
+    throttle_accel_limit: tuple[float, float] | None = None
+    throttle_decel_limit: tuple[float, float] | None = None
+    throttle_start_delay_s: tuple[float, float] | None = None
 
     @property
     def timing_active(self) -> bool:
@@ -760,7 +772,10 @@ class ActionDRSpec:
                     or self.steer_curve_right_gain is not None
                     or self.steer_curve_offset_deg is not None
                     or self.throttle_mps_per_unit is not None
-                    or self.throttle_deadband_range is not None)
+                    or self.throttle_deadband_range is not None
+                    or self.throttle_accel_limit is not None
+                    or self.throttle_decel_limit is not None
+                    or self.throttle_start_delay_s is not None)
 
 
 @dataclass(frozen=True)
@@ -1532,6 +1547,30 @@ class ExperimentSpec:
                     f"got {ad.steer_curve_offset_deg!r}"
                 )
 
+    def _validate_start_stop(self) -> None:
+        """Check the start/stop ranges: finite, ``0 < lo <= hi`` (delay ``0 <= lo``).
+
+        Raises:
+            SpecError: If a range is malformed or ``throttle_scale`` is unset.
+        """
+        ad = self.action_dr
+        for name in START_STOP_KNOBS:
+            val = getattr(ad, name)
+            if val is None:
+                continue
+            if ad.throttle_scale is None:
+                raise SpecError(f"{name} needs throttle_scale set")
+            lo, hi = _range_pair(val, f"{name} must be a (lo, hi) range")
+            floor = 0.0 if name == "throttle_start_delay_s" else 1e-9
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo < floor or hi < lo:
+                raise SpecError(
+                    f"{name} must be finite with {'0 <= lo' if floor == 0.0 else '0 < lo'}"
+                    f" <= hi; got {val!r}")
+        if ad.throttle_decel_limit is not None and ad.throttle_accel_limit is None:
+            raise SpecError(
+                "throttle_decel_limit raises the motor torque cap, so it needs "
+                "throttle_accel_limit set too (or the car would also start faster)")
+
     def _validate_action_dr(self) -> None:
         """Check action-DR magnitudes, the timing ranges, and their exclusions.
 
@@ -1608,6 +1647,7 @@ class ExperimentSpec:
                     "throttle_deadband_range must satisfy 0 <= lo <= hi < 1; "
                     f"got {ad.throttle_deadband_range!r}"
                 )
+        self._validate_start_stop()
         if not ad.timing_active:
             return
         if ad.delay_steps:

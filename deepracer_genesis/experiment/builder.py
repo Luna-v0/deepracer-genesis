@@ -6,6 +6,7 @@ The only layer that imports the heavy sim dependency.
 from __future__ import annotations
 
 from ..configs.cfgs import CAMERA_LINK_TILT_DEG, DEFAULT_CONTROL_DT_S, get_env_cfg
+from ..crn import START_STOP_KNOBS
 from ..envs import DeepRacerEnv
 from .spec import (
     NEUTRAL_PHYSICS,
@@ -177,6 +178,9 @@ class Builder:
                 if ad.throttle_deadband_range is not None:
                     extra_dr["action_dr"]["throttle_deadband_range"] = tuple(
                         ad.throttle_deadband_range)
+                for key in START_STOP_KNOBS:
+                    if getattr(ad, key) is not None:
+                        extra_dr["action_dr"][key] = tuple(getattr(ad, key))
             if ad.steer_curve:
                 extra_dr["action_dr"]["steer_curve"] = tuple(map(tuple, ad.steer_curve))
                 for key in (

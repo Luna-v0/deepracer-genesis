@@ -160,5 +160,6 @@ nav:
       - 0008 Bootstrap resampling unit: decisions/0008-bootstrap-resampling-unit.md
       - 0010 Reserved circuits and variants: decisions/0010-reserved-circuits-and-variants.md
       - 0011 Car randomisation bounds: decisions/0011-car-randomisation-bounds.md
+      - 0012 Start and stop shaping: decisions/0012-start-and-stop-shaping.md
       - Evaluation protocol and physics DR: decisions/eval-protocol-and-physics-dr.md
   - Ecosystem: ecosystem.md

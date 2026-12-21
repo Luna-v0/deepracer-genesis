@@ -345,11 +345,29 @@ CATALOG: list[Knob] = [
          "None = off",
          wide=(1.7, 2.7), target=("action_dr", "throttle_mps_per_unit"),
          requires=("throttle_scale",), group="dynamics"),
-    Knob("throttle_deadband_range", FloatRange(0.30, 0.40), "actuation",
+    Knob("throttle_deadband_range", FloatRange(0.28, 0.40), "actuation",
          "action_dr.throttle_deadband_range", ("v_forward",),
          "per-episode breakaway throttle deadband range in [0, 1); needs "
          "throttle_scale set; None = off",
-         wide=(0.30, 0.40), target=("action_dr", "throttle_deadband_range"),
+         wide=(0.28, 0.40), target=("action_dr", "throttle_deadband_range"),
+         requires=("throttle_scale",), group="dynamics"),
+    Knob("throttle_accel_limit", FloatRange(0.3, 0.5), "actuation",
+         "action_dr.throttle_accel_limit", ("v_forward",),
+         "per-episode limit in m/s^2 on how fast the wheel-speed target rises "
+         "(slow start); needs throttle_scale set; None = off",
+         wide=(0.3, 0.5), target=("action_dr", "throttle_accel_limit"),
+         requires=("throttle_scale",), group="dynamics"),
+    Knob("throttle_decel_limit", FloatRange(0.8, 1.4), "actuation",
+         "action_dr.throttle_decel_limit", ("v_forward",),
+         "per-episode limit in m/s^2 on how fast the wheel-speed target falls "
+         "(rolling stop); needs throttle_scale set; None = off",
+         wide=(0.8, 1.4), target=("action_dr", "throttle_decel_limit"),
+         requires=("throttle_scale",), group="dynamics"),
+    Knob("throttle_start_delay_s", FloatRange(0.5, 0.7), "actuation",
+         "action_dr.throttle_start_delay_s", ("v_forward",),
+         "per-episode seconds a car at rest ignores a new throttle; needs "
+         "throttle_scale set; None = off",
+         wide=(0.5, 0.7), target=("action_dr", "throttle_start_delay_s"),
          requires=("throttle_scale",), group="dynamics"),
     # ---- image (env-side image DR on the camera obs) ----
     Knob("brightness", FloatRange(0.7, 1.3), "image", "obs_dr.image_aug.brightness",

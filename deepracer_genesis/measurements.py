@@ -121,6 +121,12 @@ class CarMeasurements:
             + = left: 17.8 deg left and 13.7 deg right at full command, 4.7 deg
             right at zero. Not part of ``calibrated()``: pass it explicitly as
             ``DomainRandomizationActions(steer_curve=real_steer_curve())``.
+        speed_per_throttle_mps: Steady speed per unit sent throttle ((m/s) per
+            throttle), one lab run at 0.40 (2026-12-21). Not in ``calibrated()``.
+        start_delay_s: Seconds a car at rest ignores a new throttle (lo, hi).
+        start_accel_mps2: Start acceleration range (lo, hi) in m/s^2 at 0.40 throttle.
+        stop_decel_mps2: Deceleration after the throttle is cut, one lab run.
+        speed_at_throttle_037_mps: Speed after 2.5 s at throttle 0.37, one lab run.
         track_width_edge_to_edge_m: Printed mat, border to border (m).
         track_width_line_centre_m: Printed mat, between the white lines'
             centres (m) — the selfcal W.
@@ -182,6 +188,12 @@ class CarMeasurements:
     real_steer_curve: tuple[tuple[float, float], ...] = (
         (-1.00, -13.7), (-0.83, -12.4), (-0.67, -10.6), (-0.50, -9.7), (0.00, -4.7),
         (0.50, 11.4), (0.67, 15.2), (0.83, 17.5), (1.00, 17.8))
+    # Start and stop (not part of calibrated(); ADR 0012)
+    speed_per_throttle_mps: float = 2.25
+    start_delay_s: tuple[float, float] = (0.5, 0.7)
+    start_accel_mps2: tuple[float, float] = (0.3, 0.5)
+    stop_decel_mps2: float = 1.1
+    speed_at_throttle_037_mps: float = 0.2
     # Track (printed mat)
     track_width_edge_to_edge_m: float = 0.74
     track_width_line_centre_m: float = 0.70
@@ -368,6 +380,36 @@ class CarMeasurements:
             "reports/2026-12-21_swarm/maneuvers.md; "
             f"{_CALIBRATION_DOC}#steering-response",
             uncertainty=0.10),
+        "speed_per_throttle_mps": Provenance(
+            "measured", "2026-12-21",
+            "Carpet, battery level 10, one car, one run: throttle 0.40 held for "
+            "about 3 s reached about 0.9 m/s at the end (still rising?). "
+            "Exploratory; inside the ADR 0011 range 1.7-2.7, so no default moves.",
+            "reports/2026-12-21_lab_data/RANGES.md; LAB_2026-12-21.md"),
+        "start_delay_s": Provenance(
+            "measured", "2026-10 (day not recorded here)",
+            "October start delay of 0.5-0.7 s as carried in ADR 0011; today's "
+            "recorder missed the first 0.6 s of commands, so it was not re-measured.",
+            "docs/decisions/0011-car-randomisation-bounds.md"),
+        "start_accel_mps2": Provenance(
+            "measured", "2026-10 (day not recorded here); 2026-12-21",
+            "October 0.4 +/- 0.1 m/s^2; today throttle 0.40 reached about 0.9 m/s "
+            "after 3 s, which agrees. One car, one run today. The 0.40 tape "
+            "distance (1.70 m incl. the roll) hints at a faster start; not resolved.",
+            "reports/2026-12-21_lab_data/RANGES.md; "
+            "docs/decisions/0012-start-and-stop-shaping.md"),
+        "stop_decel_mps2": Provenance(
+            "measured", "2026-12-21",
+            "Rolled about 0.37 m from about 0.9 m/s after the cut (outside tape "
+            "and camera size, ac_roll.py), v^2/2d = 1.1 m/s^2. One car, one run, "
+            "carpet; the fit depends on the assumed distance to the wall unit.",
+            "reports/2026-12-21_lab_data/RANGES.md; LAB_2026-12-21.md"),
+        "speed_at_throttle_037_mps": Provenance(
+            "measured", "2026-12-21",
+            "Throttle 0.37 for 2.47 s moved the car about 0.35-0.40 m; speed "
+            "about 0.2 m/s at the end. One run. Not explained by a start delay or "
+            "acceleration limit; it sits just above the breakaway.",
+            "reports/2026-12-21_lab_data/RANGES.md; LAB_2026-12-21.md"),
         "track_width_edge_to_edge_m": Provenance(
             "measured", "undated (printed mat)",
             "Border-to-border width of the printed track mat.",
