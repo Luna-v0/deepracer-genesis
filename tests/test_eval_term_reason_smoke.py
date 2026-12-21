@@ -85,12 +85,21 @@ def rollout(tmp_path_factory):
     clock = {"t": 0}
 
     def actor(td):
+        if clock["t"] == 0:
+            assert not sim.episode_length_buf.any()
+            assert not sim.episode_progress_m.any()
+            assert not sim.laps.any()
+            assert not sim.d_progress.any()
         if clock["t"] == TIP_AT:               # fault 2, once, mid-rollout
             tip_over(TIPPED_ENV, TIP_ROLL)
         clock["t"] += 1
         td.set("action", torch.tensor([[0.0, THROTTLE]] * sim.num_envs))
         return td
 
+    # Simulate a periodic eval starting in the middle of a training episode.
+    sim.episode_length_buf.fill_(sim.max_episode_length - 1)
+    sim.episode_progress_m.fill_(123.0)
+    sim.laps.fill_(3)
     path = str(tmp_path_factory.mktemp("smoke") / "eval.parquet")
     metrics = evaluate_policy(sim, actor, steps=STEPS, telemetry=path)
     return metrics, path
@@ -198,6 +207,9 @@ def test_metrics_carry_the_per_episode_reasons(rollout):
 def test_reason_counts_from_the_frame_match_the_metrics(rollout, df):
     """term_reason_counts over the parquet agrees with the metric counters."""
     metrics, _ = rollout
+    assert metrics["episodes"] == 2
+    first = term_reason_counts(df[df["episode"] == 0])
+    assert first == {name: metrics[f"term_{name}"] for name in TERM_REASONS}
     counts = term_reason_counts(df)
     # the window can end mid-episode: that censored tail is not an episode, so
     # the frame can hold one more `none` than the metrics counted

@@ -54,6 +54,19 @@ def test_the_holdout_split_is_disjoint_and_complete():
     assert len(HOLDOUT_TRACKS) >= 5
 
 
+def test_perception_dataset_excludes_all_reserved_circuits_and_variants():
+    from deepracer_genesis.datasets.splits import base_circuit, is_reserved_circuit
+
+    assert "reinvent_base_v2" not in TRAINING_TRACKS
+    assert "Oval_track_v2" not in TRAINING_TRACKS
+    assert all(not is_reserved_circuit(t) for t in TRAINING_TRACKS)
+    assert all(not is_reserved_circuit(t) for t in HOLDOUT_TRACKS)
+    assert all(not is_reserved_circuit(t) for t in DATASET_TRACKS)
+    assert {base_circuit(t) for t in TRAINING_TRACKS} & {
+        base_circuit(t) for t in HOLDOUT_TRACKS
+    } == set()
+
+
 def test_the_policy_and_the_cnn_hold_out_the_same_tracks():
     """The whole pipeline is measured on tracks neither half ever trained on."""
     from experiments.perception.train_policy_with_noise import TEST_TRACKS, TRAIN_TRACKS

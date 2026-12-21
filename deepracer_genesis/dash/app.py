@@ -106,6 +106,7 @@ _COUNT_COLUMNS = (
     "dt",
     "done",
     "off_track",
+    "term_reason",
 )
 
 #: models drawn on the MODELS learning curve (each may read its eval parquets)
@@ -171,17 +172,6 @@ _HALT_COLUMNS = (
     "done",
     "off_track",
     "term_reason",
-)
-
-#: telemetry columns the per-track learning curve aggregates
-_CURVE_COLUMNS = (
-    "track",
-    "env",
-    "episode",
-    "progress_delta",
-    "track_len",
-    "done",
-    "off_track",
 )
 
 #: telemetry columns the trajectory panel reads (a projected read)
@@ -418,12 +408,8 @@ def load_run(run_dir: str) -> RunRef:
 
 
 def condition_name(ref: RunRef) -> str:
-    """The comparison condition of a run: the level between pipeline and seed.
-
-    Falls back to the record's group/variant when the path has no seed level,
-    which is the axis older ``<group>/<variant>-<seed>-<hash>`` trees carried.
-    """
-    return run_axes(ref.name, ref.record)[1]
+    """Use the same condition label for comparisons and the study selector."""
+    return study_condition(ref.name, ref.record)
 
 
 @dataclass(frozen=True)
@@ -910,82 +896,68 @@ def selection_scores(
     rows: Sequence[RunRow],
     records: dict[str, RunRef],
     track: str | None = None,
-) -> dict[str, list[float]]:
-    """Pool the selected models' scores per task, for the selection IQM.
-
-    Args:
-        rows: The selected rows.
-        records: Run name -> ref.
-        track: Restrict to one track, or None for every holdout track.
-
-    Returns:
-        Task -> finite scores of the selected runs that evaluated it. A run
-        with no per-track holdout contributes its own run-level score under
-        the ``"(run-level)"`` task, so it is neither dropped silently nor
-        mixed into a track's numbers.
-    """
-    by_task: dict[str, list[float]] = {}
+    resampling: str = "seeds",
+) -> dict[str, Any]:
+    """Keep training seed IDs for a selection from one condition and round."""
+    if resampling == "seeds" and len({(r.study, r.condition) for r in rows}) > 1:
+        raise ValueError("select one condition for a training-seed interval")
+    selected = []
     for row in rows:
         ref = records.get(row.name)
         if ref is None:
-            continue
+            raise ValueError(f"missing training record for {row.name!r}")
         data = tbdash._as_dict(ref.record)
-        holdout = data["holdout"]
         if track:
-            metrics = holdout.get(track)
-            score = tbdash._track_score(metrics) if metrics is not None else float("nan")
-            if math.isfinite(score):
-                by_task.setdefault(track, []).append(score)
-            continue
-        for name, metrics in holdout.items():
-            score = tbdash._track_score(metrics)
-            if math.isfinite(score):
-                by_task.setdefault(name, []).append(score)
-        if not holdout and math.isfinite(row.score):
-            by_task.setdefault("(run-level)", []).append(row.score)
-    return by_task
+            metrics = data["holdout"].get(track)
+            data["holdout"] = {track: metrics} if metrics is not None else {}
+        elif not data["holdout"] and math.isfinite(row.score):
+            data["holdout"] = {"(run-level)": {"completion_rate": row.score}}
+        selected.append(("selection", data))
+    return tbdash._method_scores(selected, resampling).get("selection", {})
 
 
 def selection_iqm(
-    by_task: dict[str, list[float]],
+    by_task: dict[str, Any],
     n_runs: int,
     n_boot: int = 1000,
+    resampling: str = "seeds",
 ) -> dict:
-    """IQM of the selected models' pooled scores, with a stratified CI.
+    """Summarize the selected scores, conditional on the displayed selection.
 
     Args:
-        by_task: Task -> scores of the selected runs
-            (:func:`selection_scores`).
-        n_runs: How many models the selection covers (for the label).
+        by_task: Score mapping from selection_scores.
+        n_runs: Number of selected models.
         n_boot: Bootstrap replicates for the CI.
+        resampling: Protocol used to collect and resample the scores.
 
     Returns:
-        Dict with ``iqm``, ``ci`` ``(lo, hi)``, ``n_tasks``, ``n_scores``,
-        ``n_runs`` and ``tasks``; NaN-bounded when nothing is scorable.
+        Pooled IQM, interval, counts and task names. Empty selections yield NaNs.
+
+    Raises:
+        ValueError: If the selection cannot support the requested interval.
     """
-    pooled = (
-        np.concatenate([np.asarray(v, dtype=float) for v in by_task.values()])
-        if by_task
-        else np.zeros(0)
-    )
-    pooled = pooled[np.isfinite(pooled)]
-    row = {
-        "iqm": float("nan"),
-        "ci": (float("nan"), float("nan")),
+    stats._validate_resampling(resampling)
+    if not by_task and n_runs and resampling == "seeds":
+        raise ValueError("missing scores for the selected training seeds")
+    point = lo = hi = float("nan")
+    n_scores = 0
+    if by_task:
+        lo, hi, point = stats.stratified_bootstrap_ci(
+            by_task, n_boot=n_boot, seed=0, resampling=resampling
+        )
+        if resampling == "seeds" and len(next(iter(by_task.values()))) != n_runs:
+            raise ValueError("expected a training seed for every selected model")
+        n_scores = sum(
+            int(np.isfinite(stats._score_array(v)).sum()) for v in by_task.values()
+        )
+    return {
+        "iqm": point,
+        "ci": (lo, hi),
         "n_tasks": len(by_task),
-        "n_scores": int(pooled.size),
+        "n_scores": n_scores,
         "n_runs": int(n_runs),
         "tasks": sorted(by_task),
     }
-    if not pooled.size:
-        return row
-    row["iqm"] = stats.iqm(pooled)
-    try:
-        lo, hi, _ = stats.stratified_bootstrap_ci(by_task, n_boot=n_boot, seed=0)
-        row["ci"] = (lo, hi)
-    except ValueError:
-        pass
-    return row
 
 
 def selection_iqm_figure(result: dict) -> go.Figure:
@@ -1292,25 +1264,25 @@ def status_markdown(payload: dict) -> str:
     return "\n".join(lines)
 
 
-def _track_curve_rate(path: str, track: str) -> float | None:
-    """One eval's clean-completion rate on one track, from its telemetry.
+def _eval_frames(ref: RunRef, path: str, columns: Sequence[str]) -> pd.DataFrame:
+    """Select the attempts scored by this run, preserving legacy telemetry."""
+    df = telemetry.load_telemetry(path, columns=columns)
+    metrics = ref.record.metrics
+    if metrics.get("episode_rule") == "first_per_env":
+        df = df[df["episode"] == 0]
+        if "term_reason" in df and "off_track" in df:
+            # Legacy off_track already includes flips. Include physics failures
+            # in the dashboard halt mask without changing the stored parquet.
+            df = df.assign(halt=df["off_track"] | df["term_reason"].eq("nan"))
+        df.attrs["first_per_env"] = True
+        df.attrs["laps_target"] = metrics.get("laps_target")
+    return df
 
-    The periodic eval history records run-level rates only; a per-track
-    training point has to be re-derived from that eval's telemetry. The
-    definition matches the evaluator's: an episode completed when its lap
-    progress reaches one track length, and clean when it never left the
-    corridor.
 
-    Args:
-        path: The eval's telemetry parquet.
-        track: Track to score.
-
-    Returns:
-        The clean-completion rate, or None when the file is unreadable, has
-        no rows for the track, or records no finished episode.
-    """
+def _track_curve_rate(ref: RunRef, path: str, track: str) -> float | None:
+    """Recompute a per-track point from the recorded subset of environments."""
     try:
-        df = telemetry.load_telemetry(path, columns=_CURVE_COLUMNS)
+        df = _eval_frames(ref, path, _COUNT_COLUMNS)
     except Exception as e:  # noqa: BLE001
         print(f"[dash] no per-track curve for {path} ({type(e).__name__}: {e})")
         return None
@@ -1321,6 +1293,10 @@ def _track_curve_rate(path: str, track: str) -> float | None:
     d = df[df["track"] == track]
     if d.empty:
         return None
+    if d.attrs.get("first_per_env"):
+        if not {"off_track", "dt"} <= set(d.columns):
+            return None
+        return _holdout_counts(d)["clean"]
     grouped = d.groupby(["env", "episode"], observed=True)
     laps = grouped["progress_delta"].sum() / max(float(d["track_len"].iloc[0]), 1e-9)
     done = grouped["done"].any()
@@ -1376,7 +1352,7 @@ def learning_curve_series(
             # a holdout eval is only ever the final per-track point
             hold = os.path.join(directory, f"holdout_{track}.parquet")
             path = hold if os.path.isfile(hold) else path
-        value = _track_curve_rate(path, track) if os.path.isfile(path) else None
+        value = _track_curve_rate(ref, path, track) if os.path.isfile(path) else None
         if value is None:
             missing.append(int(frames))
             continue
@@ -1866,7 +1842,7 @@ def halt_points(ref: RunRef, track: str | None = None) -> tuple[list[dict], dict
     frames = []
     for path in _halt_sources(ref, track):
         try:
-            frames.append(telemetry.load_telemetry(path, columns=_HALT_COLUMNS))
+            frames.append(_eval_frames(ref, path, _HALT_COLUMNS))
         except Exception as e:  # noqa: BLE001
             print(f"[dash] no halts for {ref.name} ({type(e).__name__}: {e})")
     if not frames:
@@ -1882,12 +1858,17 @@ def halt_points(ref: RunRef, track: str | None = None) -> tuple[list[dict], dict
         labels.append("(unknown)")
         codes[codes < 0] = len(labels) - 1
     done_values = done.to_numpy(dtype=bool)
-    episodes = np.bincount(codes, weights=done_values.astype(float))
+    scored = (df["step"].to_numpy() == 0 if df.attrs.get("first_per_env")
+              else done_values)
+    episodes = np.bincount(codes, weights=scored.astype(float))
     totals = {
         str(label): {"halts": 0, "episodes": int(episodes[i])}
         for i, label in enumerate(labels)
     }
-    if "term_reason" in df.columns:
+    if df.attrs.get("first_per_env"):
+        halt = done_values & df.get("halt", df["off_track"]).to_numpy(dtype=bool)
+        exits = df.loc[halt, ["x", "y"]].astype(float)
+    elif "term_reason" in df.columns:
         halt = done_values & (df["term_reason"].to_numpy() == "off_track")
         exits = df.loc[halt, ["x", "y"]].astype(float)
     elif "off_track" in df.columns:
@@ -2215,23 +2196,20 @@ def compare_data(
     baseline: str | None,
     anchors_path: str | None = None,
     n_boot: int = 2000,
+    resampling: str = "seeds",
 ) -> dict[str, Any]:
     """Assemble the four rliable comparison views for the selected methods.
 
-    Scores are per-track clean-lap rates (tbdash._track_score). With a
-    readable anchors file they are normalized via stats.normalized_scores
-    (degenerate-span tracks masked and counted); without one the raw rates
-    are used and ``banner`` says normalisation is off and why.
-
     Args:
-        runs: Discovered runs; each joins the method named by its
-            group/variant (condition_name).
+        runs: Discovered runs grouped by the condition in the study index.
         methods: Condition names to compare (selection order kept).
         baseline: Condition the probability-of-improvement view pairs
             against; None or absent skips that view.
         anchors_path: Versioned anchors JSON; None or unreadable falls back
             to raw scores with a visible banner.
         n_boot: Bootstrap replicates for the CIs.
+        resampling: Bootstrap protocol forwarded to
+            :func:`stats.aggregate_table`.
 
     Returns:
         Dict with ``methods`` (kept, with data), ``baseline``,
@@ -2240,17 +2218,19 @@ def compare_data(
         rows), ``taus``, ``profile`` (method -> fraction array),
         ``improvement`` (method -> stats.prob_improvement dict),
         ``excluded`` (masked track names) and ``tracks``.
+
+    Raises:
+        ValueError: If a condition lacks a complete set of seed scores.
     """
     wanted = list(dict.fromkeys(methods))
-    raw: dict[str, dict[str, list[float]]] = {}
-    for ref in runs:
-        method = condition_name(ref)
-        if method not in wanted:
-            continue
-        for track, metrics in tbdash._as_dict(ref.record)["holdout"].items():
-            score = tbdash._track_score(metrics)
-            if math.isfinite(score):
-                raw.setdefault(method, {}).setdefault(track, []).append(score)
+    raw = tbdash._method_scores(
+        (
+            (method, tbdash._as_dict(ref.record))
+            for ref in runs
+            if (method := condition_name(ref)) in wanted
+        ),
+        resampling,
+    )
     kept_methods = [m for m in wanted if m in raw]
     tracks = sorted({t for by in raw.values() for t in by})
 
@@ -2265,14 +2245,14 @@ def compare_data(
         else:
             reason = f"no anchors file at {anchors_path}"
 
-    by_method: dict[str, dict[str, np.ndarray]] = {}
+    scores: dict[str, dict[str, Any]] = {}
     excluded: list[str] = []
     if anchors is not None:
         for method in kept_methods:
             norm = stats.normalized_scores(raw[method], anchors.floor, anchors.ceiling)
-            names = list(norm.scores)
-            by_method[method] = {
-                t: norm.scores[t] for i, t in enumerate(names) if norm.mask[i]
+            assert isinstance(norm.scores, dict)
+            scores[method] = {
+                t: v for t, v in norm.scores.items() if t not in norm.excluded
             }
             excluded.extend(norm.excluded)
         banner = (
@@ -2283,10 +2263,7 @@ def compare_data(
             f"{', '.join(sorted(set(excluded)))}."
         )
     else:
-        by_method = {
-            m: {t: np.asarray(v, dtype=float) for t, v in raw[m].items()}
-            for m in kept_methods
-        }
+        scores = {m: raw[m] for m in kept_methods}
         banner = (
             f"⚠️ **Normalisation OFF** — {reason}. Showing raw "
             "clean-lap/completion rates; scores are not comparable "
@@ -2294,27 +2271,35 @@ def compare_data(
             "analysis/anchors.py) to enable normalized views."
         )
 
-    iqm: dict[str, dict] = {}
-    profile: dict[str, np.ndarray] = {}
-    if by_method:
-        iqm = stats.aggregate_table(by_method, n_boot=n_boot, seed=0)
-        profile = stats.performance_profile(
-            {m: np.concatenate(list(by.values())) for m, by in by_method.items()}, _TAUS
-        )
+    scores = {m: per for m, per in scores.items() if per}
+    kept_methods = list(scores)
+    iqm = {}
+    profile = {}
+    if scores:
+        iqm = stats.aggregate_table(scores, n_boot=n_boot, resampling=resampling)
+        profile = stats.performance_profile(scores, _TAUS)
+    elif not raw:
+        banner = "Select at least one condition with per-track results."
 
     improvement: dict[str, dict] = {}
-    if baseline and baseline in by_method:
+    if baseline is not None and baseline in scores:
         for method in kept_methods:
             if method == baseline:
                 continue
             try:
                 improvement[method] = stats.prob_improvement(
-                    by_method[method], by_method[baseline], n_boot=n_boot, seed=0
+                    scores[method],
+                    scores[baseline],
+                    n_boot=n_boot,
+                    resampling=resampling,
                 )
-            except ValueError:
-                continue
-    if not kept_methods:
-        banner = "Select at least one condition with per-track results."
+            except ValueError as error:
+                banner += f" Comparison {method} vs {baseline} skipped — {error}."
+    # Only the strip plot needs unlabelled arrays.
+    by_method = {
+        m: {t: stats._score_array(v) for t, v in per.items()}
+        for m, per in scores.items()
+    }
     return {
         "methods": kept_methods,
         "baseline": baseline,
@@ -2717,7 +2702,7 @@ def track_checkpoint_rows(ref: RunRef) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for checkpoint in trajectory_checkpoints(ref):
         try:
-            df = telemetry.load_telemetry(checkpoint["path"], columns=_CHECKPOINT_COLUMNS)
+            df = _eval_frames(ref, checkpoint["path"], _CHECKPOINT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
             print(
                 f"[dash] checkpoint {checkpoint['path']} unreadable "
@@ -2740,7 +2725,7 @@ def track_checkpoint_rows(ref: RunRef) -> dict[str, list[dict]]:
     step = _record_step(ref)
     for path in sorted(glob.glob(os.path.join(ref.frames_dir or "", "holdout_*.parquet"))):
         try:
-            d = telemetry.load_telemetry(path, columns=_CHECKPOINT_COLUMNS)
+            d = _eval_frames(ref, path, _CHECKPOINT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
             print(
                 f"[dash] holdout {_track_from_path(path)!r} unreadable "
@@ -3302,7 +3287,7 @@ def _checkpoint_frames(
         if not path or not os.path.isfile(path):
             continue
         try:
-            df = telemetry.load_telemetry(path, columns=_CHECKPOINT_COLUMNS)
+            df = _eval_frames(ref, path, _CHECKPOINT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - an unreadable file is a view state
             print(f"[dash] checkpoint {path} unreadable ({type(e).__name__}: {e})")
             continue
@@ -3467,7 +3452,7 @@ def trajectory_payload(
         "error": None,
     }
     try:
-        df = telemetry.load_telemetry(path, columns=_TRAJ_COLUMNS)
+        df = _eval_frames(ref, path, _TRAJ_COLUMNS)
     except Exception as e:  # noqa: BLE001 - the panel states the failure
         return {**empty, "error": f"telemetry unreadable ({type(e).__name__}: {e})"}
     d = df[df["track"] == track] if "track" in df.columns else df
@@ -3812,11 +3797,8 @@ def _telemetry_tracks(path: str, df: pd.DataFrame) -> list[str]:
 def _holdout_counts(df: pd.DataFrame) -> dict:
     """Evaluator-shaped outcome counts from one holdout telemetry table.
 
-    The definitions match ``experiment.evaluator.aggregate_episodes``: only
-    episodes that ended inside the window count, completion is cumulative
-    progress reaching one track length, a halt is the terminal row's
-    ``off_track`` (the recorder's ``offtrack | flipped``), clean is completed
-    and not halted, and mean speed is the mean of progress / episode time.
+    Legacy files count finished episodes. First-attempt files retain every
+    recorded environment, including any cut short by the rollout window.
 
     Args:
         df: A ``holdout_<track>.parquet`` telemetry table.
@@ -3833,7 +3815,8 @@ def _holdout_counts(df: pd.DataFrame) -> dict:
     if missing:
         raise ValueError(f"missing columns {sorted(missing)}")
     done = df["done"].astype(bool)
-    if not done.any():
+    first = df.attrs.get("first_per_env", False)
+    if not first and not done.any():
         return {
             "episodes": 0,
             "completion": float("nan"),
@@ -3844,20 +3827,32 @@ def _holdout_counts(df: pd.DataFrame) -> dict:
     keys = ["env", "episode"]
     grouped = df.groupby(keys, observed=True)
     ended = grouped["done"].any()
-    progress = grouped["progress_delta"].sum()
+    if first:
+        # Match the evaluator's float32 addition order at lap boundaries.
+        progress = grouped["progress_delta"].agg(
+            lambda x: x.to_numpy(dtype=np.float32).cumsum()[-1]
+        )
+    else:
+        progress = grouped["progress_delta"].sum()
     track_len = grouped["track_len"].first()
     steps = grouped.size()
     dt = grouped["dt"].first()
-    terminal = df[done].groupby(keys, observed=True)["off_track"].max()
+    flag = "halt" if "halt" in df else "off_track"
+    terminal = df[done].groupby(keys, observed=True)[flag].max()
     halt = terminal.reindex(ended.index, fill_value=False).astype(bool)
     completed = (progress >= track_len) & ended
-    episodes = int(ended.sum())
+    target = df.attrs.get("laps_target")
+    reached = completed if target is None else (
+        (progress / track_len >= target - 1e-6) & ended
+    )
+    episodes = len(ended) if first else int(ended.sum())
+    speed = progress / (steps * dt)
     return {
         "episodes": episodes,
         "completion": float(completed.sum() / episodes),
-        "clean": float((completed & ~halt).sum() / episodes),
+        "clean": float((reached & ~halt).sum() / episodes),
         "halts": int(halt.sum()),
-        "mean_speed": float((progress / (steps * dt))[ended].mean()),
+        "mean_speed": float(speed.mean() if first else speed[ended].mean()),
     }
 
 
@@ -3887,7 +3882,7 @@ def holdout_payload(ref: RunRef) -> dict:
     found: list[str] = []
     for path in files:
         try:
-            df = telemetry.load_telemetry(path, columns=_HOLDOUT_COLUMNS)
+            df = _eval_frames(ref, path, _HOLDOUT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad track never hides the rest
             print(
                 f"[dash] holdout telemetry {_track_from_path(path)!r} unreadable "
@@ -3973,7 +3968,7 @@ def final_outcomes(ref: RunRef) -> list[dict]:
     final = os.path.join(directory, "final.parquet")
     if os.path.isfile(final):
         try:
-            df = telemetry.load_telemetry(final, columns=_COUNT_COLUMNS)
+            df = _eval_frames(ref, final, _COUNT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - an unreadable file is a view state
             print(f"[dash] final checkpoint unreadable ({type(e).__name__}: {e})")
             df = None
@@ -3990,7 +3985,7 @@ def final_outcomes(ref: RunRef) -> list[dict]:
                 }
     for path in sorted(glob.glob(os.path.join(directory, "holdout_*.parquet"))):
         try:
-            d = telemetry.load_telemetry(path, columns=_COUNT_COLUMNS)
+            d = _eval_frames(ref, path, _COUNT_COLUMNS)
         except Exception as e:  # noqa: BLE001 - one bad file never hides the rest
             print(
                 f"[dash] holdout {_track_from_path(path)!r} unreadable "
@@ -4473,7 +4468,7 @@ def improvement_figure(cmp: dict[str, Any]) -> go.Figure:
     )
     fig.add_hline(y=0.5, line_dash="dash", line_color="gray", annotation_text="parity")
     fig.update_layout(
-        title=f"Probability of improvement over {baseline} (95% CI, paired per track)",
+        title=f"Probability of improvement over {baseline} (95% CI)",
         yaxis_title="P(method > baseline)",
         yaxis_range=[0, 1.05],
         height=420,
@@ -4803,9 +4798,11 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
         """Header line: the study in scope, the counts, and the root path."""
         total = len(state["scan"])
         if state["study"]:
+            warning = tbdash.episode_rule_warning(ref.record for ref in state["runs"])
             return (
                 f"**`{state['study']}`** · {len(state['runs']):,} of {total:,} runs"
                 f" · root `{root}`"
+                + (f"\n\n{warning}" if warning else "")
             )
         return (
             f"**No study selected** · {total:,} runs in "
@@ -5032,14 +5029,16 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                 "on demand at this size. Press **Update comparison**.",
                 *empty,
             )
-        cmp = compare_data(
-            state["runs"], methods, baseline, anchors_path=state["anchors_path"]
-        )
+        try:
+            cmp = compare_data(
+                state["runs"], methods, baseline, anchors_path=state["anchors_path"]
+            )
+        except ValueError as error:
+            reason = f"Comparison unavailable — {error}"
+            return reason, *[_empty_fig(reason) for _ in range(4)]
         note = (
-            _analysis_note()
-            + f"\n\nComparing {len(cmp['methods'])} condition(s) against `{baseline}`"
-            + (f" · {cmp['banner']}" if cmp["normalized"] and cmp["excluded"] else "")
-            + "."
+            f"{cmp['banner']}\n\nComparing {len(cmp['methods'])} condition(s) "
+            f"against `{baseline}`."
         )
         return (
             note,
@@ -5420,13 +5419,11 @@ def build_app(root: str, anchors_path: str | None = None) -> gr.Blocks:
                 len(rows),
             )
         table = _top_df(comparison_table(selected, state["by_name"], track))
-        scores = selection_scores(selected, state["by_name"], track)
-        n_scored = sum(
-            1
-            for row in selected
-            if math.isfinite(row_objective(row, state["by_name"].get(row.name), track))
-        )
-        iqm = selection_iqm_figure(selection_iqm(scores, n_scored))
+        try:
+            scores = selection_scores(selected, state["by_name"], track)
+            iqm = selection_iqm_figure(selection_iqm(scores, len(selected)))
+        except ValueError as error:
+            iqm = _empty_fig(f"Selection IQM unavailable — {error}")
         series = []
         for row in selected[:CURVE_RUN_LIMIT]:
             ref = state["by_name"].get(row.name)

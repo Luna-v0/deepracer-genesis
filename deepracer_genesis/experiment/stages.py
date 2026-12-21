@@ -991,7 +991,7 @@ class Evaluation(Stage):
         real_tracks: holdout tracks evaluated independently after training
             (empty = no holdout eval). Pass e.g. ``TrackDataset().holdout``.
         eval_num_envs: parallel envs per eval rollout.
-        eval_episodes: episodes per eval (None derives from the rollout window).
+        eval_episodes: Reserved for compatibility. Each env scores one attempt.
         charts: render eval figures — periodic/holdout trajectory images and
             the run's ``charts/`` folder (matplotlib, optional extra). Output
             only: off changes no record, metric or checkpoint.

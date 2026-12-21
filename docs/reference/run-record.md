@@ -90,6 +90,19 @@ argument.
 For a dirty tree, rsl-rl also saves the diff of tracked files in `<run_dir>/git/*.diff`.
 It covers only the repo that holds the virtual environment.
 
+## Episode counting
+
+The evaluator writes `episode_rule = "first_per_env"` in `metrics`, each
+`eval_history` entry and each track in `holdout`. Older evaluator records
+without the key count all finished episodes. Compare runs within one rule.
+
+Each environment contributes one attempt from reset through the first terminal
+step. A short rollout can cut an attempt short. It counts toward `episodes` and
+`unfinished`, contributes its observed totals and earns no completion. It adds
+no halt or simulator timeout. Raw telemetry keeps later attempts for diagnostics.
+Filter to `episode == 0` to inspect scored attempts. Periodic telemetry may cover
+only a subset of environments.
+
 ## Reading
 
 `EvalRecord.load(path)` reads every record, old or foreign. A missing or null key gets

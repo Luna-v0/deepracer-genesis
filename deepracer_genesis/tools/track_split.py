@@ -1,3 +1,8 @@
 """Moved: the ML track split lives in deepracer_genesis.datasets.splits."""
 
-from ..datasets.splits import PRINTED_TRACKS, TrackDataset  # noqa: F401
+from deepracer_genesis.datasets.splits import (  # noqa: F401
+    PRINTED_TRACKS,
+    TrackDataset,
+    base_circuit,
+    is_reserved_circuit,
+)

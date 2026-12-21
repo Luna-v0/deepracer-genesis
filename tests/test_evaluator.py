@@ -20,7 +20,8 @@ def _streams(T, N):
 
 def test_no_completed_episode():
     m = aggregate_episodes(control_dt=0.02, track_length=L, **_streams(10, 4))
-    assert m == {"episodes": 0}
+    assert m["episodes"] == m["unfinished"] == 4
+    assert m["completion_rate"] == 0
 
 
 def test_single_episode_accounting():
@@ -57,16 +58,16 @@ def test_partial_trailing_episode_excluded():
     assert m["mean_return"] == 4.0             # trailing 6 steps not counted
 
 
-def test_accumulators_reset_between_episodes():
+def test_restart_does_not_change_first_result():
     s = _streams(8, 1)
     s["reward"][:, 0] = 1.0
     s["done"][2, 0] = True                     # 3 steps
     s["done"][6, 0] = True                     # 4 steps
     s["offtrack"][6, 0] = True
     m = aggregate_episodes(control_dt=0.02, track_length=L, **s)
-    assert m["episodes"] == 2
-    assert m["mean_return"] == 3.5
-    assert m["offtrack_rate"] == 0.5
+    assert m["episodes"] == 1
+    assert m["mean_return"] == 3
+    assert m["offtrack_rate"] == 0
 
 
 def test_cost_metrics():
@@ -127,7 +128,6 @@ def test_flip_after_lap_lowers_clean_too():
     s["done"][4, 0] = True
     flip = torch.zeros(10, 1, dtype=torch.bool)
     flip[4, 0] = True
-    s["offtrack"] = s["offtrack"] | flip       # pre-ORed, as evaluate_policy feeds
     m = aggregate_episodes(control_dt=0.02, track_length=L, **s, flipped=flip)
     assert m["completion_rate"] == 1.0
     assert m["clean_completion_rate"] == 0.0
@@ -170,5 +170,68 @@ def test_clean_leq_completion_on_random_streams():
         m = aggregate_episodes(control_dt=0.02, track_length=L, **s)
         assert "clean_completion_rate" in m
         assert m["clean_completion_rate"] <= m["completion_rate"] + 1e-9
-        # still additive: only the laps_target-era keys are appended after it
-        assert list(m)[-3:] == ["clean_completion_rate", "timeout_rate", "laps_completed"]
+        assert list(m)[-4:] == [
+            "clean_completion_rate", "unfinished", "timeout_rate", "laps_completed"
+        ]
+
+
+def test_five_crashes_and_one_clean_lap():
+    s = _streams(5, 2)
+    s["done"][:, 0] = True
+    s["offtrack"][:, 0] = True
+    s["done"][-1, 1] = True
+    s["progress_delta"][:, 1] = 4
+    s["progress_delta"][1:, 0] = 100
+    s["reward"][:] = 1
+    cost = torch.zeros(5, 2)
+    cost[:, 0] = 2
+    m = aggregate_episodes(
+        **s, control_dt=1, track_length=[10, 20], cost=cost, cost_budget=1
+    )
+    assert m["episodes"] == 2
+    assert m["mean_return"] == m["mean_episode_s"] == 3
+    assert m["mean_progress_m"] == 10
+    assert m["mean_speed_mps"] == 2
+    assert m["mean_laps"] == m["laps_completed"] == 0.5
+    assert m["lap_time_s"] == 5
+    assert m["completion_rate"] == m["clean_completion_rate"] == 0.5
+    assert m["halts"] == 1
+    assert m["offtrack_rate"] == m["halt_rate"] == 0.5
+    assert m["mean_cost"] == 1
+    assert m["cost_violation_rate"] == 0.5
+    assert m["budget_satisfied"] is True
+
+
+def test_first_terminals_only_with_lap_target():
+    from deepracer_genesis.analysis import telemetry
+
+    s = _streams(4, 2)
+    s["done"][1:, :] = True
+    s["progress_delta"][:] = 10
+    s["flipped"] = s["done"].clone()
+    s["flipped"][1, 1] = False
+    s["timeout"] = s["done"] & ~s["flipped"]
+    s["term_reason"] = torch.where(
+        s["flipped"], telemetry.TERM_FLIPPED, telemetry.TERM_TIMEOUT
+    )
+    m = aggregate_episodes(**s, control_dt=1, track_length=[10, 20], laps_target=2)
+    assert m["episodes"] == 2
+    assert m["completion_rate"] == 1
+    assert m["clean_completion_rate"] == 0
+    assert m["term_flipped"] == m["flips"] == m["term_timeout"] == 1
+    assert m["flip_rate"] == m["timeout_rate"] == 0.5
+
+
+def test_unfinished_first_attempt_remains_in_denominator():
+    s = _streams(4, 2)
+    s["done"][1, 0] = True
+    s["progress_delta"][:, 0] = 5
+    s["reward"][:, 1] = -1
+    m = aggregate_episodes(**s, control_dt=1, track_length=L)
+    assert m["episodes"] == 2
+    assert m["unfinished"] == 1
+    assert m["mean_return"] == -2
+    assert m["mean_episode_s"] == 3
+    assert m["mean_speed_mps"] == 2.5
+    assert m["completion_rate"] == m["clean_completion_rate"] == 0.5
+    assert m["halt_rate"] == m["timeout_rate"] == 0

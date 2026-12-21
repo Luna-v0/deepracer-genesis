@@ -1,9 +1,4 @@
-"""Known-answer tests for the local rliable-style statistics module.
-
-Hand-computed values for the IQM, performance profile, two-anchor
-normalization (incl. degenerate-task masking), the two-level stratified
-bootstrap CI and the paired probability of improvement.
-"""
+"""Known answers for fixed-anchor scores and training-seed intervals."""
 
 import numpy as np
 import pytest
@@ -95,15 +90,38 @@ def test_bootstrap_ci_brackets_stat_and_widens_with_fewer_tasks():
     """The CI contains the point estimate and grows when a task is dropped."""
     full = {"t1": [0.19, 0.20, 0.21], "t2": [0.49, 0.50, 0.51],
             "t3": [0.79, 0.80, 0.81]}
-    lo, hi, point = stats.stratified_bootstrap_ci(full, n_boot=2000, seed=0)
+    lo, hi, point = stats.stratified_bootstrap_ci(
+        full, n_boot=2000, seed=0, resampling="tracks_and_runs"
+    )
     assert lo <= point <= hi
     assert point == pytest.approx(stats.iqm(np.concatenate(list(full.values()))))
     subset = {"t1": full["t1"], "t3": full["t3"]}   # drop the middle task
-    lo2, hi2, _ = stats.stratified_bootstrap_ci(subset, n_boot=2000, seed=0)
+    lo2, hi2, _ = stats.stratified_bootstrap_ci(
+        subset, n_boot=2000, seed=0, resampling="tracks_and_runs"
+    )
     assert (hi2 - lo2) > (hi - lo)
     # determinism: same seed -> same interval
-    assert stats.stratified_bootstrap_ci(full, n_boot=200, seed=7) == \
-        stats.stratified_bootstrap_ci(full, n_boot=200, seed=7)
+    assert stats.stratified_bootstrap_ci(
+        full, n_boot=200, seed=7, resampling="tracks_and_runs"
+    ) == stats.stratified_bootstrap_ci(
+        full, n_boot=200, seed=7, resampling="tracks_and_runs"
+    )
+
+
+def test_bootstrap_ci_keeps_tracks_fixed():
+    """The thesis protocol keeps track values fixed while resampling seeds."""
+    runs = {
+        "low_track": dict.fromkeys(range(4), 0.1),
+        "high_track": dict.fromkeys(range(4), 0.9),
+    }
+
+    lo, hi, point = stats.stratified_bootstrap_ci(runs, n_boot=500, seed=0)
+    assert (lo, hi) == (point, point)
+
+    generalised = stats.stratified_bootstrap_ci(
+        runs, n_boot=500, seed=0, resampling="tracks_and_runs"
+    )
+    assert generalised[1] > generalised[0]
 
 
 def test_bootstrap_ci_rejects_empty_input():
@@ -116,30 +134,30 @@ def test_bootstrap_ci_rejects_empty_input():
 
 def test_prob_improvement_dominance_and_ties():
     """Dominating arm scores 1.0, identical arms score 0.5."""
-    a = {"t1": [1.0, 1.0], "t2": [0.9, 1.0]}
-    b = {"t1": [0.0, 0.1], "t2": [0.0, 0.2]}
+    a = {"t1": {7: 1.0, 8: 1.0}, "t2": {8: 0.9, 7: 1.0}}
+    b = {"t1": {8: 0.0, 7: 0.1}, "t2": {7: 0.0, 8: 0.2}}
     out = stats.prob_improvement(a, b, n_boot=200, seed=0)
     assert out["prob"] == 1.0
     assert out["ci"][0] == pytest.approx(1.0)
     assert out["n_tasks"] == 2
-    same = {"t1": [0.4, 0.6], "t2": [0.5]}
+    same = {"t1": {7: 0.4, 8: 0.6}, "t2": {8: 0.5, 7: 0.1}}
     tie = stats.prob_improvement(same, same, n_boot=200, seed=0)
     assert tie["prob"] == pytest.approx(0.5)
-    # bootstrap run-resamples differ between the two arms, so the tie CI
-    # legitimately has width — it must just contain the 0.5 point estimate
-    assert tie["ci"][0] <= 0.5 <= tie["ci"][1]
+    assert tie["ci"] == (0.5, 0.5)
 
 
 def test_prob_improvement_midway_and_paired_by_task():
     """A mixed arm lands strictly between 0.5 and 1, pairing per task."""
-    a = {"t1": [1.0], "t2": [0.0]}
-    b = {"t1": [0.0], "t2": [1.0]}
+    a = {"t1": {10: 1.0}, "t2": {10: 0.0}}
+    b = {"t1": {10: 0.0}, "t2": {10: 1.0}}
     out = stats.prob_improvement(a, b, n_boot=200, seed=0)
-    assert out["prob"] == pytest.approx(0.5)        # wins one task, loses one
+    assert out["prob"] == pytest.approx(0.5)  # wins one task, loses one
     c = {"t1": [1.0, 0.5], "shared": [0.7]}
     d = {"t1": [0.4, 0.6], "shared": [0.9], "only_d": [0.1]}
-    out2 = stats.prob_improvement(c, d, n_boot=200, seed=0)
-    assert out2["n_tasks"] == 2                     # only_d not paired
+    out2 = stats.prob_improvement(
+        c, d, n_boot=200, seed=0, resampling="tracks_and_runs"
+    )
+    assert out2["n_tasks"] == 2  # only_d not paired
     assert 0.0 < out2["prob"] < 1.0
     assert out2["ci"][0] <= out2["prob"] <= out2["ci"][1]
     with pytest.raises(ValueError):
@@ -152,23 +170,121 @@ def test_aggregate_table_orders_methods_and_brackets_iqm():
         "dr": {"t1": [0.8, 0.82], "t2": [0.6, 0.62], "t3": [0.4, 0.42]},
         "nodr": {"t1": [0.3, 0.32], "t2": [0.2, 0.22], "t3": [0.1, 0.12]},
     }
+    runs = {
+        m: {t: dict(enumerate(v)) for t, v in per.items()} for m, per in runs.items()
+    }
     floor = {t: 0.0 for t in ("t1", "t2", "t3")}
     ceiling = {t: 1.0 for t in ("t1", "t2", "t3")}
-    table = stats.aggregate_table(runs, floor=floor, ceiling=ceiling,
-                                  n_boot=500, seed=0)
+    table = stats.aggregate_table(
+        runs, floor=floor, ceiling=ceiling, n_boot=500, seed=0
+    )
     assert set(table) == {"dr", "nodr"}
     assert table["dr"]["iqm"] > table["nodr"]["iqm"]
     for row in table.values():
-        assert set(row) >= {"iqm", "mean", "median", "ci", "n_tasks",
-                            "n_runs", "n_excluded_tasks"}
+        assert set(row) >= {
+            "iqm",
+            "mean",
+            "median",
+            "ci",
+            "n_tasks",
+            "n_runs",
+            "n_excluded_tasks",
+        }
         lo, hi = row["ci"]
         assert lo <= row["iqm"] <= hi
         assert row["n_runs"] == 6
     # degenerate task excluded from every method and attributed
     ceiling["t3"] = 0.01
-    table2 = stats.aggregate_table(runs, floor=floor, ceiling=ceiling,
-                                   n_boot=200, seed=0)
+    table2 = stats.aggregate_table(
+        runs, floor=floor, ceiling=ceiling, n_boot=200, seed=0
+    )
     assert table2["dr"]["n_excluded_tasks"] == 1
     assert table2["dr"]["n_tasks"] == 2
     with pytest.raises(ValueError):
         stats.aggregate_table(runs, floor=floor)
+
+
+def test_same_draw_on_all_tracks_even_if_mapping_order_differs():
+    """Complementary track scores must sum to one in every replicate."""
+    scores = {"a": {7: 0, 42: 1}, "b": {42: 0, 7: 1}}
+    assert stats.stratified_bootstrap_ci(scores, np.mean, n_boot=100) == (0.5,) * 3
+    lo, hi, point = stats.stratified_bootstrap_ci(
+        scores, np.mean, n_boot=500, resampling="runs_within_tracks"
+    )
+    assert lo < point < hi
+    # Anonymous arrays still work in the two explicitly selected protocols.
+    arrays = {k: list(v.values()) for k, v in scores.items()}
+    for mode in ("runs_within_tracks", "tracks_and_runs"):
+        assert stats.stratified_bootstrap_ci(
+            arrays, n_boot=30, resampling=mode
+        ) == stats.stratified_bootstrap_ci(scores, n_boot=30, resampling=mode)
+
+
+@pytest.mark.parametrize(
+    ("scores", "reason"),
+    [
+        ({"x": [1, 2], "y": [3, 4]}, "seed: score"),
+        ({"x": {7: 0, 9: 1}, "y": {7: 1}}, "mismatched training seeds"),
+        ({"x": {7: 0}, "y": {9: 1}}, "mismatched training seeds"),
+        ({"x": {7: 0, 9: np.nan}}, "finite score"),
+        ({"x": {7: np.inf}}, "finite score"),
+        ({"x": {None: 1}}, "integer training seed"),
+        ({"x": {}}, "non-empty"),
+        ({"x": {7: 1}, (0, "y"): {7: 0}}, "round number"),
+    ],
+)
+def test_seed_alignment_is_required(scores, reason):
+    with pytest.raises(ValueError, match=reason):
+        stats.stratified_bootstrap_ci(scores)
+    with pytest.raises(ValueError, match=reason):
+        stats.aggregate_table({"arm": scores})
+
+
+def test_campaign_draws_independent_seeds_per_round_and_pools_before_iqm():
+    """Replay the 5×5 design by hand, reusing seed IDs between rounds."""
+    cells = np.arange(5 * 11 * 5, dtype=float).reshape(5, 11, 5) ** 2
+    scores = {
+        (r, f"track_{11 * r + j}"): dict(enumerate(row))
+        for r, fold in enumerate(cells)
+        for j, row in enumerate(fold)
+    }
+    rng = np.random.default_rng(13)
+    reps = []
+    for _ in range(200):
+        parts = [fold[:, rng.integers(5, size=5)] for fold in cells]
+        reps.append(stats.iqm(np.concatenate(parts)))
+    expected = (*np.quantile(reps, [0.025, 0.975]), stats.iqm(cells))
+    assert stats.stratified_bootstrap_ci(scores, n_boot=200, seed=13) == expected
+    table = stats.aggregate_table({"arm": scores}, n_boot=200, seed=13)
+    assert table["arm"]["ci"] == expected[:2]
+
+
+def test_anchors_preserve_seed_ids_and_drop_only_masked_tracks():
+    scores = {"a": {42: 2, 7: 0}, "b": {7: 4, 42: 0}, "invalid": {7: 1, 42: 1}}
+    floor = dict.fromkeys(scores, 0)
+    ceiling = {"a": 2, "b": 4, "invalid": 0}
+    norm = stats.normalized_scores(scores, floor, ceiling)
+    assert norm.scores["a"] == {42: 1, 7: 0}
+    assert norm.scores["b"] == {7: 1, 42: 0}
+    row = stats.aggregate_table({"arm": scores}, floor, ceiling, n_boot=100)["arm"]
+    assert row["ci"] == (0.5, 0.5)
+    assert row["n_excluded_tasks"] == 1
+    masked = stats.aggregate_table({"arm": scores}, floor, floor)["arm"]
+    assert np.isnan(masked["ci"]).all()
+
+
+def test_probability_pairs_tracks_and_seeds_but_retains_all_pairs_point():
+    a = {"x": {1: 1, 2: 3}, "y": {2: 1, 1: 3}}
+    b = {"y": {1: 2, 2: 2}, "x": {2: 2, 1: 2}}
+    assert stats.prob_improvement(a, b, n_boot=100)["ci"] == (0.5, 0.5)
+    # Both matched pairs win. Three of the four cross-pairs win.
+    c = {"x": {2: 2, 1: 0}}
+    assert stats.prob_improvement({"x": a["x"]}, c, n_boot=100)["prob"] == 0.75
+    with pytest.raises(ValueError, match="identical tracks"):
+        stats.prob_improvement(a, c)
+    with pytest.raises(ValueError, match="mismatched training seeds"):
+        stats.prob_improvement({"x": {1: 0, 3: 0}}, c)
+    historical = stats.prob_improvement(
+        a, a, n_boot=200, resampling="runs_within_tracks"
+    )
+    assert historical["ci"][0] < 0.5 < historical["ci"][1]

@@ -113,7 +113,8 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
 
     spectator_frames, onboard_frames = [], []
     streams = {k: [] for k in ("reward", "done", "progress_delta", "offtrack",
-                               "flipped")}
+                               "flipped", "nonfinite", "timeout")}
+    missing = torch.zeros(n, dtype=torch.bool, device=sim.device)
     with torch.no_grad():
         for _ in range(steps):
             td = sim.get_observations().clone()
@@ -123,7 +124,9 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
             streams["reward"].append(rew.clone())
             streams["done"].append(dones.clone())
             streams["progress_delta"].append(info["progress_delta"])
-            streams["offtrack"].append(info["offtrack"] | info["flipped"])
+            streams["offtrack"].append(info["offtrack"])
+            streams["nonfinite"].append(info.get("nonfinite", missing))
+            streams["timeout"].append(info.get("time_out", missing))
             streams["flipped"].append(info["flipped"])
             spectator_frames.append(sim.render_spectator())
             if sim.vision:
@@ -131,6 +134,7 @@ def rollout_video(target, *, root: str = "runs", ckpt: str | None = None,
                     (sim.image_buf[0].permute(1, 2, 0) * 255).byte().cpu().numpy())
 
     metrics = aggregate_episodes(control_dt=sim.dt,
+                                 laps_target=getattr(sim, "laps_target", None),
                                  track_length=sim.track.total_len_env,
                                  **{k: torch.stack(v) for k, v in streams.items()})
     print(f"[visualize] {suffix}: "
