@@ -26,7 +26,7 @@ from deepracer_genesis.perception.model import PerceptionCNN, save_checkpoint
 from deepracer_genesis.perception.schema import (
     CHECKPOINT_KEY, DIGEST_KEY, METADATA_KEY, SIDECAR_NAME, VERSION_KEY,
     SchemaError, SchemaMismatchError, read_schema_from_onnx, read_sidecar,
-    verify_artefact_schema, write_sidecar)
+    verify_artefact_schema, write_onnx_metadata, write_sidecar)
 
 out = sys.argv[1]
 torch.manual_seed(0)
@@ -140,6 +140,23 @@ report["dict_payload"] = {
     "version": read_schema_from_onnx(dict_path).schema_version,
     "channels": list(read_schema_from_onnx(dict_path).channel_names),
 }
+
+# --- stamping keeps every property the schema does not own -----------------
+kept = os.path.join(out, "kept.onnx")
+shutil.copy(os.path.join(out, "v1", "perception.onnx"), kept)
+model = onnx.load(kept)
+for prop in model.metadata_props:
+    if prop.key == DIGEST_KEY:
+        prop.value = "stale"
+for key, value in (("deploy.contract", "{}"), ("author", "someone else")):
+    entry = model.metadata_props.add()
+    entry.key, entry.value = key, value
+onnx.save(model, kept)
+write_onnx_metadata(kept, read_sidecar(os.path.join(out, "v1", SIDECAR_NAME)))
+pairs = [(p.key, p.value) for p in onnx.load(kept).metadata_props]
+report["restamped"] = {
+    "props": dict(pairs), "count": len(pairs),
+    "version": read_schema_from_onnx(kept).schema_version}
 
 print("REPORT:" + json.dumps(report))
 """
@@ -257,3 +274,12 @@ def test_bare_state_dict_still_exports_with_a_schema(report):
 def test_in_memory_state_dict_exports_with_a_schema(report):
     assert report["dict_payload"]["version"] == "perception-features/1"
     assert report["dict_payload"]["channels"] == report["bare"]["channels"]
+
+
+def test_stamping_a_schema_keeps_the_other_metadata(report):
+    """PROBLEMS P15: the writer erased properties written by other tools."""
+    restamped = report["restamped"]
+    assert restamped["props"]["deploy.contract"] == "{}"
+    assert restamped["props"]["author"] == "someone else"
+    assert restamped["count"] == len(restamped["props"]) == 6    # 4 own keys + 2
+    assert restamped["version"] == "perception-features/1"
