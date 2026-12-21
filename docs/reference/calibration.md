@@ -7,9 +7,14 @@ numbers are written down, so a value can be traced back to its measurement or
 recognised as a choice or a placeholder. The code carries a short version of
 the same note at each definition and points here.
 
-The values are set in `examples/camera.py` (the module constants and
-`CameraCarCalibrated`). The knobs themselves default to off, and nothing on
-this page changes a default.
+The values live in `deepracer_genesis/measurements.py` — the single source of
+truth. Every field there carries its status, session, method and a pointer to
+its section on this page; the calibrated example
+(`examples/camera.py::CameraCarCalibrated`) and the downstream studies'
+configs resolve from it, with `measurements.override()` / `using()` as the
+explicit per-experiment control surface and `measurements.generic()` for the
+uncalibrated defaults. Outside the calibrated path the knobs themselves
+default to off, and nothing on this page changes a default.
 
 **Status**:
 
