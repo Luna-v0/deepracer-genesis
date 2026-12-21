@@ -110,6 +110,15 @@ def test_a_flip_on_the_target_step_is_not_a_success():
     assert env.reset_buf.tolist() == [False, True, False]
 
 
+def test_each_track_times_out_at_its_own_guard():
+    guards = lap_guard_steps(lap_guard_s(torch.tensor([8.0, 21.7, 60.0]), 3), DT)
+    env = _StubEnv([0.5, 1.0, 2.9], max_episode_length=guards)
+    env.episode_length_buf.fill_(guards[1])
+    mdp.check_termination(env)
+    assert env.time_out_buf.tolist() == [True, True, False]
+    assert torch.equal(env.reset_buf, env.time_out_buf)
+
+
 def test_time_cap_is_a_timeout_not_a_success():
     env = _StubEnv([0.5, 1.0, 2.9], episode_length_buf=1000)
     mdp.check_termination(env)

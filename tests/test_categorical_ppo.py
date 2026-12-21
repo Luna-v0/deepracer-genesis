@@ -9,6 +9,7 @@ from deepracer_genesis.algorithms.categorical_ppo import (
     CategoricalActorCritic,
     CategoricalPPOConfig,
     DiscretePolicy,
+    _collect,
     _sample_with,
     _update,
     gae,
@@ -100,3 +101,45 @@ def test_discrete_spec_carries_the_normalized_table():
     assert len(spec.policy.actions) == len(table)
     for s, t in spec.policy.actions:
         assert -1.0 <= s <= 1.0 and -1.0 <= t <= 1.0
+
+
+@pytest.mark.parametrize("reuse_buffer", [False, True])
+@pytest.mark.parametrize("at_cap", [False, True])
+def test_collect_bootstraps_only_truncations(reuse_buffer, at_cap):
+    class Sim:
+        # Timeout, lap success, off-track and a continuing episode.
+        reward = torch.ones(4)
+        step_count = 0
+
+        def get_observations(self):
+            return {"state": torch.full((4, 1), 4.0 + 10 * self.step_count)}
+
+        def step(self, actions):
+            self.step_count += 1
+            if not reuse_buffer:
+                self.reward = torch.empty(4)
+            self.reward.fill_(self.step_count)
+            if self.step_count == 1:
+                done = torch.tensor([True, True, True, False])
+                self.step_info = {
+                    "success": torch.tensor([False, True, False, False]),
+                    "offtrack": torch.tensor([False, False, True, False]),
+                }
+                extras = {"time_outs": torch.tensor([True, at_cap, at_cap, False])}
+            else:
+                done = torch.ones(4, dtype=torch.bool)
+                extras = {}
+            return self.get_observations(), self.reward, done, extras
+
+    sim = Sim()
+    model = CategoricalActorCritic(1, 2, hidden=())
+    with torch.no_grad():
+        model.v.weight.fill_(1)
+    cfg = CategoricalPPOConfig(horizon=2, gamma=0.5, lam=1.0)
+    _, _, _, values, rewards, dones, raw_sum = _collect(sim, model, cfg, None, "cpu")
+    _, returns = gae(rewards, values, dones, torch.full((4,), 99.0), cfg.gamma, cfg.lam)
+    # Timeout uses the pre-step V=4 exactly once. Only the live row sees step 2.
+    assert returns[0].tolist() == [3.0, 1.0, 1.0, 2.0]
+    assert returns[1].tolist() == [2.0] * 4
+    assert sim.reward.tolist() == [2.0] * 4
+    assert raw_sum.tolist() == [3.0] * 4

@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from deepracer_genesis.algorithms.rsl_rl import learn
+
 from ..physics.limits import MAX_SPEED
 from ..seeding import seed_everything
 from .evaluator import EvalRecord, episode_guard_block, evaluate_policy
@@ -768,7 +770,7 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     first = True
     while done_iters < total_iters:
         chunk = min(eval_iters or total_iters, total_iters - done_iters)
-        runner.learn(num_learning_iterations=chunk, init_at_random_ep_len=first)
+        learn(runner, num_learning_iterations=chunk, init_at_random_ep_len=first)
         first = False
         done_iters += chunk
         frames = done_iters * per_iter
@@ -1042,7 +1044,7 @@ def run_distill(
     first = start_iter == 0
     while done_iters < total_iters:
         chunk = min(eval_iters or total_iters, total_iters - done_iters)
-        runner.learn(num_learning_iterations=chunk, init_at_random_ep_len=first)
+        learn(runner, num_learning_iterations=chunk, init_at_random_ep_len=first)
         first = False
         done_iters += chunk
         frames = done_iters * per_iter
