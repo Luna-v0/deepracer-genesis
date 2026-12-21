@@ -347,13 +347,13 @@ def run_categorical(spec, root: str = "runs", on_eval=None,
     while done_iters < total_iters:
         chunk = min(eval_iters or total_iters, total_iters - done_iters)
         for _ in range(chunk):
-            states, idx, logp, values, rewards, dones = _collect(
+            states, idx, logp, values, rewards, dones, raw_sum = _collect(
                 sim, model, cfg, gen, device)
             with torch.no_grad():
                 last_value = model(sim.get_observations()["state"])[1]
             adv, ret = gae(rewards, values, dones, last_value, cfg.gamma, cfg.lam)
             _update(model, opt, cfg, states, idx, logp, adv, ret)
-            ep_rew += rewards.sum(dim=0)
+            ep_rew += raw_sum
             finished = dones.any(dim=0)
             if bool(finished.any()):
                 ep_rew_sum += float(ep_rew[finished].sum())
@@ -411,32 +411,48 @@ def _collect(sim, model, cfg: CategoricalPPOConfig, gen, device: str) -> tuple:
     Args:
         sim: The DeepRacer env.
         model: The actor-critic.
-        cfg: Loop config (``horizon``).
+        cfg: Loop config (``horizon`` and ``gamma``).
         gen: Policy-stream generator.
         device: Torch device string.
 
     Returns:
-        ``(states, actions, logp, values, rewards, dones)`` with ``states``
-        ``(T, N, D)``, ``actions``/``logp``/``values``/``rewards`` ``(T, N)``
-        and ``dones`` ``(T, N)`` bool.
+        ``(states, actions, logp, values, rewards, dones, raw_sum)``. States
+        have shape (T, N, D), raw reward sums (N,), and other tensors (T, N).
+        Rewards include the timeout bootstrap for GAE.
     """
     states, rewards, dones, logps, values, acts = ([] for _ in range(6))
+    timeouts = []
     obs = sim.get_observations()["state"].clone()
     for _ in range(cfg.horizon):
         with torch.no_grad():
             idx, logp, _ent, value = model.act(obs, gen)
-            _, rew, done, _ = sim.step(idx)
+            _, rew, done, extras = sim.step(idx)
             next_obs = sim.get_observations()["state"].clone()
+        # A terminal can coincide with the cap. Use the pre-reset flags so
+        # success and failure still end the return on that step.
+        timeout = extras.get("time_outs")
+        if timeout is None:
+            timeout = torch.zeros_like(done, dtype=torch.bool)
+        else:
+            timeout = timeout.to(device=device, dtype=torch.bool, copy=True)
+            info = getattr(sim, "step_info", {})
+            for key in ("success", "offtrack", "flipped", "nonfinite"):
+                if key in info:
+                    timeout &= ~info[key]
+        timeouts.append(timeout)
         states.append(obs)
-        rewards.append(rew)
-        dones.append(done)
+        rewards.append(rew.clone())  # The simulator reuses rew_buf.
+        dones.append(done.clone())
         logps.append(logp)
         values.append(value)
         acts.append(idx)
         obs = next_obs
+    raw = torch.stack(rewards)
+    estimates = torch.stack(values)
+    # Match rsl-rl PPO's pre-step value. Keep done set to cut GAE at reset.
+    targets = raw + cfg.gamma * (estimates * torch.stack(timeouts))
     return (torch.stack(states), torch.stack(acts), torch.stack(logps),
-            torch.stack(values), torch.stack(rewards),
-            torch.stack(dones).bool())
+            estimates, targets, torch.stack(dones).bool(), raw.sum(dim=0))
 
 
 def _update(model, opt, cfg: CategoricalPPOConfig, states, actions, old_logp,
