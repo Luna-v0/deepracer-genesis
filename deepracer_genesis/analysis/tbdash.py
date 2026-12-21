@@ -132,7 +132,6 @@ def _as_dict(record: EvalRecord | dict) -> dict:
         raw = {k: record.get(k) for k in keys}
     raw["spec_id"] = raw["spec_id"] or ""
     raw["spec"] = raw["spec"] or {}
-    raw["seed"] = int(raw["seed"] or 0)
     raw["metrics"] = raw["metrics"] or {}
     raw["eval_history"] = raw["eval_history"] or []
     raw["holdout"] = raw["holdout"] or {}
@@ -1103,7 +1102,7 @@ def _log_hparams(writer: SummaryWriter,
         hparams: dict[str, Any] = {
             "run": name,
             "worst_track": _worst_track(data) or "-",
-            "seed": data["seed"],
+            "seed": data["seed"] if data["seed"] is not None else "unknown",
             "spec_id": str(data["spec_id"]),
         }
         metrics = {"dashboard/score": float(score) if math.isfinite(score) else 0.0,
@@ -1130,25 +1129,42 @@ def _method_of(run_name: str, data: dict) -> str:
     return str(data["variant"] or data["group"] or run_name)
 
 
-def _method_scores(runs: dict[str, EvalRecord | dict],
-                   ) -> dict[str, dict[str, list[float]]]:
-    """Collect per-method, per-track clean-lap scores across all runs.
-
-    Args:
-        runs: Run name -> record mapping.
-
-    Returns:
-        Method -> track -> list of finite scores (one per run of that method
-        that evaluated the track).
-    """
-    out: dict[str, dict[str, list[float]]] = {}
-    for name, record in runs.items():
-        data = _as_dict(record)
-        per = out.setdefault(_method_of(name, data), {})
-        for track, metrics in data["holdout"].items():
-            s = _track_score(metrics)
-            if math.isfinite(s):
-                per.setdefault(track, []).append(s)
+def _method_scores(
+    records: Iterable[tuple[str, dict]], resampling: str
+) -> dict[str, dict[str, Any]]:
+    """Collect (method, record) pairs for one round without inventing seed IDs."""
+    stats._validate_resampling(resampling)
+    out: dict[str, dict[str, Any]] = {}
+    seen: dict[str, set[int]] = {}
+    for method, data in records:
+        holdout = data["holdout"]
+        per = out.setdefault(method, {})
+        if resampling == "seeds":
+            seed = data["seed"]
+            if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+                raise ValueError(f"{method!r} needs an integer training seed per run")
+            seeds = seen.setdefault(method, set())
+            if seed in seeds:
+                raise ValueError(
+                    f"{method!r} has duplicate training seed {seed}. "
+                    "Supply one record per seed in a single round."
+                )
+            if not holdout or (seeds and per.keys() != holdout.keys()):
+                raise ValueError(
+                    f"{method!r} seed {seed} needs scores on the same fixed tracks "
+                    "as every other seed in this round"
+                )
+            seeds.add(seed)
+        for track, metrics in holdout.items():
+            score = _track_score(metrics)
+            if resampling == "seeds":
+                if not math.isfinite(score):
+                    raise ValueError(
+                        f"{method!r} track {track!r} lacks a score for seed {seed}"
+                    )
+                per.setdefault(track, {})[seed] = score
+            elif math.isfinite(score):
+                per.setdefault(track, []).append(score)
     return {m: per for m, per in out.items() if per}
 
 
@@ -1223,7 +1239,7 @@ def _iqm_figure(table: dict[str, dict], baseline: str | None,
                       for i in range(len(methods))],
         error_y={"type": "data", "symmetric": False, "array": err_up,
                      "arrayminus": err_dn, "color": "#222", "thickness": 2, "width": 6},
-        text=[f"n={table[m]['n_runs']}" for m in methods],
+        text=[f"{table[m]['n_runs']} scores" for m in methods],
         textposition="outside"))
     fig.add_trace(go.Scatter(
         x=methods, y=[_num(table[m]["mean"]) for m in methods],
@@ -1245,7 +1261,7 @@ def _iqm_figure(table: dict[str, dict], baseline: str | None,
         "Normalized IQM with 95% stratified bootstrap CI", note))
 
 
-def _profile_figure(norm_by_method: dict[str, dict[str, np.ndarray]],
+def _profile_figure(norm_by_method: dict[str, dict[str, Any]],
                     note: str) -> go.Figure:
     """Performance profile: fraction of runs at or above tau, per condition.
 
@@ -1257,12 +1273,15 @@ def _profile_figure(norm_by_method: dict[str, dict[str, np.ndarray]],
         The plotly figure.
     """
     go = _require_plotly()
-    flat = np.concatenate([v for per in norm_by_method.values()
-                           for v in per.values() if v.size])
+    flat = np.concatenate([
+        stats._score_array(v) for per in norm_by_method.values() for v in per.values()
+    ])
     lo_t = min(0.0, float(np.nanmin(flat))) if flat.size else 0.0
     hi_t = max(1.0, float(np.nanmax(flat))) if flat.size else 1.0
     taus = np.linspace(lo_t, hi_t, 25)
-    prof = stats.performance_profile(norm_by_method, taus)
+    prof = stats.performance_profile(
+        {m: v for m, v in norm_by_method.items() if v}, taus
+    )
     fig = go.Figure()
     for i, (method, fracs) in enumerate(sorted(prof.items())):
         fig.add_trace(go.Scatter(
@@ -1274,9 +1293,9 @@ def _profile_figure(norm_by_method: dict[str, dict[str, np.ndarray]],
     return _agg_layout(fig, _subtitle("Performance profile", note))
 
 
-def _prob_improvement_figure(norm_by_method: dict[str, dict[str, np.ndarray]],
+def _prob_improvement_figure(norm_by_method: dict[str, dict[str, Any]],
                              baseline: str, note: str, n_boot: int,
-                             seed: int) -> go.Figure:
+                             seed: int, resampling: str) -> go.Figure | None:
     """P(improvement over the baseline) per condition, with bootstrap CIs.
 
     Args:
@@ -1285,20 +1304,30 @@ def _prob_improvement_figure(norm_by_method: dict[str, dict[str, np.ndarray]],
         note: Anchors subtitle text.
         n_boot: Bootstrap replicates per pair.
         seed: RNG seed.
+        resampling: Bootstrap protocol for both arms.
 
     Returns:
-        The plotly figure.
+        The figure if at least one comparison is possible.
     """
     go = _require_plotly()
     b = norm_by_method[baseline]
-    methods = [m for m in sorted(norm_by_method) if m != baseline]
-    probs, ups, dns = [], [], []
-    for m in methods:
-        r = stats.prob_improvement(norm_by_method[m], b, n_boot=n_boot,
-                                   seed=seed)
+    methods, probs, ups, dns = [], [], [], []
+    for m in sorted(norm_by_method):
+        if m == baseline:
+            continue
+        try:
+            r = stats.prob_improvement(
+                norm_by_method[m], b, n_boot=n_boot, seed=seed, resampling=resampling
+            )
+        except ValueError as error:
+            print(f"[tbdash] comparison {m} vs {baseline} skipped — {error}")
+            continue
+        methods.append(m)
         probs.append(r["prob"])
         ups.append(max(r["ci"][1] - r["prob"], 0.0))
         dns.append(max(r["prob"] - r["ci"][0], 0.0))
+    if not methods:
+        return None
     fig = go.Figure()
     fig.add_trace(go.Bar(
         y=methods, x=probs, orientation="h", name="P(improvement)",
@@ -1317,8 +1346,8 @@ def _prob_improvement_figure(norm_by_method: dict[str, dict[str, np.ndarray]],
 
 
 def _normalized_distribution_figure(
-        score_by: dict[str, dict[str, list[float]]],
-        norm_by_method: dict[str, dict[str, np.ndarray]],
+        score_by: dict[str, dict[str, Any]],
+        norm_by_method: dict[str, dict[str, Any]],
         note: str) -> go.Figure:
     """Per-track violins of every run's score, raw vs normalized side by side.
 
@@ -1341,7 +1370,7 @@ def _normalized_distribution_figure(
         color = METHOD_COLORS[i % len(METHOD_COLORS)]
         for panel, source in ((1, score_by[m]), (2, norm_by_method.get(m, {}))):
             for track, vals in sorted(source.items()):
-                arr = np.asarray(vals, dtype=float)
+                arr = stats._score_array(vals)
                 arr = arr[np.isfinite(arr)]
                 if arr.size == 0:
                     continue
@@ -1423,7 +1452,8 @@ def _log_aggregates(writer: SummaryWriter, logdir: str,
                     runs: dict[str, EvalRecord | dict], step: int, *,
                     baseline: str | None, floor: Any, ceiling: Any,
                     anchors: str | None, delta: float, n_boot: int,
-                    alpha: float, seed: int) -> tuple[list[str], str]:
+                    alpha: float, seed: int,
+                    resampling: str) -> tuple[list[str], str]:
     """Compute and emit every ``aggregate/*`` figure, or print one skip line.
 
     Args:
@@ -1439,6 +1469,8 @@ def _log_aggregates(writer: SummaryWriter, logdir: str,
         n_boot: Bootstrap replicates.
         alpha: CI significance level.
         seed: RNG seed.
+        resampling: Bootstrap protocol forwarded to
+            :func:`.stats.aggregate_table`.
 
     Returns:
         ``(html_paths, anchors_line)`` — the aggregate HTML copies written
@@ -1448,8 +1480,8 @@ def _log_aggregates(writer: SummaryWriter, logdir: str,
         ValueError: If the anchors file is invalid or ad-hoc anchors are
             mismatched (from :func:`_resolve_anchors`).
     """
-    score_by = _method_scores(runs)
-    tasks = sorted({t for per in score_by.values() for t in per})
+    records = {name: _as_dict(record) for name, record in runs.items()}
+    tasks = sorted({t for data in records.values() for t in data["holdout"]})
     resolved = _resolve_anchors(tasks, anchors, floor, ceiling) \
         if tasks else None
     if resolved is None:
@@ -1457,6 +1489,10 @@ def _log_aggregates(writer: SummaryWriter, logdir: str,
               "baseline= + floor= + ceiling=); anchors are fixed and "
               "pre-registered, never the plotted cohort's min/max")
         return [], ""
+    score_by = _method_scores(
+        ((_method_of(name, data), data) for name, data in records.items()),
+        resampling,
+    )
     loaded, floor_d, ceiling_d, version_label = resolved
     lo = np.asarray([floor_d[t] for t in tasks], dtype=float)
     hi = np.asarray([ceiling_d[t] for t in tasks], dtype=float)
@@ -1472,17 +1508,21 @@ def _log_aggregates(writer: SummaryWriter, logdir: str,
     if loaded is not None and loaded.extra:
         line += f"; unused anchor tracks: {', '.join(loaded.extra)}"
     print(line)
-    note = f"{version_label} · {len(tasks)} tracks · {n_masked} masked"
+    note = f"{version_label} · {len(tasks)} tracks · {n_masked} masked · {resampling}"
 
     table = stats.aggregate_table(score_by, floor=floor_d, ceiling=ceiling_d,
                                   delta=delta, n_boot=n_boot, alpha=alpha,
-                                  seed=seed)
-    norm_by_method: dict[str, dict[str, np.ndarray]] = {}
+                                  seed=seed, resampling=resampling)
+    norm_by_method: dict[str, dict[str, Any]] = {}
     for m, per in score_by.items():
         res = stats.normalized_scores(per, floor_d, ceiling_d, delta=delta)
-        norm_by_method[m] = {t: np.asarray(v, dtype=float)
-                             for t, v in res.scores.items()
-                             if t not in res.excluded}
+        assert isinstance(res.scores, dict)
+        norm_by_method[m] = {
+            t: v for t, v in res.scores.items() if t not in res.excluded
+        }
+    if not any(norm_by_method.values()):
+        print("[tbdash] aggregates skipped — all tracks masked")
+        return [], version_label
     htmls: list[str] = []
 
     def _emit(fig: go.Figure | None, name: str) -> None:
@@ -1499,7 +1539,7 @@ def _log_aggregates(writer: SummaryWriter, logdir: str,
     _emit(_profile_figure(norm_by_method, note), "aggregate/profile")
     if baseline and baseline in norm_by_method:
         _emit(_prob_improvement_figure(norm_by_method, baseline, note,
-                                       n_boot, seed),
+                                       n_boot, seed, resampling),
               "aggregate/prob_improvement")
     elif baseline:
         print(f"[tbdash] baseline {baseline!r} matches no method — "
@@ -1686,19 +1726,9 @@ def write_dashboard(runs: dict[str, EvalRecord | dict], logdir: str, *,
                     floor: Any = None, ceiling: Any = None,
                     anchors: str | None = None, delta: float = 0.05,
                     n_boot: int = 2000, alpha: float = 0.05,
-                    seed: int = 0) -> str:
+                    seed: int = 0,
+                    resampling: str = "seeds") -> str:
     """Render the whiteboard views + rliable aggregates into one logdir.
-
-    Writes each run under ``logdir/<run>`` via :func:`log_run`, then one
-    root event file carrying the custom-scalars layout, the text
-    leaderboards, the combined ``track/<track>/map`` + ``track/<track>/detail``
-    PNGs, the best/worst mini-map cards, the ``aggregate/*`` PNG figures,
-    per-run hparams and the ``links/plots`` text card. Each track also gets
-    an interactive HTML page under ``logdir/plots/track/`` with the entry
-    page ``plots/index.html``. The aggregates need fixed pre-registered
-    anchors — an ``anchors=`` JSON file (preferred, versioned) or ``floor=``
-    + ``ceiling=`` — and are skipped with one printed line otherwise; they
-    are never normalized by the plotted cohort's min/max.
 
     Args:
         runs: Run name -> ``EvalRecord`` (or its dict dump) mapping.
@@ -1718,14 +1748,17 @@ def write_dashboard(runs: dict[str, EvalRecord | dict], logdir: str, *,
         n_boot: Bootstrap replicates for the aggregate CIs.
         alpha: CI significance level.
         seed: RNG seed for the bootstraps.
+        resampling: Protocol for both CIs. Default requires one round with
+            a complete record per training seed in each method.
 
     Returns:
         The ``logdir`` written.
 
     Raises:
-        ValueError: If ``runs`` is empty, the anchors file is invalid, or
-            only one of ``floor``/``ceiling`` is given.
+        ValueError: If runs are empty, anchors are invalid or training
+            seeds cannot be aligned.
     """
+    stats._validate_resampling(resampling)
     if not runs:
         raise ValueError("write_dashboard needs at least one run")
     from torch.utils.tensorboard import SummaryWriter
@@ -1808,7 +1841,7 @@ def write_dashboard(runs: dict[str, EvalRecord | dict], logdir: str, *,
         agg_htmls, anchors_line = _log_aggregates(
             w, logdir, runs, dash_step, baseline=baseline, floor=floor,
             ceiling=ceiling, anchors=anchors, delta=delta, n_boot=n_boot,
-            alpha=alpha, seed=seed)
+            alpha=alpha, seed=seed, resampling=resampling)
         _write_index_meta(logdir, [
             anchors_line or "aggregates skipped (no versioned anchors)",
             f"runs: {', '.join(runs)}"])

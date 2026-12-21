@@ -402,6 +402,22 @@ def test_compare_data_raw_fallback(two_run_tree):
     assert cmp["improvement"]["safe"]["n_tasks"] == 2
 
 
+def test_compare_data_keeps_flat_variants_with_the_same_seed_separate(tmp_path):
+    """A shared study name must not collapse both arms into one seed row."""
+    for variant, score in (("a", 0.7), ("b", 0.4)):
+        EvalRecord(
+            spec_id=variant,
+            spec={},
+            seed=0,
+            group="study",
+            variant=variant,
+            holdout={"x": {"clean_completion_rate": score}},
+        ).save(str(tmp_path / "study" / f"{variant}-0-abc"))
+    refs = app.list_runs(str(tmp_path))
+    cmp = app.compare_data(refs, ["a", "b"], "b", n_boot=10)
+    assert cmp["improvement"]["a"]["prob"] == 1
+
+
 def test_compare_data_with_anchors(tmp_path, two_run_tree):
     refs = app.list_runs(two_run_tree)
     anchors = str(tmp_path / "anchors.json")
@@ -762,7 +778,47 @@ def test_selection_iqm_track_filter(campaign_tree):
     selected = app.subset_rows(index, records, "best", 3, track="track_1")
     by_task = app.selection_scores(selected, records, track="track_1")
     assert set(by_task) == {"track_1"}
-    assert by_task["track_1"] == pytest.approx([0.78, 0.77, 0.76], abs=1e-3)
+    assert by_task["track_1"] == pytest.approx({0: 0.78, 1: 0.77, 2: 0.76}, abs=1e-3)
+
+
+def test_selection_refuses_ambiguous_or_incomplete_seed_ids(campaign_tree):
+    rows = _campaign_index(campaign_tree)
+    records = _records(campaign_tree)
+    with pytest.raises(ValueError, match="one condition"):
+        app.selection_scores(rows, records)
+    with pytest.raises(ValueError, match="seed: score"):
+        app.selection_iqm({"x": [0, 1]}, 2)
+    with pytest.raises(ValueError, match="every selected model"):
+        app.selection_iqm({"x": {7: 0}}, 2, n_boot=5)
+    with pytest.raises(ValueError, match="resampling"):
+        app.selection_iqm({"x": [0, 1]}, 2, resampling="typo")
+    legacy = app.selection_scores(rows, records, resampling="runs_within_tracks")
+    result = app.selection_iqm(
+        legacy, len(rows), n_boot=20, resampling="runs_within_tracks"
+    )
+    assert result["n_scores"] == len(rows) * 2
+
+
+def test_comparison_keeps_matching_runs_and_reports_unpaired_arms(campaign_tree):
+    refs = app.list_runs(campaign_tree)
+    methods = ["no_dr", "wide_dr"]
+    for ref in refs:
+        seed = ref.record.seed
+        for j, metrics in enumerate(ref.record.holdout.values()):
+            metrics["clean_completion_rate"] = (seed if j == 0 else 2 - seed) / 2
+    cmp = app.compare_data(refs, methods, "no_dr", n_boot=100)
+    assert cmp["iqm"]["wide_dr"]["ci"] == (0.5, 0.5)
+    assert cmp["improvement"]["wide_dr"]["ci"] == (0.5, 0.5)
+    old = app.compare_data(
+        refs, methods, "no_dr", n_boot=100, resampling="runs_within_tracks"
+    )
+    assert old["improvement"]["wide_dr"]["ci"][0] < 0.5
+    partial = [ref for ref in refs if not ref.name.endswith("wide_dr/seed_2")]
+    cmp = app.compare_data(partial, methods, "no_dr", n_boot=30)
+    assert not cmp["improvement"]
+    assert "mismatched training seeds" in cmp["banner"]
+    with pytest.raises(ValueError, match="duplicate training seed"):
+        app.compare_data(refs + refs, methods, "no_dr", n_boot=10)
 
 
 # ---------------------------------------------------------------------------

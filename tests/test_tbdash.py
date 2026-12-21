@@ -482,3 +482,58 @@ def test_mixed_episode_rules_warn():
     assert not tbdash.episode_rule_warning([old, old])
     assert not tbdash.episode_rule_warning([new, new])
     assert "Mixed episode counting rules" in tbdash.episode_rule_warning([old, new])
+
+
+def test_aggregate_figures_keep_seed_pairs_without_rasterizing(monkeypatch, tmp_path):
+    """Identical arms in opposite input orders have exactly zero paired spread."""
+    runs = {}
+    for method, seeds in (("R1", [1, 0]), ("R2", [0, 1])):
+        for seed in seeds:
+            record = _record(method)
+            record.seed = seed
+            for metrics in record.holdout.values():
+                metrics["clean_completion_rate"] = float(seed)
+            runs[f"{method}/{seed}"] = record
+
+    figures = {}
+
+    def capture(fig, *, name, **kwargs):
+        figures[name] = fig
+        return name
+
+    monkeypatch.setattr(tbdash, "_emit_aggregate", capture)
+    for mode in ("seeds", "runs_within_tracks"):
+        tbdash._log_aggregates(
+            None,
+            str(tmp_path),
+            runs,
+            0,
+            baseline="R2",
+            floor=ANCHOR_FLOOR,
+            ceiling=ANCHOR_CEILING,
+            anchors=None,
+            delta=0.05,
+            n_boot=100,
+            alpha=0.05,
+            seed=0,
+            resampling=mode,
+        )
+        bars = figures["aggregate/prob_improvement"].data[0]
+        assert bars.x[0] == 0.5
+        if mode == "seeds":
+            assert bars.error_x.array[0] == bars.error_x.arrayminus[0] == 0
+        else:
+            assert bars.error_x.array[0] > 0
+        assert figures["aggregate/iqm"].data[0].error_y.array[0] > 0
+
+
+def test_dashboard_distinguishes_zero_from_missing_or_duplicate_seeds():
+    first = tbdash._as_dict(_record("R1"))
+    missing = tbdash._as_dict({"holdout": HOLDOUT["R1"]})
+    with pytest.raises(ValueError, match="integer training seed"):
+        tbdash._method_scores([("m", missing)], "seeds")
+    with pytest.raises(ValueError, match="duplicate training seed 0"):
+        tbdash._method_scores([("m", first), ("m", first)], "seeds")
+    second = tbdash._as_dict({"seed": 1, "holdout": {TRACK_A: HOLDOUT["R1"][TRACK_A]}})
+    with pytest.raises(ValueError, match="same fixed tracks"):
+        tbdash._method_scores([("m", first), ("m", second)], "seeds")

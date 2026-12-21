@@ -25,10 +25,10 @@ Five tabs:
   final training reward, steps, early-stop state, timestamp and a **Status**
   button that reveals the run dir, config summary, per-track table and
   whether the files look complete; the selected models' comparison table
-  (click a row for its Status); a small IQM with a stratified bootstrap CI
-  *over exactly those models*, labelled with the runs/tracks/scores it
-  covers; the learning-curve overlay for those models; and the halt map of
-  the track with the most off-track exits (or the filtered track), with a
+  (click a row for its Status). A single condition with complete scores
+  gets a selection IQM with a whole-seed interval. The view also shows the
+  learning curves and a halt map for the track with the most off-track
+  exits (or the filtered track), with a
   seeded sampling slider. Every empty combination names the control that is
   the reason.
 - **CONDITIONS** — the campaign view: runs grouped by the DR condition their
@@ -50,6 +50,14 @@ All tabs are scoped to the selected study. Figures are Plotly, so the app
 renders in Colab. It reuses `analysis.tbdash` scoring,
 `analysis.telemetry` loading and `analysis.trackplots` route geometry; it
 does not import Genesis.
+
+The default intervals use the training seed stored in each evaluation
+record. Supply one round per comparison. A mixed-condition selection,
+duplicate seed or missing score gets an explanation in place of an
+interval. The selection interval is descriptive and conditional on the
+models chosen. It does not correct for choosing the best models.
+Analysis skips unpaired baseline comparisons with a message. For all
+rounds together, use [the statistics API](analysis/stats.md).
 
 ## Run it
 
