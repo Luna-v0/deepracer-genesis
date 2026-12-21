@@ -34,6 +34,18 @@ if os.path.isdir(_GENERATED):
 # A segment shorter than this has no usable direction (see load_route).
 _MIN_SEG_M = 1e-3
 
+#: A "corner" for the next-corner observation is a centerline stretch whose
+#: radius is at most this (|curvature| >= 1 / CORNER_MIN_RADIUS_M = 1 1/m).
+#: At the car's 4 m/s top speed that radius needs ~13 m/s^2 of lateral grip,
+#: i.e. it is a place the car has to slow for, not a gentle bend. Expressed as
+#: a radius (not a curvature) so the definition reads in car-scale metres.
+CORNER_MIN_RADIUS_M = 1.0
+
+#: Saturation distance of the next-corner observation, in meters. Also the
+#: normalization divisor (channel = min(dist, cap) / cap), so a value of 1
+#: means "no corner inside the horizon".
+CORNER_DIST_CAP_M = 8.0
+
 
 def load_route(path: str) -> np.ndarray:
     """Load a route ``.npy``, dropping the closing repeat and degenerate waypoints.
@@ -169,6 +181,163 @@ def _local_side_dist(points: torch.Tensor, poly: torch.Tensor,
     return d.min(dim=1).values
 
 
+def _next_corner_tables(curvature: np.ndarray, cum_len: np.ndarray,
+                        total_len: float, *, min_radius_m: float,
+                        cap_m: float
+                        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Distance to and apex curvature of the next corner, per waypoint.
+
+    A corner is a maximal cyclic run of waypoints whose centreline radius is at
+    most ``min_radius_m``; its curvature is the signed peak (apex) of that run.
+    Each waypoint stores the arclength to the next corner at or ahead in
+    waypoint order (forward driving) and at or behind it (reverse driving),
+    saturated at ``cap_m``, plus the apex curvature of that corner. A waypoint
+    inside a corner reports distance 0, so the channel is continuous as the car
+    enters a corner instead of jumping to the next one.
+
+    Args:
+        curvature: ``(W,)`` signed curvature per waypoint, 1/m.
+        cum_len: ``(W,)`` cumulative arclength at each waypoint, meters.
+        total_len: Closed-loop centerline length, meters.
+        min_radius_m: Corner threshold as a minimum radius in meters.
+        cap_m: Saturation distance in meters.
+
+    Returns:
+        ``(dist_fwd, kappa_fwd, dist_rev, kappa_rev)``, each ``(W,)`` in
+        waypoint order / against it. With no corner on the track the distances
+        are ``cap_m`` and the curvatures 0.
+    """
+    n = len(curvature)
+    flag = np.abs(curvature) >= 1.0 / float(min_radius_m)
+    dist_fwd = np.full(n, float(cap_m))
+    dist_rev = np.full(n, float(cap_m))
+    kappa_fwd = np.zeros(n)
+    kappa_rev = np.zeros(n)
+    starts = np.flatnonzero(flag)
+    if starts.size == 0:
+        return dist_fwd, kappa_fwd, dist_rev, kappa_rev
+    # apex of the run each flagged waypoint belongs to (cyclic connected runs)
+    apex = np.zeros(n)
+    for start in np.flatnonzero(flag & ~np.roll(flag, 1)):
+        members = []
+        j = int(start)
+        while flag[j] and j not in members:
+            members.append(j)
+            j = (j + 1) % n
+        m = np.array(members)
+        apex[m] = curvature[m][np.argmax(np.abs(curvature[m]))]
+    here = np.arange(n)
+    # forward: first corner at/ahead; a flagged waypoint is its own corner (0 m)
+    pos = np.searchsorted(starts, here, side="left")
+    jf = np.where(flag, here, starts[np.where(pos < starts.size, pos, 0)])
+    dist_fwd = np.where(flag, 0.0,
+                        np.remainder(cum_len[jf] - cum_len, total_len))
+    kappa_fwd = apex[jf]
+    # reverse: first corner at/behind
+    pos = np.searchsorted(starts, here, side="right") - 1
+    jr = np.where(flag, here, starts[np.where(pos >= 0, pos, starts.size - 1)])
+    dist_rev = np.where(flag, 0.0,
+                        np.remainder(cum_len - cum_len[jr], total_len))
+    kappa_rev = apex[jr]
+    return (np.minimum(dist_fwd, cap_m), kappa_fwd,
+            np.minimum(dist_rev, cap_m), kappa_rev)
+
+
+#: Smoothing half-width (m) applied to the curvature profile before the
+#: perception-definition corner threshold, so one noisy waypoint cannot
+#: invent or split a corner.
+PERCEPTION_CORNER_SMOOTH_M = 0.4
+#: |curvature| at which a perception-definition corner starts, 1/m.
+PERCEPTION_CORNER_KAPPA_MIN = 0.35
+#: Minimum length (m) of a perception-definition corner.
+PERCEPTION_CORNER_MIN_RUN_M = 0.6
+#: Arclength grid spacing (m) the perception-definition tables are built on.
+PERCEPTION_CORNER_GRID_M = 0.05
+#: Saturation distance (m) of the perception-definition corner channel.
+PERCEPTION_CORNER_CAP_M = 8.0
+
+
+def _circular_smooth(values: np.ndarray, half: int) -> np.ndarray:
+    """Smooth a circular profile with a moving average.
+
+    Args:
+        values: ``(n,)`` circular profile.
+        half: Half-width of the window in samples.
+
+    Returns:
+        The smoothed profile, same length.
+    """
+    kernel = np.ones(2 * half + 1) / (2 * half + 1)
+    return np.convolve(np.pad(values, half, mode="wrap"), kernel, mode="valid")
+
+
+def _corner_runs(inside: np.ndarray) -> list[tuple[int, int]]:
+    """Return inclusive index runs of a circular boolean mask.
+
+    Args:
+        inside: ``(n,)`` circular mask.
+
+    Returns:
+        Inclusive ``(start, stop)`` index runs; a run may wrap past the end.
+    """
+    n = len(inside)
+    if inside.all():
+        return [(0, n - 1)]
+    edges = np.flatnonzero(np.diff(np.r_[inside, inside[0]].astype(int)))
+    runs = [(int(a), int(b - 1)) for a, b in zip(edges[::2], edges[1::2])]
+    if len(runs) > 1 and runs[0][0] == 0 and runs[-1][1] == n - 1:
+        first = runs.pop(0)
+        last = runs.pop()
+        runs.append((last[0], first[1] + n))
+    return runs
+
+
+def _perception_corner_kappa_table(kappa: np.ndarray, ds: float) -> np.ndarray:
+    """Per-grid-point mean curvature of the next corner the perception targets use.
+
+    A corner is a smoothed run with ``|kappa| >= PERCEPTION_CORNER_KAPPA_MIN``
+    lasting at least :data:`PERCEPTION_CORNER_MIN_RUN_M`. Every grid point
+    carries the mean signed curvature of the next corner entry, or 0 when that
+    entry is farther than :data:`PERCEPTION_CORNER_CAP_M`; points inside a
+    corner carry their own run's mean curvature.
+
+    Args:
+        kappa: Signed curvature on a uniform arclength grid, 1/m.
+        ds: Grid spacing, metres.
+
+    Returns:
+        ``(n,)`` mean signed curvature, 1/m.
+    """
+    n = len(kappa)
+    half = max(1, int(round(PERCEPTION_CORNER_SMOOTH_M / ds)))
+    inside = np.abs(_circular_smooth(kappa, half)) >= PERCEPTION_CORNER_KAPPA_MIN
+    runs = [run for run in _corner_runs(inside)
+            if (run[1] - run[0] + 1) * ds >= PERCEPTION_CORNER_MIN_RUN_M]
+    out = np.zeros(n)
+    if not runs:
+        return out
+    entry = np.zeros(n, dtype=bool)
+    run_kappa = np.zeros(n)
+    inside_mask = np.zeros(n, dtype=bool)
+    for start, stop in runs:
+        rows = np.arange(start, stop + 1) % n
+        inside_mask[rows] = True
+        run_kappa[rows] = kappa[rows].mean()
+        entry[start % n] = True
+    next_entry = np.empty(n, dtype=np.int64)
+    last = -1
+    for step in range(2 * n - 1, -1, -1):
+        i = step % n
+        if entry[i]:
+            last = i
+        if last >= 0:
+            next_entry[i] = last
+    dist = np.array([(next_entry[i] - i) % n * ds for i in range(n)])
+    out = np.where(dist <= PERCEPTION_CORNER_CAP_M, run_kappa[next_entry], 0.0)
+    out[inside_mask] = run_kappa[inside_mask]
+    return out
+
+
 class Track:
     """Per-variant track geometry container (centerline + derived quantities).
 
@@ -200,6 +369,11 @@ class Track:
             the whole polyline (the pre-follow-up definition).
         vertex_curvature: whether curvature uses the opt-in vertex-centred
             definition (default False keeps the legacy array bit-identical).
+        corner_dist_fwd: arclength to the next corner at or ahead in waypoint
+            order, per waypoint, saturated at ``CORNER_DIST_CAP_M``.
+        corner_kappa_fwd: signed apex curvature of that corner, per waypoint.
+        corner_dist_rev: the same against waypoint order (reverse driving).
+        corner_kappa_rev: signed apex curvature of the reverse corner.
     """
 
     def __init__(self, name: str, device: torch.device | str, *,
@@ -294,6 +468,19 @@ class Track:
             dyaw_v = torch.remainder(self.track_yaw - torch.roll(self.track_yaw, 1)
                                      + math.pi, 2 * math.pi) - math.pi
             self.curvature = dyaw_v / (0.5 * (torch.roll(seg_len, 1) + seg_len))
+        dist_fwd, kap_fwd, dist_rev, kap_rev = _next_corner_tables(
+            self.curvature.detach().cpu().numpy(),
+            self.cum_len.detach().cpu().numpy(),
+            float(self.total_len),
+            min_radius_m=CORNER_MIN_RADIUS_M, cap_m=CORNER_DIST_CAP_M)
+        self.corner_dist_fwd = torch.as_tensor(dist_fwd, device=device,
+                                               dtype=self.curvature.dtype)
+        self.corner_kappa_fwd = torch.as_tensor(kap_fwd, device=device,
+                                                dtype=self.curvature.dtype)
+        self.corner_dist_rev = torch.as_tensor(dist_rev, device=device,
+                                               dtype=self.curvature.dtype)
+        self.corner_kappa_rev = torch.as_tensor(kap_rev, device=device,
+                                                dtype=self.curvature.dtype)
 
 
 def grid_offsets(n_variants: int, spacing: float,
@@ -398,6 +585,12 @@ class MultiTrack:
         self.half_width = pad("half_width", 1.0)
         self.half_width_term = pad("half_width_term", 1.0)
         self.half_width_local = pad("half_width_local", 1.0)
+        # next-corner tables: padding pads to the saturation distance (no
+        # corner) and 0 curvature, so it never fabricates a nearby corner.
+        self.corner_dist_fwd = pad("corner_dist_fwd", CORNER_DIST_CAP_M)
+        self.corner_kappa_fwd = pad("corner_kappa_fwd", 0.0)
+        self.corner_dist_rev = pad("corner_dist_rev", CORNER_DIST_CAP_M)
+        self.corner_kappa_rev = pad("corner_kappa_rev", 0.0)
         self.n_wps_v = torch.tensor([t.n_wps for t in self.tracks], device=device)
         self.total_len_v = torch.stack([t.total_len for t in self.tracks])
         self.mesh_paths = [t.mesh_path for t in self.tracks]
@@ -519,6 +712,132 @@ class MultiTrack:
         idx = torch.minimum(idx, (self.n_wps_env[:, None] - 1).long())
         k = torch.gather(self.curvature[self._ev], 1, idx)      # (N, H)
         return k * sign[:, None]
+
+    def next_corner_ahead(self, progress_m, dir_sign=None):
+        """Distance to and signed apex curvature of the next corner.
+
+        A corner is a stretch whose centreline radius is at most
+        :data:`CORNER_MIN_RADIUS_M`; "next" is the first such waypoint at or
+        ahead in the env's own driving direction (so a reversed env looks the
+        other way round the loop, and the curvature sign is flipped into that
+        frame). Both channels come from per-waypoint tables built once in
+        :meth:`Track.__init__`, so a step is two gathers plus the current
+        segment offset.
+
+        Args:
+            progress_m (torch.Tensor): (N,) current arc position of each env.
+            dir_sign (torch.Tensor | None): (N,) of +/-1; reversed envs look
+                against waypoint order and see the curvature sign flipped.
+
+        Returns:
+            ``(dist_m, kappa)``, each (N,): metres to the next corner, saturated
+            at :data:`CORNER_DIST_CAP_M`, and that corner's signed apex
+            curvature in 1/m (+ = the corner bends left from the driver's view).
+        """
+        sign = torch.ones_like(progress_m) if dir_sign is None else dir_sign
+        rows = self.cum_len[self._ev]                           # (N, W), inf-padded
+        idx = (torch.searchsorted(rows, progress_m[:, None].contiguous()) - 1).clamp(min=0)
+        idx = torch.minimum(idx, (self.n_wps_env[:, None] - 1).long())
+        fwd = sign > 0
+        along = progress_m - torch.gather(rows, 1, idx).squeeze(1)   # (N,) >= 0
+        table = torch.where(
+            fwd[:, None],
+            torch.gather(self.corner_dist_fwd[self._ev], 1, idx),
+            torch.gather(self.corner_dist_rev[self._ev], 1, idx),
+        ).squeeze(1)
+        kappa = torch.where(
+            fwd,
+            torch.gather(self.corner_kappa_fwd[self._ev], 1, idx).squeeze(1),
+            torch.gather(self.corner_kappa_rev[self._ev], 1, idx).squeeze(1),
+        )
+        # forward driving closes in on the corner ahead; a reversed env closes
+        # in on the one behind, so the segment offset enters with the opposite
+        # sign in each case
+        dist = torch.where(fwd, table - along, table + along).clamp(
+            min=0.0, max=CORNER_DIST_CAP_M)
+        return dist, kappa * sign
+
+    def _perception_corner_tables(self) -> None:
+        """Build and cache the perception-definition corner curvature tables.
+
+        One uniform-grid table per variant, forward and reverse, from the same
+        smoothing/threshold/run rule the perception experiment uses for its
+        ``corner_kappa`` target. Built lazily, so a spec that never asks for
+        the channel pays nothing.
+        """
+        if hasattr(self, "_perc_kappa_fwd"):
+            return
+        ds = PERCEPTION_CORNER_GRID_M
+        lengths: list[int] = []
+        grids: list[np.ndarray] = []
+        for track in self.tracks:
+            kappa = track.curvature.detach().cpu().numpy().astype(np.float64)
+            cum = track.cum_len.detach().cpu().numpy().astype(np.float64)
+            length = float(track.total_len)
+            n = max(1, int(round(length / ds)))
+            grid = np.arange(n) * ds
+            idx = np.clip(np.searchsorted(cum, grid, side="right") - 1,
+                          0, len(kappa) - 1)
+            grids.append(np.stack([
+                _perception_corner_kappa_table(kappa[idx], ds),
+                self._reverse_corner_table(kappa[idx], grid, length, ds)]))
+            lengths.append(n)
+        width = max(lengths)
+        fwd = torch.zeros(len(self.tracks), width)
+        rev = torch.zeros(len(self.tracks), width)
+        for v, (table, n) in enumerate(zip(grids, lengths)):
+            fwd[v, :n] = torch.from_numpy(table[0])
+            rev[v, :n] = torch.from_numpy(table[1])
+        self._perc_kappa_fwd = fwd.to(self.device)
+        self._perc_kappa_rev = rev.to(self.device)
+        self._perc_n_v = torch.tensor(lengths, device=self.device)
+        self._perc_n_env = self._perc_n_v[self._ev]
+
+    @staticmethod
+    def _reverse_corner_table(kappa: np.ndarray, grid: np.ndarray,
+                              length: float, ds: float) -> np.ndarray:
+        """Return the table a car driving against waypoint order queries.
+
+        Args:
+            kappa: Waypoint-order curvature on the uniform grid, 1/m.
+            grid: Arclength of each grid point in waypoint order, metres.
+            length: Track length, metres.
+            ds: Grid spacing, metres.
+
+        Returns:
+            ``(n,)`` mean signed curvature in the reverse driver's frame.
+        """
+        mirror = np.mod(length - grid, length)
+        order = np.argsort(mirror)
+        return _perception_corner_kappa_table(-kappa[order], ds)
+
+    def perception_corner_kappa_ahead(self, progress_m, dir_sign=None):
+        """Mean signed curvature of the next corner (perception definition).
+
+        Args:
+            progress_m: ``(N,)`` current arclength in waypoint order, metres.
+            dir_sign: ``(N,)`` of +/-1; reversed envs look against waypoint
+                order and see the sign flipped into their frame.
+
+        Returns:
+            ``(N,)`` mean signed curvature, 1/m, zero when the next corner
+            entry is farther than :data:`PERCEPTION_CORNER_CAP_M`.
+        """
+        self._perception_corner_tables()
+        sign = torch.ones_like(progress_m) if dir_sign is None else dir_sign
+        fwd = sign > 0
+        ds = PERCEPTION_CORNER_GRID_M
+        fwd_idx = torch.remainder(
+            torch.round(progress_m / ds).long(), self._perc_n_env)
+        rev_u = torch.remainder(self.total_len_env - progress_m,
+                                self.total_len_env)
+        rev_idx = torch.remainder(
+            torch.round(rev_u / ds).long(), self._perc_n_env)
+        k_fwd = torch.gather(self._perc_kappa_fwd[self._ev], 1,
+                             fwd_idx[:, None]).squeeze(1)
+        k_rev = torch.gather(self._perc_kappa_rev[self._ev], 1,
+                             rev_idx[:, None]).squeeze(1)
+        return torch.where(fwd, k_fwd, k_rev)
 
     def lookahead_points(self, la_idx: torch.Tensor) -> torch.Tensor:
         """World-frame centerline points at the given waypoint indices.

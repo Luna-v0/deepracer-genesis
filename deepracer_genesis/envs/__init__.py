@@ -13,6 +13,7 @@ _LAZY = {
     "VisionDeepRacerEnv": ".deepracer_env",
     "Track": ".track",
     "TRACKS": ".track",
+    "ScanFeatures": ".scan",
 }
 
 __all__ = list(_LAZY)

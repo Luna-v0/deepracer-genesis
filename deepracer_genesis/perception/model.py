@@ -9,6 +9,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from .unet_encoder import is_unet_encoder_payload, rebuild_unet_encoder
+
 #: the physical quantities the CNN predicts, in output order
 CHANNEL_NAMES = ("lateral", "heading", "speed", "yaw_rate", "beta",
                  "curv@1m", "curv@3m")
@@ -70,7 +72,7 @@ class PerceptionCNN(nn.Module):
                  channels: tuple[int, ...] = DEFAULT_ARCH["channels"],
                  kernels: tuple[int, ...] = DEFAULT_ARCH["kernels"],
                  strides: tuple[int, ...] = DEFAULT_ARCH["strides"],
-                 head: int = DEFAULT_ARCH["head"]) -> None:
+                 head: int | tuple[int, ...] = DEFAULT_ARCH["head"]) -> None:
         """Build the network for one frame-stack shape and architecture.
 
         Args:
@@ -80,7 +82,9 @@ class PerceptionCNN(nn.Module):
             channels: Output channels per conv layer.
             kernels: Kernel size per conv layer.
             strides: Stride per conv layer.
-            head: Hidden width of the two-layer dense head.
+            head: Hidden width of the dense head (int = one hidden layer, the
+                stock two-layer head) or a sequence of hidden widths for a
+                deeper dense head.
 
         Raises:
             ValueError: If the per-layer tuples disagree in length, or
@@ -103,11 +107,18 @@ class PerceptionCNN(nn.Module):
             c_in = c
         self.features = nn.Sequential(*layers)
         h, w = _conv_output_hw(input_hw, tuple(kernels), tuple(strides))
-        self.head = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(c_in * h * w, head), nn.ReLU(),
-            nn.Linear(head, n_targets),
-        )
+        # ``head`` is one hidden width (int, the stock two-layer head) or a
+        # sequence of hidden widths (a deeper dense head). An int of 128 keeps
+        # the historical layout exactly: Flatten, Linear, ReLU, Linear so the
+        # output layer stays ``head.3`` and bare stock checkpoints still load.
+        hidden = (head,) if isinstance(head, int) else tuple(head)
+        head_layers: list[nn.Module] = [nn.Flatten()]
+        prev = c_in * h * w
+        for width in hidden:
+            head_layers += [nn.Linear(prev, width), nn.ReLU()]
+            prev = width
+        head_layers += [nn.Linear(prev, n_targets)]
+        self.head = nn.Sequential(*head_layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Map a batch of frame stacks to the predicted channels.
@@ -127,7 +138,7 @@ def save_checkpoint(net: PerceptionCNN, path, *,
 
     Args:
         net: The network to checkpoint.
-        path: Destination file.
+        path (str | os.PathLike): Destination file.
         frame_interval_s: Seconds between the stacked frames it was trained
             on (``RolloutDataset.frame_interval_s``); recorded so an env with
             a different stack spacing refuses the checkpoint (ADR 0005).
@@ -142,12 +153,14 @@ def save_checkpoint(net: PerceptionCNN, path, *,
 def load_checkpoint(source, map_location="cpu") -> PerceptionCNN:
     """Rebuild a ``PerceptionCNN`` from a checkpoint path or loaded payload.
 
-    Accepts arch-carrying ``{"arch", "state_dict"}`` payloads and bare stock
-    state dicts (probed via ``features.0.weight`` / ``head.3.weight``).
+    Accepts arch-carrying ``{"arch", "state_dict"}`` payloads, bare stock
+    state dicts (probed via ``features.0.weight`` / ``head.3.weight``), and
+    encoder-sweep cell payloads of the ``unet_enc_mlp`` arm (no ``arch`` key;
+    rebuilt through :mod:`.unet_encoder` with its evaluated EMA weights).
 
     Args:
-        source: A checkpoint path, or an already-loaded payload dict.
-        map_location: Device the weights are loaded onto.
+        source (str | dict[str, Any]): A checkpoint path, or an already-loaded payload dict.
+        map_location (str | torch.device): Device the weights are loaded onto.
 
     Returns:
         The rebuilt network in eval mode.
@@ -155,6 +168,8 @@ def load_checkpoint(source, map_location="cpu") -> PerceptionCNN:
     state = (source if isinstance(source, dict)
              else torch.load(source, map_location=map_location,
                              weights_only=True))
+    if is_unet_encoder_payload(state):
+        return rebuild_unet_encoder(state, map_location=map_location)
     if "state_dict" in state:
         arch = {k: tuple(v) if isinstance(v, (list, tuple)) else v
                 for k, v in state["arch"].items()}

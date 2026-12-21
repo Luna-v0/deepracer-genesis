@@ -16,6 +16,10 @@ from deepracer_genesis.perception.model import (
     load_checkpoint,
     save_checkpoint,
 )
+from deepracer_genesis.perception.unet_encoder import (
+    UNetEncoderMLP,
+    rebuild_unet_encoder,
+)
 
 __all__ = [
     "CHANNEL_NAMES",
@@ -24,6 +28,8 @@ __all__ = [
     "CNNPerceptionFeatures",
     "NoisyPerceptionFeatures",
     "PerceptionCNN",
+    "UNetEncoderMLP",
     "load_checkpoint",
+    "rebuild_unet_encoder",
     "save_checkpoint",
 ]

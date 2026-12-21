@@ -249,6 +249,67 @@ def band_speed_value(v: torch.Tensor, *, v_lo: float, v_hi: float,
     return torch.where(v <= v_cap, value, torch.zeros_like(v))
 
 
+def _curvature_magnitude(env: DeepRacerEnv) -> torch.Tensor:
+    """Return the local track curvature magnitude the reward terms read, 1/m.
+
+    Args:
+        env: The live env, holding either the ``curvature_ahead`` signal or the
+            per-env track curvature table.
+
+    Returns:
+        ``(N,)`` ``|kappa|`` in 1/m.
+    """
+    curvature = env.signals["curvature_ahead"] if hasattr(env, "signals") else (
+        getattr(env, "curvature_ahead", None))
+    if curvature is None:
+        curvature = env.track.curvature[env.track._ev, env.wp_idx]
+    return curvature.abs()
+
+
+def curvature_speed_target(env: DeepRacerEnv, *, a_eff: float,
+                           kappa_floor: float, v_floor: float,
+                           v_ceil: float,
+                           source: str = "estimate") -> torch.Tensor:
+    """Return the curvature-matched target speed ``v*(kappa)``, m/s.
+
+    The same law as the deploy speed ceiling
+    (:func:`~deepracer_genesis.envs.governor.curvature_ceiling`), so a reward
+    that pays for ``v ~ v*(kappa)`` pays for exactly the speed the governor
+    would allow.
+
+    Args:
+        env: The live env; a camera front publishes its estimate on
+            ``env.perception_curvature`` (1/m) each observation.
+        a_eff: Effective lateral acceleration, m/s^2.
+        kappa_floor: Curvature floor of the law, 1/m.
+        v_floor: Lowest target the law may ask for, m/s.
+        v_ceil: Highest target the law may ask for, m/s.
+        source: ``"estimate"`` (the CNN's published ``curv@1m``, falling back
+            to the geometry when no front published one) or ``"truth"`` (the
+            simulator's own curvature, a teacher/diagnosis setting).
+
+    Returns:
+        ``(N,)`` target speed in m/s.
+
+    Raises:
+        ValueError: If ``source`` is neither ``"estimate"`` nor ``"truth"``.
+    """
+    from deepracer_genesis.envs.governor import curvature_ceiling
+
+    if source == "estimate":
+        kappa = getattr(env, "perception_curvature", None)
+        if kappa is None:
+            kappa = _curvature_magnitude(env)
+    elif source == "truth":
+        kappa = _curvature_magnitude(env)
+    else:
+        raise ValueError(
+            f"curvature_speed_target source must be 'estimate' or 'truth', "
+            f"got {source!r}")
+    return curvature_ceiling(kappa, a_eff=a_eff, kappa_floor=kappa_floor,
+                             v_lo=v_floor, v_hi=v_ceil)
+
+
 @dataclass
 class _BandHistory:
     """One-step history ``speed_band`` needs and cannot read off the env.
@@ -297,14 +358,34 @@ def _band_history(env: DeepRacerEnv) -> _BandHistory:
 @reads("d_progress", "v_forward", "lateral", "half_width", "curvature_ahead",
        "off_track", "up_z")
 def speed_band(env: DeepRacerEnv) -> torch.Tensor:
-    """The owner's trapezoid speed-band reward, weighted inside the formula.
+    """The owner's speed-band reward, weighted inside the formula.
 
-    One step is the sum of six terms: capped per-metre progress, the flat-top
-    speed band, track-relative centring, a corner-entry grip-excess penalty, a
+    One step is the sum of six terms: capped per-metre progress, the speed
+    band (a trapezoid by default, or a Gaussian when ``speed_shape='gauss'``),
+    track-relative centring, a corner-entry grip-excess penalty, a
     longitudinal-jerk penalty and a per-clean-lap bonus, minus a terminal
-    off-track penalty. Every weight and every envelope edge comes from
-    ``reward_params`` (see :data:`SPEED_BAND_DEFAULTS`), so the reward is
-    searched through ``reward_params`` and needs no ``reward_scales``.
+    off-track penalty and an optional per-second time cost. Every weight and
+    every envelope edge comes from ``reward_params`` (see
+    :data:`SPEED_BAND_DEFAULTS`), so the reward is searched through
+    ``reward_params`` and needs no ``reward_scales``.
+
+    The Gaussian shape is the anti-crawl option: on the trapezoid's flat
+    plateau the per-lap band payout scales as ``1/v`` (a slower car takes more
+    steps for the same lap), so the bottom of the band pays more per lap than
+    the top. ``r_speed = exp(-((v - v_star) / sigma)^2)`` is unimodal, so the
+    per-lap payout peaks at ``v_star`` instead. ``w_time_s`` (reward units per
+    second, applied as ``w_time_s * dt`` per step) additionally prices
+    duration; see the README of the study that calibrated it.
+
+    ``speed_shape="curv"`` is the adaptive variant: the peak is not a constant
+    but ``v*(kappa) = clip(sqrt(a_eff / max(|kappa|, kappa_floor)), v_floor,
+    v_ceil)`` — the same law the deploy speed ceiling applies — so the reward
+    pays for the curvature-matched speed instead of a fixed one. By default
+    ``kappa`` is the front's own published estimate
+    (``env.perception_curvature``, a frozen camera CNN's ``curv@1m``), which is
+    what the policy can know; ``target_from="truth"`` switches it to the
+    simulator's geometry for a teacher/diagnosis run. The grip term below keeps
+    reading the true geometry whatever the band's shape.
 
     The jerk term reads the env's previous control step through
     :class:`_BandHistory`; a row's first step after a respawn reports zero jerk
@@ -318,6 +399,10 @@ def speed_band(env: DeepRacerEnv) -> torch.Tensor:
         env: The live env, providing ``d_progress``, ``v_forward``, ``lateral``,
             ``half_width``, ``half_width_term``, ``curvature_ahead``, ``laps``,
             ``episode_length_buf``, ``dt``, ``cfg`` and ``reward_params``.
+            Optional params: ``speed_shape`` (``"trapezoid"`` default or
+            ``"gauss"``), ``v_star`` (Gaussian peak, default ``v_ref``),
+            ``sigma`` (Gaussian width, default 0.6) and ``w_time_s``
+            (per-second time cost, default 0.0 = off).
 
     Returns:
         The (N,) step reward itself (verbatim: no ``reward_scales`` involved).
@@ -332,15 +417,44 @@ def speed_band(env: DeepRacerEnv) -> torch.Tensor:
 
     progress = torch.minimum(env.d_progress / (p["v_ref"] * dt),
                              torch.ones_like(env.d_progress))
-    band = band_speed_value(v, v_lo=p["v_lo"], v_hi=p["v_hi"],
-                           v_cap=p["v_cap"], floor=p["band_floor"])
+    # anti-crawl opt-in: a Gaussian band replaces the flat plateau, and a
+    # per-second time cost prices the duration a slower policy spends.
+    shape = str(env.reward_params.get("speed_shape", "trapezoid"))
+    v_star: torch.Tensor | None = None
+    if shape == "trapezoid":
+        band = band_speed_value(v, v_lo=p["v_lo"], v_hi=p["v_hi"],
+                               v_cap=p["v_cap"], floor=p["band_floor"])
+    elif shape == "gauss":
+        peak = float(env.reward_params.get("v_star", p["v_ref"]))
+        sigma = float(env.reward_params.get("sigma", 0.6))
+        if not sigma > 0.0:
+            raise ValueError(f"speed_band sigma must be > 0, got {sigma}")
+        band = torch.exp(-(((v - peak) / sigma) ** 2))
+    elif shape == "curv":
+        # Curvature-matched target (the adaptive arm): the peak of the band
+        # follows v*(kappa) instead of sitting at a constant speed, so the
+        # per-lap payout peaks at the geometry's own speed. Read from the
+        # front's published estimate by default — what the policy can know —
+        # with "truth" as the teacher/diagnosis setting.
+        sigma = float(env.reward_params.get("sigma", 0.5))
+        if not sigma > 0.0:
+            raise ValueError(f"speed_band sigma must be > 0, got {sigma}")
+        v_star = curvature_speed_target(
+            env,
+            a_eff=float(env.reward_params.get("a_eff", 2.0)),
+            kappa_floor=float(env.reward_params.get("kappa_floor", 0.02)),
+            v_floor=float(env.reward_params.get("v_floor", p["v_lo"])),
+            v_ceil=float(env.reward_params.get("v_ceil", p["v_hi"])),
+            source=str(env.reward_params.get("target_from", "estimate")))
+        band = torch.exp(-(((v - v_star) / sigma) ** 2))
+    else:
+        raise ValueError(
+            f"speed_band speed_shape must be 'trapezoid', 'gauss' or 'curv', "
+            f"got {shape!r}")
+    w_time_s = float(env.reward_params.get("w_time_s", 0.0))
     centre = torch.exp(-((env.lateral / env.half_width.clamp(min=0.1)) ** 2))
 
-    curvature = env.signals["curvature_ahead"] if hasattr(env, "signals") else (
-        getattr(env, "curvature_ahead", None))
-    if curvature is None:
-        curvature = env.track.curvature[env.track._ev, env.wp_idx]
-    grip_excess = (v ** 2 * curvature.abs() / p["a_max"] - 1.0).clamp(min=0.0)
+    grip_excess = (v ** 2 * _curvature_magnitude(env) / p["a_max"] - 1.0).clamp(min=0.0)
 
     hist = _band_history(env)
     fresh = env.episode_length_buf <= 1          # first step after a respawn
@@ -363,4 +477,5 @@ def speed_band(env: DeepRacerEnv) -> torch.Tensor:
             - p["w_grip"] * grip_excess
             - p["w_rate"] * jerk
             + p["w_lap"] * clean_lap.float()
-            - p["w_off"] * off.float())
+            - p["w_off"] * off.float()
+            - w_time_s * dt)

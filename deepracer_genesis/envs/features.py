@@ -25,6 +25,35 @@ from ..physics.limits import (
     WHEELBASE_M as NOMINAL_WHEELBASE,
     YAW_RATE_NORM,
 )
+from .track import CORNER_DIST_CAP_M
+
+#: Feature-set param that opts ``ClassicFeatures`` into the next-corner
+#: channels. Off (absent) by default, so every existing spec keeps its vector
+#: and its hash; ``{"next_corner": True}`` in ``feature_params`` appends
+#: ``[min(dist_to_corner, CORNER_DIST_CAP_M) / CORNER_DIST_CAP_M,
+#: apex_curvature / CURVATURE_NORM]``.
+NEXT_CORNER_PARAM = "next_corner"
+
+#: Channels :data:`NEXT_CORNER_PARAM` adds to ``ClassicFeatures``.
+NEXT_CORNER_CHANNELS = 2
+
+#: Feature-set param that opts ``ClassicFeatures`` into the curvature 3 m
+#: ahead channel, normalized by ``CURVATURE_NORM``. Off by default.
+CURV_3M_PARAM = "curv_3m"
+
+#: Feature-set param that opts ``ClassicFeatures`` into the next corner's mean
+#: signed curvature under the perception target definition (|kappa| >= 0.35
+#: sustained >= 0.6 m, zero beyond 8 m), normalized by ``CURVATURE_NORM``.
+#: Off by default.
+CORNER_KAPPA_PARAM = "corner_kappa"
+
+#: Feature-set param that switches ``PerceptionFeatures`` to the CNN-aligned
+#: ``nobeta6`` target layout: drop ``sideslip_beta`` and append the sim
+#: next-corner ``corner_kappa`` after the curvature channels, so the vector is
+#: byte-aligned with a frozen nobeta6 CNN's output slice. A policy trained on
+#: these SIM targets can then be deployed behind that CNN (the CNN overwrites
+#: ``cnn_target_slice``); the channel count is unchanged (beta out, kappa in).
+NOBETA6_PARAM = "nobeta6"
 
 
 def resolve_feature_set(feature_set: type[FeatureSet] | None) -> type[FeatureSet]:
@@ -126,6 +155,14 @@ class FeatureSet:
 class ClassicFeatures(FeatureSet):
     """The original vector: pose/velocity + body-frame look-ahead waypoints.
 
+    ``params["next_corner"] = True`` opts into two extra channels — the
+    saturated distance to the next tight corner and that corner's signed apex
+    curvature — with the rest of the vector unchanged. ``params["curv_3m"]``
+    appends the track curvature 3 m ahead; ``params["corner_kappa"]`` appends
+    the next corner's mean signed curvature under the perception target
+    definition. Every option is off by default, so a spec that does not ask
+    for it is byte-identical to the classic vector.
+
     Attributes:
         env: the live env the features are read from.
         params: set-specific configuration for this recipe.
@@ -135,22 +172,54 @@ class ClassicFeatures(FeatureSet):
     def dim(self) -> int:
         return self.dim_for(lookahead_k=self.env.lookahead_k, params=self.params)
 
+    @staticmethod
+    def _next_corner(params: dict) -> bool:
+        """Return whether this recipe appends the next-corner channels."""
+        return bool(params.get(NEXT_CORNER_PARAM, False))
+
+    @staticmethod
+    def _curv_3m(params: dict) -> bool:
+        """Return whether this recipe appends the curvature-3 m channel."""
+        return bool(params.get(CURV_3M_PARAM, False))
+
+    @staticmethod
+    def _corner_kappa(params: dict) -> bool:
+        """Return whether this recipe appends the next-corner curvature channel."""
+        return bool(params.get(CORNER_KAPPA_PARAM, False))
+
     @classmethod
     def dim_for(cls, *, lookahead_k: int, params: dict) -> int:
-        return 8 + 2 * lookahead_k
+        extra = NEXT_CORNER_CHANNELS if cls._next_corner(params) else 0
+        extra += 1 if cls._curv_3m(params) else 0
+        extra += 1 if cls._corner_kappa(params) else 0
+        return 8 + 2 * lookahead_k + extra
 
     @classmethod
     def layout_for(cls, *, lookahead_k: int, params: dict) -> str:
-        return ("v_forward/4, v_lateral, yaw_rate/5, lateral/half_width, "
+        base = ("v_forward/4, v_lateral, yaw_rate/5, lateral/half_width, "
                 "sin(heading_err), cos(heading_err), last_action[2], "
                 f"lookahead_rel_x[{lookahead_k}]/scale, "
                 f"lookahead_rel_y[{lookahead_k}]/scale")
+        if cls._next_corner(params):
+            base += (f", next_corner_dist/{CORNER_DIST_CAP_M:g} (saturated), "
+                     "next_corner_curvature/k_max")
+        if cls._curv_3m(params):
+            base += ", curvature@3.0m/k_max"
+        if cls._corner_kappa(params):
+            base += ", corner_kappa/k_max"
+        return base
 
     @classmethod
     def reads_for(cls, *, params: dict) -> tuple[str, ...]:
         # same signals as the full ordered block selection; see FEATURE_BLOCKS.
-        return ("v_forward", "v_lateral", "yaw_rate", "lateral", "half_width",
+        base = ("v_forward", "v_lateral", "yaw_rate", "lateral", "half_width",
                 "heading_err", "actions")
+        if (cls._next_corner(params) or cls._curv_3m(params)
+                or cls._corner_kappa(params)):
+            # composite lookahead geometry (the same source curvature_ahead
+            # fronts); no single registered signal carries the corner tables
+            base += ("curvature_ahead",)
+        return base
 
     def compute(self) -> torch.Tensor:
         env = self.env
@@ -161,21 +230,83 @@ class ClassicFeatures(FeatureSet):
         rel_x = rel[..., 0] * cy[:, None] + rel[..., 1] * sy[:, None]
         rel_y = -rel[..., 0] * sy[:, None] + rel[..., 1] * cy[:, None]
         la_scale = env.cfg["obs"]["lookahead_scale"]
-        return torch.cat(
-            [
-                (_read(env, "v_forward") / env.cfg["action"]["max_speed"]).unsqueeze(1),
-                _read(env, "v_lateral").unsqueeze(1),
-                (_read(env, "yaw_rate") / YAW_RATE_NORM).unsqueeze(1),
-                (_read(env, "lateral") * env.dir_sign
-                 / _read(env, "half_width").clamp(min=0.1)).unsqueeze(1),
-                torch.sin(_read(env, "heading_err")).unsqueeze(1),
-                torch.cos(_read(env, "heading_err")).unsqueeze(1),
-                _read(env, "actions"),
-                rel_x / la_scale,
-                rel_y / la_scale,
-            ],
-            dim=1,
-        )
+        parts = [
+            (_read(env, "v_forward") / env.cfg["action"]["max_speed"]).unsqueeze(1),
+            _read(env, "v_lateral").unsqueeze(1),
+            (_read(env, "yaw_rate") / YAW_RATE_NORM).unsqueeze(1),
+            (_read(env, "lateral") * env.dir_sign
+             / _read(env, "half_width").clamp(min=0.1)).unsqueeze(1),
+            torch.sin(_read(env, "heading_err")).unsqueeze(1),
+            torch.cos(_read(env, "heading_err")).unsqueeze(1),
+            _read(env, "actions"),
+            rel_x / la_scale,
+            rel_y / la_scale,
+        ]
+        if self._next_corner(self.params):
+            parts.append(_next_corner_channels(env))
+        if self._curv_3m(self.params):
+            parts.append(_curv_3m_channel(env))
+        if self._corner_kappa(self.params):
+            parts.append(_corner_kappa_channel(env))
+        return torch.cat(parts, dim=1)
+
+
+def _next_corner_channels(env) -> torch.Tensor:
+    """Return the (N, 2) next-corner distance and curvature channels.
+
+    The distance is saturated at :data:`~.track.CORNER_DIST_CAP_M` and divided
+    by it (1.0 = no corner inside the horizon); the curvature is the corner's
+    signed apex divided by ``CURVATURE_NORM``, clamped to [-1, 1].
+
+    Args:
+        env: the live env the features are read from.
+
+    Returns:
+        A ``(N, 2)`` tensor: [distance / cap, curvature / k_max].
+    """
+    dist, kappa = env.track.next_corner_ahead(env.progress_m, dir_sign=env.dir_sign)
+    return torch.stack(
+        [dist.clamp(max=CORNER_DIST_CAP_M) / CORNER_DIST_CAP_M,
+         (kappa / CURVATURE_NORM).clamp(-1.0, 1.0)],
+        dim=1,
+    )
+
+
+def _curv_3m_channel(env) -> torch.Tensor:
+    """Return the (N, 1) centreline curvature 3 m ahead, normalized.
+
+    This is the same probe the perception pipeline supervises as ``curv@3m``:
+    :meth:`~.track.MultiTrack.curvature_ahead` sampled at 3.0 m in the env's
+    own driving direction, divided by ``CURVATURE_NORM``.
+
+    Args:
+        env: the live env the features are read from.
+
+    Returns:
+        A ``(N, 1)`` tensor.
+    """
+    kappa = env.track.curvature_ahead(env.progress_m, (3.0,),
+                                      dir_sign=env.dir_sign)[:, 0]
+    return (kappa / CURVATURE_NORM).unsqueeze(1)
+
+
+def _corner_kappa_channel(env) -> torch.Tensor:
+    """Return the (N, 1) next-corner mean curvature, normalized.
+
+    Uses the perception target definition: a corner is a smoothed run with
+    ``|kappa| >= 0.35 1/m`` lasting at least 0.6 m, the channel carries that
+    run's mean signed curvature and is zero when the next corner entry is more
+    than 8 m away. Divided by ``CURVATURE_NORM``.
+
+    Args:
+        env: the live env the features are read from.
+
+    Returns:
+        A ``(N, 1)`` tensor.
+    """
+    kappa = env.track.perception_corner_kappa_ahead(env.progress_m,
+                                                    dir_sign=env.dir_sign)
+    return (kappa / CURVATURE_NORM).unsqueeze(1)
 
 
 class PerceptionFeatures(FeatureSet):
@@ -226,9 +357,15 @@ class PerceptionFeatures(FeatureSet):
     def layout_for(cls, *, lookahead_k: int, params: dict) -> str:
         h = tuple(params.get("horizons", (1.0, 3.0)))
         targets, k_prev, k_speed, k_steer = cls._counts(params)
-        return (f"CNN targets[{targets}]: lateral_offset, heading_err/pi, "
-                f"speed/4, yaw_rate/5, sideslip_beta/{BETA_NORM}, "
-                f"curvature@{list(h)}m/{CURVATURE_NORM} | policy-only: "
+        if params.get(NOBETA6_PARAM, False):
+            head = (f"CNN targets[{targets}]: lateral_offset, heading_err/pi, "
+                    f"speed/4, yaw_rate/5, curvature@{list(h)}m/{CURVATURE_NORM}, "
+                    f"corner_kappa/{CURVATURE_NORM}")
+        else:
+            head = (f"CNN targets[{targets}]: lateral_offset, heading_err/pi, "
+                    f"speed/4, yaw_rate/5, sideslip_beta/{BETA_NORM}, "
+                    f"curvature@{list(h)}m/{CURVATURE_NORM}")
+        return (f"{head} | policy-only: "
                 f"prev_action[{k_prev}x2], speed_error[{k_speed}], "
                 f"steer_response_error[{k_steer}], yaw_error[{k_steer}]")
 
@@ -258,10 +395,18 @@ class PerceptionFeatures(FeatureSet):
         heading = _read(env, "heading_err") / math.pi
         speed = v_forward / MAX_SPEED
         yaw_rate = _read(env, "yaw_rate") / YAW_RATE_NORM
-        beta = torch.atan2(_read(env, "v_lateral"),
-                           v_forward.clamp(min=0.05)) / BETA_NORM
         kappa = env.track.curvature_ahead(
             env.progress_m, self.horizons, env.dir_sign) / CURVATURE_NORM
+        if self.params.get(NOBETA6_PARAM, False):
+            # CNN-aligned nobeta6 layout: no sideslip_beta; the sim next-corner
+            # kappa follows the curvature channels, matching a nobeta6 CNN's
+            # output order so the frozen CNN can overwrite this slice at deploy.
+            corner = _corner_kappa_channel(env)
+            return torch.cat([lateral.unsqueeze(1), heading.unsqueeze(1),
+                              speed.unsqueeze(1), yaw_rate.unsqueeze(1),
+                              kappa, corner], dim=1)
+        beta = torch.atan2(_read(env, "v_lateral"),
+                           v_forward.clamp(min=0.05)) / BETA_NORM
         return torch.cat([lateral.unsqueeze(1), heading.unsqueeze(1),
                           speed.unsqueeze(1), yaw_rate.unsqueeze(1),
                           beta.unsqueeze(1), kappa], dim=1)

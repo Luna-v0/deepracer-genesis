@@ -220,6 +220,12 @@ class DeepRacerEnv:
         # k-step command latency then per-channel gaussian noise. Off by default.
         self.action_dr = dict(env_cfg.get("action_dr", {}))
         self._act_delay = int(self.action_dr.get("delay_steps", 0))
+        # Camera-only curvature speed governor (envs/governor.py). A feature
+        # set attaches it together with the curvature estimate it reads, so a
+        # front that has no estimate leaves this None and the step below stays
+        # bit-identical to the ungoverned path.
+        self.speed_governor = None
+        self.perception_curvature = None
         # steering asymmetry (sim2real car-pull calibration): None while the
         # ratio range and the trim are both unset, so the legacy path (no
         # gain/trim applied) stays bit-identical.
@@ -668,6 +674,13 @@ class DeepRacerEnv:
         # and the steering asymmetry used to be written back into
         # self.actions, so the policy was observed and charged on them).
         self.actions = torch.clip(actions, -1.0, 1.0)
+        if self.speed_governor is not None:
+            # Camera-only curvature ceiling on the COMMANDED speed (never on
+            # cfg["action"]["max_speed"], which would also move the 22 onboard
+            # speed-error channels). Writes back into self.actions so the
+            # features, the action-rate penalty and the error channels all see
+            # the governed command the car would log.
+            self.actions = self.speed_governor.apply(self, self.actions)
         command = self.actions
         if self.control is not None:
             # controller first, then the actuator's own imperfections: the PID
