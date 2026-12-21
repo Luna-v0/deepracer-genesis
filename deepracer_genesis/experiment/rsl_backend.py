@@ -16,9 +16,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from deepracer_genesis.algorithms.rsl_rl import learn
+
 from ..physics.limits import MAX_SPEED
 from ..seeding import seed_everything
-from .evaluator import EvalRecord, episode_guard_block, evaluate_policy
+from .evaluator import episode_guard_block, evaluate_policy
+from .provenance import capture_provenance
+from .records import EvalRecord
 from .spec import control_period_s
 
 if TYPE_CHECKING:
@@ -410,7 +414,7 @@ def _eval(sim: DeepRacerEnv, policy: Callable[[TensorDict], torch.Tensor],
         telemetry: Optional parquet path for per-step trajectory telemetry
             (see ``analysis.telemetry``).
         telemetry_envs: Envs recorded in that telemetry (None = all).
-        scenarios: Optional CRN scenario bank to replay from ordinal 0; None
+        scenarios: Optional CRN scenario bank to replay per environment; None
             leaves the eval on the sim's own RNG path.
 
     Returns:
@@ -719,6 +723,7 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     # (E34: the switch's state was never written down, so GPU divergence
     # at fixed seed was unattributable).
     det_block = seed_everything(spec.seed)
+    provenance = capture_provenance()  # now: the tree may change while we train
     # sim_cfg carries the FULL DR stack (physics + env-side action/image)
     sim = Builder(spec).sim()
     device = str(sim.device)
@@ -768,7 +773,7 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     first = True
     while done_iters < total_iters:
         chunk = min(eval_iters or total_iters, total_iters - done_iters)
-        runner.learn(num_learning_iterations=chunk, init_at_random_ep_len=first)
+        learn(runner, num_learning_iterations=chunk, init_at_random_ep_len=first)
         first = False
         done_iters += chunk
         frames = done_iters * per_iter
@@ -814,7 +819,8 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
         group=spec.group, variant=spec.variant,
         metrics=metrics, eval_history=eval_history, holdout={},
         onboard_feature_caps=_onboard_feature_caps(sim),
-        determinism=det_block,
+        kind="run_rsl", provenance=provenance,
+        determinism=det_block, scenario_bank=crn_meta,
         eval_conditions=_eval_conditions(spec),
         episode_guard=episode_guard_block(spec, {}),
         train={"wall_clock_s": round(wall, 1),
@@ -989,6 +995,7 @@ def run_distill(
     assert spec.algorithm is not None
     # DR_DETERMINISTIC=1 pins the kernel stack and is recorded (E34).
     det_block = seed_everything(spec.seed)
+    provenance = capture_provenance()  # now: the tree may change while we train
     sim = Builder(spec).sim()
     device = str(sim.device)
     run_dir = spec.run_dir(root)
@@ -1042,7 +1049,7 @@ def run_distill(
     first = start_iter == 0
     while done_iters < total_iters:
         chunk = min(eval_iters or total_iters, total_iters - done_iters)
-        runner.learn(num_learning_iterations=chunk, init_at_random_ep_len=first)
+        learn(runner, num_learning_iterations=chunk, init_at_random_ep_len=first)
         first = False
         done_iters += chunk
         frames = done_iters * per_iter
@@ -1090,6 +1097,7 @@ def run_distill(
         group=spec.group, variant=spec.variant,
         metrics=metrics, eval_history=eval_history, holdout=holdout,
         onboard_feature_caps=_onboard_feature_caps(sim),
+        kind="run_distill", provenance=provenance,
         determinism=det_block,
         eval_conditions=_eval_conditions(spec),
         episode_guard=episode_guard_block(spec, holdout),

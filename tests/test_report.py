@@ -76,3 +76,14 @@ def test_grouped_rows_aggregate_over_seeds():
     mean, std = rows[0]["completion_rate"]
     assert abs(mean - 0.91) < 1e-9 and std > 0
     assert rows[0]["n_runs"] == 2
+
+
+def test_grouped_rows_separate_episode_rules():
+    feat = _feature()
+    old = _rec(feat, "a", "b", completion_rate=0.2)
+    new = _rec(feat, "a", "b", completion_rate=0.8, episode_rule="first_per_env")
+    rows = grouped_rows([old, new])
+    assert {row["episode_rule"]: row["completion_rate"][0] for row in rows} == {
+        "all_finished": 0.2,
+        "first_per_env": 0.8,
+    }

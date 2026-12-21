@@ -26,7 +26,8 @@ stages  ──>>──▶  Pipeline.build()  ──▶  ExperimentSpec  ──�
 | [authoring](authoring.md) | The `Experiment` base class (`pipeline`/`spec`/`run`) — subclass it to author an experiment. |
 | [run](run.md) | The `build()` and `run()` entry points. |
 | [trainer](trainer.md) | The rsl-rl training backend (`run_rsl`, `spec_to_train_cfg`). |
-| [evaluator](evaluator.md) | `EvalRecord`, `evaluate_policy`, `aggregate_episodes`. |
+| [evaluator](evaluator.md) | `evaluate_policy`, `aggregate_episodes`. |
+| [records](records.md) | `EvalRecord`, `write_run_record`, `capture_provenance`. |
 | [overrides](overrides.md) | `override()` for building spec variants. |
 | [report](report.md) | Aggregate runs into comparison tables (`load_records`, `spec_axes`, `grouped_rows`, `build_report`). |
 | [visualize](visualize.md) | `rollout_video`, `dr_preview_video`. |

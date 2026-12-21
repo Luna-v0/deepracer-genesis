@@ -411,12 +411,29 @@ class DeepRacerEnv:
         self.scenario_ordinal.fill_(int(offset))
 
     def reset_scenarios(self) -> None:
-        """Rewind every env's scenario ordinal to zero (a fresh replay).
+        """Start each car at a reproducible bank entry on its own track."""
+        bank = self.scenarios
+        if bank is None:
+            self.scenario_ordinal.zero_()
+            return
+        if len(bank.tracks) == 1:
+            starts = torch.arange(self.num_envs, device=self.device)
+            self.scenario_ordinal.copy_(starts)
+            return
 
-        Called before an evaluation so every arm sees entries 0..N in the same
-        order no matter how much training (and how many resets) preceded it.
-        """
-        self.scenario_ordinal.zero_()
+        # Entries contain absolute poses. Never spawn on another track's tile.
+        by_track = [[] for _ in bank.tracks]
+        for i, entry in enumerate(bank.entries):
+            by_track[entry.track_index].append(i)
+        used = [0] * len(bank.tracks)
+        offsets = []
+        for track in self.track.variant_idx.tolist():
+            choices = by_track[track]
+            if not choices:
+                raise ValueError(f"No scenario for track {bank.tracks[track]}")
+            offsets.append(choices[used[track] % len(choices)])
+            used[track] += 1
+        self.scenario_ordinal.copy_(torch.tensor(offsets, device=self.device))
 
     def _scenario_batch(self, env_ids: torch.Tensor):
         """Bank entries for these envs' next episodes, or None without a bank.
@@ -426,8 +443,8 @@ class DeepRacerEnv:
 
         Returns:
             One :class:`~deepracer_genesis.crn.Scenario` per env id, or None
-            when no bank is attached. Advances each env's ordinal, so the
-            n-th reset of an env always replays entry n.
+            when no bank is attached. Advances each ordinal from its
+            assigned starting offset.
         """
         if self.scenarios is None:
             return None

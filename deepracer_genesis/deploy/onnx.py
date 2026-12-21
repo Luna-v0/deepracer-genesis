@@ -17,17 +17,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tarfile
+from dataclasses import fields
 
 from ..experiment.spec import (
+    ActionDRSpec,
+    AlgorithmSpec,
+    ControlSpec,
+    EncoderSpec,
+    EnvSpec,
+    EvalConfig,
     ExperimentSpec,
+    ObsDRSpec,
+    PolicySpec,
+    SpecError,
     action_caps,
     camera_tilt_deg_of,
     control_period_s,
     frame_interval_s_of,
     frame_stride,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def camera_geometry_card(spec: ExperimentSpec) -> dict:
@@ -167,18 +180,18 @@ def model_metadata(spec: ExperimentSpec) -> dict:
 def _state_layout_for_card(spec: ExperimentSpec, ckpt_dim: int) -> str:
     """The state layout for the model card, cross-checked against the ckpt.
 
-    A record round-trip nulls a custom feature_set (stored by qualname), so
-    the layout is only claimed when the spec's feature set reproduces the
-    checkpoint's input width.
+    The layout is only claimed when the spec's feature set reproduces the
+    checkpoint's input width; a set rebuilt from its name alone never does.
     """
     try:
         if state_dim(spec) == ckpt_dim:
             return state_layout(spec)
     except Exception:  # noqa: BLE001 - a card label must never fail the export
         pass
-    return (f"unknown ({ckpt_dim} channels): the spec's feature set does not "
-            "match the checkpoint width — custom set lost in the record "
-            "round-trip? See the training repo.")
+    name = getattr(spec.env.feature_set, "__name__", "the default")
+    return (f"unknown ({ckpt_dim} channels): feature set {name} is not known to "
+            "genesis or does not match the checkpoint width. See the training "
+            "repo.")
 
 
 def _rebuild_actor(spec: ExperimentSpec, ckpt_payload: dict):
@@ -544,15 +557,70 @@ def _load_metrics(run_dir: str) -> dict:
     return {}
 
 
+#: Record blocks rebuilt as their own dataclass; other fields are plain values.
+_BLOCKS = {"env": EnvSpec, "policy": PolicySpec, "algorithm": AlgorithmSpec,
+           "encoder": EncoderSpec, "obs_dr": ObsDRSpec, "action_dr": ActionDRSpec,
+           "control": ControlSpec, "eval": EvalConfig}
+#: Blocks that only shape training or evaluation, never what the car must run.
+_TRAINING_BLOCKS = ("algorithm", "obs_dr", "eval")
+#: Fields the record keeps beside its ``spec`` block.
+_RECORD_TAGS = ("seed", "group", "variant")
+#: Modules whose feature sets a record can name.
+_FEATURE_MODULES = ("deepracer_genesis.envs.features", "deepracer_genesis.envs.scan",
+                    "deepracer_genesis.perception.features")
+
+
+def _known_fields(cls: type, data: dict, block: str) -> dict:
+    """Keep the fields ``cls`` has, refusing unknown ones a deployment may need.
+
+    Args:
+        cls: The spec dataclass being rebuilt.
+        data: Its dump from the record.
+        block: Name of the block in the record, "" for the spec itself.
+
+    Returns:
+        Constructor arguments, with JSON lists turned back into tuples.
+
+    Raises:
+        SpecError: If a field that is set, and is not training-only, is unknown.
+    """
+    known = {f.name for f in fields(cls)}
+    # an unset unknown field is harmless; "ablation_group" is the old name of group
+    unknown = [f"{block}.{name}".lstrip(".") for name, value in data.items()
+               if name not in known and value and name != "ablation_group"]
+    if unknown and block not in _TRAINING_BLOCKS:
+        raise SpecError(
+            f"the run record sets {unknown}, which this genesis version does not "
+            "know: exporting would silently drop them. Export with the version "
+            "that trained the run")
+    if unknown:
+        logger.warning("record fields unknown to this version, dropped: %s", unknown)
+    return {name: tuple(value) if isinstance(value, list) else value
+            for name, value in data.items() if name in known}
+
+
+def _feature_set_named(name: str) -> type:
+    """Return genesis's feature set of that name, or a stand-in that keeps it.
+
+    The stand-in has no width or layout, so nothing can mistake it for the default.
+    """
+    from importlib import import_module
+
+    from deepracer_genesis.envs.features import FeatureSet
+
+    for module in _FEATURE_MODULES:
+        found = getattr(import_module(module), name, None)
+        if isinstance(found, type) and issubclass(found, FeatureSet):
+            return found
+    logger.warning("feature set %s is not part of genesis: the model card cannot "
+                   "state the state layout", name)
+    return type(name, (FeatureSet,), {"__qualname__": name})
+
+
 def _spec_from_record(payload: dict) -> ExperimentSpec:
     """Reconstruct an exportable spec from a saved eval_record spec dump.
 
-    The record's spec dict is a one-way display dump: callables are stored
-    by qualname. The actor rebuild reads only plain data (resolution,
-    frame_stack, policy cnn/mlp/distribution, actor keys; the state width
-    comes from the checkpoint) — so string-valued callable fields are
-    dropped and sequences are re-tupled. A custom feature_set lost this way
-    only degrades the model card's layout label (cross-checked by width).
+    The dump stores callables by name; the reward and algorithm class come back as None.
 
     Args:
         payload: The parsed ``eval_record.json``.
@@ -560,44 +628,29 @@ def _spec_from_record(payload: dict) -> ExperimentSpec:
     Returns:
         A validated ExperimentSpec equivalent to the trained one for
         export purposes.
+
+    Raises:
+        SpecError: If the record sets a deploy-relevant field unknown here.
     """
-    import dataclasses
+    dump = {**payload["spec"], "env": dict(payload["spec"]["env"]),
+            "algorithm": dict(payload["spec"]["algorithm"])}
+    if isinstance(dump["env"].get("feature_set"), str):
+        dump["env"]["feature_set"] = _feature_set_named(dump["env"]["feature_set"])
+    for block, name in (("env", "reward"), ("algorithm", "cls")):
+        if isinstance(dump[block].get(name), str):
+            logger.warning("%s.%s = %s is training code the record only names: the "
+                           "rebuilt spec (and its spec_id) omits it",
+                           block, name, dump[block][name])
+            dump[block][name] = None
 
-    from ..experiment import spec as spec_mod
-
-    def rebuild(cls, data):
-        fields = {f.name: f for f in dataclasses.fields(cls)}
-        kwargs = {}
-        for name, value in data.items():
-            if name not in fields:
-                continue                      # forward-compat: ignore unknowns
-            if isinstance(value, list):
-                value = tuple(value)
-            kwargs[name] = value
-        return cls(**kwargs)
-
-    env = dict(payload["spec"]["env"])
-    for callable_field in ("reward", "feature_set"):
-        if isinstance(env.get(callable_field), str):
-            env[callable_field] = None
-    algo = dict(payload["spec"]["algorithm"])
-    if isinstance(algo.get("cls"), str):
-        algo["cls"] = None
-
-    return ExperimentSpec(
-        env=rebuild(spec_mod.EnvSpec, env),
-        policy=rebuild(spec_mod.PolicySpec, payload["spec"]["policy"]),
-        algorithm=rebuild(spec_mod.AlgorithmSpec, algo),
-        encoder=rebuild(spec_mod.EncoderSpec, payload["spec"]["encoder"]),
-        obs_dr=rebuild(spec_mod.ObsDRSpec, payload["spec"]["obs_dr"]),
-        action_dr=rebuild(spec_mod.ActionDRSpec, payload["spec"]["action_dr"]),
-        eval=rebuild(spec_mod.EvalConfig, payload["spec"]["eval"]),
-        seed=payload["seed"], group=payload.get("group"),
-        variant=payload.get("variant"),
-        **{k: payload["spec"][k] for k in ("total_env_steps",
-                                           "eval_every_steps")
-           if k in payload["spec"]},
-    ).validate()
+    kwargs = _known_fields(ExperimentSpec, dump, "")
+    for block, cls in _BLOCKS.items():
+        # records older than the control block were trained without a controller
+        data = dump.get(block, {}) if block == "control" else dump[block]
+        kwargs[block] = cls(**_known_fields(cls, data, block))
+    kwargs.update({tag: payload.get(tag) for tag in _RECORD_TAGS},
+                  seed=payload["seed"])
+    return ExperimentSpec(**kwargs).validate()
 
 
 def spec_from_record(payload: dict) -> ExperimentSpec:
@@ -610,8 +663,11 @@ def spec_from_record(payload: dict) -> ExperimentSpec:
         payload: The parsed ``eval_record.json``.
 
     Returns:
-        A validated ExperimentSpec; callable fields lost in the record's
-        display dump come back as None, as in :func:`_spec_from_record`.
+        A validated ExperimentSpec. The reward and algorithm class come back
+        as None; a feature set genesis does not have comes back as a stand-in.
+
+    Raises:
+        SpecError: If the record sets a deploy-relevant field unknown here.
     """
     return _spec_from_record(payload)
 

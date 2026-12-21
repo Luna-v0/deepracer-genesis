@@ -1,14 +1,4 @@
-"""CPU unit tests for the S_HPO halt/flip counters in aggregate_episodes.
-
-The counters must mean exactly what the safe_recipe scorer counts
-(runs/safe_recipe_20261111/code_frozen/deepracer-studies/experiments/
-safe_recipe.py:248-249): a halt is an episode ended by ``(offtrack |
-flipped)`` at the done step — with the corrected physical road width
-(envs/track.py half_width_term, terminated in envs/mdp.py
-check_termination) — and a flip is an episode ended by the flip rule.
-Tests here pin that parity on synthetic streams and keep every
-pre-existing metric byte-identical.
-"""
+"""Check first-attempt halt and flip counters against the scorer predicates."""
 
 import math
 from dataclasses import dataclass, field
@@ -23,14 +13,11 @@ L = 10.0   # track length used throughout
 # rate (2026-11-22) joins them so the byte-identical guards below keep
 # comparing only the pre-existing metrics.
 NEW_KEYS = ("halts", "halt_rate", "flips", "flip_rate", "clean_completion_rate",
-            "timeout_rate", "laps_completed")
+            "timeout_rate", "laps_completed", "unfinished")
 
 
 def _streams(T: int, N: int, ends, halt_at=(), flip_at=()) -> dict:
     """Build evaluator-shaped streams: env i finishes one episode at ends[i].
-
-    The offtrack stream is ORed with flips exactly as evaluate_policy builds
-    it; ``flipped`` is returned separately for the parity tests.
 
     Args:
         T: Rollout steps.
@@ -40,8 +27,7 @@ def _streams(T: int, N: int, ends, halt_at=(), flip_at=()) -> dict:
         flip_at: Env indices ended by the flip predicate.
 
     Returns:
-        Kwargs dict for aggregate_episodes (offtrack pre-ORed, as the
-        evaluator feeds it) plus a separate ``flipped`` tensor.
+        Separate off-track and flip flags, as in evaluate_policy.
     """
     reward = torch.zeros(T, N)
     progress = torch.zeros(T, N)
@@ -58,7 +44,7 @@ def _streams(T: int, N: int, ends, halt_at=(), flip_at=()) -> dict:
         if i in flip_at:
             flip[t, i] = True
     return dict(reward=reward, done=done, progress_delta=progress,
-                offtrack=off | flip, control_dt=0.02, track_length=L,
+                offtrack=off, control_dt=0.02, track_length=L,
                 flipped=flip)
 
 
@@ -83,16 +69,15 @@ def test_halts_cover_flips_under_the_or_rule():
     s = _streams(8, 2, ends=[3, 6], halt_at=set(), flip_at={1})
     m = aggregate_episodes(**s)
     assert (m["halts"], m["flips"]) == (1, 1)
-    assert m["halt_rate"] >= m["flip_rate"]
+    assert m["halt_rate"] == m["flip_rate"] == 0.5
+    assert m["offtrack_rate"] == 0
 
 
 def test_flipped_stream_absent_zeroes_flip_counters():
-    # legacy callers (visualize.py, stored-record replays) pass no flipped
-    # stream; flips then read as zero events, the way hpo_prelim.score()
-    # treats a missing counter — halts stay correct for the evaluator's
-    # pre-ORed offtrack stream.
+    # A legacy caller with only the merged flag cannot separate flips.
     s = _streams(10, 4, ends=[3, 4, 5, 6], halt_at={0, 2}, flip_at={1})
     legacy = {k: v for k, v in s.items() if k != "flipped"}
+    legacy["offtrack"] = s["offtrack"] | s["flipped"]
     m = aggregate_episodes(**legacy)
     assert m["halts"] == 3 and m["offtrack_rate"] == 0.75
     assert m["flips"] == 0 and m["flip_rate"] == 0.0
@@ -100,14 +85,7 @@ def test_flipped_stream_absent_zeroes_flip_counters():
 
 # ---------------------------------------------------------------- parity
 
-def test_parity_with_scorer_counting_rule():
-    """Aggregate counters must equal the scorer's loop over the same streams.
-
-    Re-implements safe_recipe.py:243-249 verbatim (index the step_info
-    offtrack/flipped snapshots at every done; halts add the OR, flips add
-    flipped) and compares against the metrics a parity-shaped
-    aggregate_episodes call produces.
-    """
+def test_scorer_predicates_on_first_terminals():
     T, N = 12, 3
     ends = {0: [2, 9], 1: [4], 2: []}          # env 0 restarts, then is idle
     done = torch.zeros(T, N, dtype=torch.bool)
@@ -122,22 +100,13 @@ def test_parity_with_scorer_counting_rule():
     flip[4, 1] = True     # env 1 ep 1: flip (halt too)
     off[9, 0] = True      # env 0 ep 2: halt
 
-    # --- scorer loop (frozen code semantics) ---
-    eps = halts = flips = 0
-    for t in range(T):
-        for i in range(N):
-            if bool(done[t, i]):
-                eps += 1
-                halts += int(bool(off[t, i] or flip[t, i]))
-                flips += int(bool(flip[t, i]))
-
     # --- aggregate fed exactly as evaluate_policy feeds it ---
     m = aggregate_episodes(reward=torch.zeros(T, N), done=done,
-                           progress_delta=prog, offtrack=off | flip,
+                           progress_delta=prog, offtrack=off,
                            control_dt=0.02, track_length=L, flipped=flip)
-    assert m["episodes"] == eps
-    assert m["halts"] == halts
-    assert m["flips"] == flips
+    assert m["episodes"] == N and m["unfinished"] == 1
+    assert m["halts"] == 2
+    assert m["flips"] == 1
 
 
 def test_counters_only_on_finished_episodes():
@@ -147,7 +116,8 @@ def test_counters_only_on_finished_episodes():
     s = _streams(10, 2, ends=[4, None])
     s["offtrack"][9, 1] = True         # off track at the last step, no done
     m = aggregate_episodes(**s)
-    assert m["episodes"] == 1 and m["halts"] == 0 and m["flips"] == 0
+    assert m["episodes"] == 2 and m["unfinished"] == 1
+    assert m["halts"] == m["flips"] == 0
 
 
 # ------------------------------------------------- additivity regression
@@ -191,9 +161,17 @@ def _legacy_fixtures():
             flip[t, i] = True
         progress[t, i] = L * (1.0 if i % 5 else 0.3)
     cost = torch.rand(T, N) * 0.2
-    base = dict(reward=reward, done=done, progress_delta=progress,
-                offtrack=off | flip, control_dt=0.02, track_length=L)
-    return base, cost, flip
+    # The legacy goldens describe only the five finished columns. Generate
+    # the same six-column random draws before selecting those five attempts.
+    base = {
+        "reward": reward[:, :5],
+        "done": done[:, :5],
+        "progress_delta": progress[:, :5],
+        "offtrack": (off | flip)[:, :5],
+        "control_dt": 0.02,
+        "track_length": L,
+    }
+    return base, cost[:, :5], flip[:, :5]
 
 
 def test_existing_metrics_byte_identical_no_flipped_arg():
@@ -215,7 +193,7 @@ def test_existing_metrics_byte_identical_with_flipped_arg():
     m = aggregate_episodes(**base, flipped=flip)
     old = {k: v for k, v in m.items() if k not in NEW_KEYS}
     assert old == _LEGACY_PLAIN                 # flipping stream changes nothing old
-    per_env = dict(base, track_length=torch.rand(6) * 5 + 5)
+    per_env = dict(base, track_length=torch.rand(5) * 5 + 5)
     m_p = aggregate_episodes(**per_env)
     old_p = {k: v for k, v in m_p.items() if k not in NEW_KEYS}
     assert old_p == _LEGACY_PER_ENV
@@ -228,13 +206,15 @@ def test_new_counters_match_the_synthetic_streams():
     assert math.isclose(m["halt_rate"], 0.6) and math.isclose(m["flip_rate"], 0.2)
 
 
-def test_no_finished_episode_stays_exactly_episodes_zero():
+def test_no_finished_episode_has_no_halts():
     s = dict(reward=torch.zeros(3, 2), done=torch.zeros(3, 2, dtype=torch.bool),
              progress_delta=torch.zeros(3, 2),
              offtrack=torch.zeros(3, 2, dtype=torch.bool),
              flipped=torch.zeros(3, 2, dtype=torch.bool),
              control_dt=0.02, track_length=L)
-    assert aggregate_episodes(**s) == {"episodes": 0}
+    m = aggregate_episodes(**s)
+    assert m["unfinished"] == m["episodes"] == 2
+    assert m["halts"] == m["flips"] == 0
 
 
 # ------------------------------------------------------ evaluate_policy wiring
@@ -295,6 +275,7 @@ def test_evaluate_policy_forwards_the_flipped_stream():
                         lambda td: {"action": torch.zeros(2, 2)}, steps=T)
     assert m["episodes"] == 2
     assert m["halts"] == 2          # flip OR halt — scorer halt rule
+    assert m["offtrack_rate"] == 0.5
     assert m["flips"] == 1
     assert m["completion_rate"] == 1.0
     # both episodes finished their lap and ended by a halt: the post-lap
@@ -513,4 +494,44 @@ def test_rollout_video_forwards_the_flipped_stream(monkeypatch, tmp_path,
     assert "flips=1" in printed and "flip_rate=0.5" in printed
     assert "flipped" in captured["kwargs"]     # the stream reached the counters
     assert captured["halts"] == 2              # flip OR halt at done
+    assert captured["offtrack_rate"] == 0.5
     assert captured["flips"] == 1
+
+
+def test_nonfinite_after_lap_is_a_halt_even_without_flip_or_departure():
+    from deepracer_genesis.analysis import telemetry
+
+    s = _streams(3, 4, ends=[1, 1, 1, 1], halt_at={2}, flip_at={1, 2})
+    reason = torch.zeros(3, 4, dtype=torch.uint8)
+    reason[1] = torch.tensor([
+        telemetry.TERM_NAN, telemetry.TERM_FLIPPED, telemetry.TERM_NAN,
+        telemetry.TERM_TIMEOUT,
+    ])
+    reason[2, 3] = telemetry.TERM_NAN
+    s["done"][2, 3] = True  # later physics failure must not change the first lap
+    m = aggregate_episodes(**s, term_reason=reason)
+    assert m["halts"] == 3
+    assert m["term_nan"] == 2
+    assert m["completion_rate"] == 1
+    assert m["clean_completion_rate"] == 0.25
+    assert m["offtrack_rate"] == 0.25
+    assert m["flip_rate"] == 0.5
+    assert m["halt_rate"] == 0.75
+
+
+def test_nonfinite_in_policy_metrics_and_episode_log():
+    from deepracer_genesis.experiment.evaluator import evaluate_policy
+
+    class Sim(_CounterSim):
+        def step(self, action):
+            result = super().step(action)
+            self.step_info["nonfinite"] = self.step_info["offtrack"]
+            self.step_info["offtrack"] = torch.zeros(2, dtype=torch.bool)
+            return result
+
+    log = []
+    m = evaluate_policy(Sim(), lambda td: {"action": td}, steps=2, episode_log=log)
+    assert m["term_nan"] == m["flips"] == 1
+    assert m["halts"] == 2
+    assert m["offtrack_rate"] == m["clean_completion_rate"] == 0
+    assert [(e["term"], e["halt"]) for e in log] == [("flipped", True), ("nan", True)]

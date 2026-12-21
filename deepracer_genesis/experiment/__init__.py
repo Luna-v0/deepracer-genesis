@@ -20,6 +20,8 @@ from .cv import (
     run_ablation,
     split_hp,
 )
+from .provenance import capture_provenance
+from .records import EvalRecord, write_run_record
 from .run import build, run
 from .spec import (
     ActionDRSpec,
@@ -80,6 +82,7 @@ __all__ = [
     "EncoderSpec",
     "EnvSpec",
     "EvalConfig",
+    "EvalRecord",
     "Evaluation",
     "Experiment",
     "ExperimentSpec",
@@ -101,6 +104,7 @@ __all__ = [
     "active_knobs",
     "build",
     "build_folds",
+    "capture_provenance",
     "default_hyperspace",
     "fold_objective",
     "hp_to_kwargs",
@@ -111,4 +115,5 @@ __all__ = [
     "split_hp",
     "strip_dr",
     "view_zoo",
+    "write_run_record",
 ]
