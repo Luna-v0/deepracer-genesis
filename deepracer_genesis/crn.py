@@ -266,6 +266,9 @@ def _draws(
     steer_asym: dict | None,
     latency_range: tuple | None,
     obs_noise_range: tuple | None = None,
+    steer_curve_dr: dict | None = None,
+    throttle_mps_range: tuple | None = None,
+    throttle_deadband_range: tuple | None = None,
 ) -> dict:
     """Draw one ``(track, env_slot, episode)`` tuple's spawn and DR values."""
     g = np.random.Generator(
@@ -302,6 +305,25 @@ def _draws(
     if obs_noise_range is not None:
         olo, ohi = obs_noise_range
         dr["obs_noise"] = float(olo + (ohi - olo) * u[10])
+    if (
+        steer_curve_dr is not None
+        or throttle_mps_range is not None
+        or throttle_deadband_range is not None
+    ):
+        u2 = g.random(5)
+        if steer_curve_dr is not None:
+            l0, l1 = steer_curve_dr["left_gain"]
+            r0, r1 = steer_curve_dr["right_gain"]
+            o0, o1 = steer_curve_dr["offset_deg"]
+            dr["steer_curve_left_gain"] = float(l0 + (l1 - l0) * u2[0])
+            dr["steer_curve_right_gain"] = float(r0 + (r1 - r0) * u2[1])
+            dr["steer_curve_offset_deg"] = float(o0 + (o1 - o0) * u2[2])
+        if throttle_mps_range is not None:
+            m0, m1 = throttle_mps_range
+            dr["throttle_mps"] = float(m0 + (m1 - m0) * u2[3])
+        if throttle_deadband_range is not None:
+            d0, d1 = throttle_deadband_range
+            dr["throttle_deadband"] = float(d0 + (d1 - d0) * u2[4])
     return {
         "wp_frac": wp_frac,
         "lateral_m": lat,
@@ -335,6 +357,32 @@ def _steer_asym_cfg(env_cfg: dict) -> dict | None:
         "trim": trim,
         "symmetric_frac": float(dr.get("steer_asym_symmetric_frac") or 0.0),
     }
+
+
+def _steer_curve_dr_cfg(env_cfg: dict) -> dict | None:
+    """Extract active per-episode steer-curve DR bounds from ``env_cfg``, or None."""
+    dr = env_cfg.get("action_dr", {}) or {}
+    if not dr.get("steer_curve"):
+        return None
+    left = dr.get("steer_curve_left_gain")
+    right = dr.get("steer_curve_right_gain")
+    off = dr.get("steer_curve_offset_deg")
+    if left is None and right is None and off is None:
+        return None
+    return {
+        "left_gain": [float(left[0]), float(left[1])] if left is not None else [1.0, 1.0],
+        "right_gain": [float(right[0]), float(right[1])] if right is not None else [1.0, 1.0],
+        "offset_deg": [float(off[0]), float(off[1])] if off is not None else [0.0, 0.0],
+    }
+
+
+def _throttle_range_cfg(env_cfg: dict, key: str) -> tuple[float, float] | None:
+    """Return active per-episode throttle DR ``(lo, hi)`` range, or None."""
+    dr = env_cfg.get("action_dr", {}) or {}
+    if not dr.get("throttle_scale"):
+        return None
+    raw = dr.get(key)
+    return (float(raw[0]), float(raw[1])) if raw is not None else None
 
 
 def _latency_range(env_cfg: dict) -> tuple[float, float] | None:
@@ -383,6 +431,11 @@ def _resolve_from_sig(
     lat_range = tuple(lat) if lat is not None else None
     noise = env_sig.get("obs_noise")
     noise_range = tuple(noise) if noise is not None else None
+    curve_dr = env_sig.get("steer_curve_dr")
+    mps = env_sig.get("throttle_mps_per_unit")
+    mps_range = tuple(mps) if mps is not None else None
+    db = env_sig.get("throttle_deadband_range")
+    db_range = tuple(db) if db is not None else None
 
     d = _draws(
         seed,
@@ -397,6 +450,9 @@ def _resolve_from_sig(
         steer_asym=asym,
         latency_range=lat_range,
         obs_noise_range=noise_range,
+        steer_curve_dr=curve_dr,
+        throttle_mps_range=mps_range,
+        throttle_deadband_range=db_range,
     )
     n_wps = int(track_geom.n_wps_v[ti])
     wp = min(int(d["wp_frac"] * n_wps), n_wps - 1)
@@ -449,6 +505,9 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
     asym = _steer_asym_cfg(cfg)
     lat_range = _latency_range(cfg)
     noise_range = _obs_noise_cfg(cfg)
+    curve_dr = _steer_curve_dr_cfg(cfg)
+    mps_range = _throttle_range_cfg(cfg, "throttle_mps_per_unit")
+    db_range = _throttle_range_cfg(cfg, "throttle_deadband_range")
     env_sig: dict = {
         "spawn": {
             k: spawn[k]
@@ -466,6 +525,12 @@ def build_scenario_bank(seed: int, episodes: int, env) -> ScenarioBank:
     }
     if noise_range is not None:
         env_sig["obs_noise"] = list(noise_range)
+    if curve_dr is not None:
+        env_sig["steer_curve_dr"] = curve_dr
+    if mps_range is not None:
+        env_sig["throttle_mps_per_unit"] = list(mps_range)
+    if db_range is not None:
+        env_sig["throttle_deadband_range"] = list(db_range)
 
     variant_idx = getattr(env.track, "variant_idx", None)
     if variant_idx is not None:

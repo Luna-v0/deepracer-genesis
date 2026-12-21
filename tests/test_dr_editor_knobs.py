@@ -81,8 +81,11 @@ def test_schedules_match_verified_application_sites():
             expected = ("per_episode" if knob.source.layer == "geometry"
                         else "per_run")
         elif knob.name in ("latency_ms", "obs_noise", "steer_asym_ratio",
-                           "steer_asym_trim", "steer_asym_symmetric_frac"):
-            # the base latency / obs-noise / steering-asymmetry draw is once
+                           "steer_asym_trim", "steer_asym_symmetric_frac",
+                           "steer_curve_left_gain", "steer_curve_right_gain",
+                           "steer_curve_offset_deg", "throttle_mps_per_unit",
+                           "throttle_deadband_range"):
+            # the base latency / obs-noise / steering / drive draws are once
             # per episode (ActuationTiming.reset / base_env.reset_idx)
             expected = "per_episode"
         elif knob.name in ("throttle_scale", "throttle_deadband"):

@@ -41,22 +41,69 @@ def map_action(env: DeepRacerEnv) -> tuple[torch.Tensor, torch.Tensor]:
     return map_command(env, env.actions)
 
 
-def steer_curve_rad(curve, command: torch.Tensor) -> torch.Tensor:
-    """Interpolate a measured command-to-angle curve.
+_HINGE_LIMIT_DEG = 57.0
 
-    Args:
-        curve: Knots ``((command, degrees), ...)``, commands increasing.
-        command: Normalized steering command, any shape; clamped to the knot range.
 
-    Returns:
-        The steering angle in radians, same shape as ``command``.
-    """
+def _interp_curve_deg(curve, command: torch.Tensor) -> torch.Tensor:
+    """Linearly interpolate ``((command, degrees), ...)`` knots."""
     xs = torch.tensor([k[0] for k in curve], dtype=command.dtype, device=command.device)
     ys = torch.tensor([k[1] for k in curve], dtype=command.dtype, device=command.device)
     c = command.clamp(float(xs[0]), float(xs[-1]))
     i = torch.searchsorted(xs, c, right=True).clamp(1, len(xs) - 1)
     t = (c - xs[i - 1]) / (xs[i] - xs[i - 1])
-    return torch.deg2rad(ys[i - 1] + t * (ys[i] - ys[i - 1]))
+    return ys[i - 1] + t * (ys[i] - ys[i - 1])
+
+
+def _as_col(t: torch.Tensor | None) -> torch.Tensor | None:
+    """Ensure a 1D per-env tensor broadcasts against ``(N, 1)`` command slices."""
+    if t is None:
+        return None
+    return t.unsqueeze(-1) if t.ndim == 1 else t
+
+
+def steer_curve_rad(
+    curve,
+    command: torch.Tensor,
+    *,
+    left_gain: torch.Tensor | float | None = None,
+    right_gain: torch.Tensor | float | None = None,
+    offset_deg: torch.Tensor | float | None = None,
+) -> torch.Tensor:
+    """Interpolate a measured command-to-angle curve with optional per-car DR.
+
+    Gains scale excursion from the curve's zero-command angle (left for
+    ``command > 0``, right for ``command <= 0``); ``offset_deg`` shifts zero.
+
+    Args:
+        curve: Knots ``((command, degrees), ...)``, commands increasing.
+        command: Normalized steering command, any shape; clamped to the knot range.
+        left_gain: Optional per-car left-side gain (broadcastable to ``command``).
+        right_gain: Optional per-car right-side gain (broadcastable to ``command``).
+        offset_deg: Optional per-car zero-command offset in degrees.
+
+    Returns:
+        The steering angle in radians, same shape as ``command``.
+    """
+    deg = _interp_curve_deg(curve, command)
+    if left_gain is not None or right_gain is not None or offset_deg is not None:
+        zero = torch.zeros((), dtype=command.dtype, device=command.device)
+        base0 = _interp_curve_deg(curve, zero)
+        g_l = torch.as_tensor(
+            1.0 if left_gain is None else left_gain,
+            dtype=command.dtype,
+            device=command.device,
+        )
+        g_r = torch.as_tensor(
+            1.0 if right_gain is None else right_gain,
+            dtype=command.dtype,
+            device=command.device,
+        )
+        gain = torch.where(command > 0.0, g_l, g_r)
+        off = 0.0 if offset_deg is None else offset_deg
+        deg = (base0 + off + (deg - base0) * gain).clamp(
+            -_HINGE_LIMIT_DEG, _HINGE_LIMIT_DEG
+        )
+    return torch.deg2rad(deg)
 
 
 def map_command(env: DeepRacerEnv, command: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -78,7 +125,13 @@ def map_command(env: DeepRacerEnv, command: torch.Tensor) -> tuple[torch.Tensor,
     if action_dr.get("steer_curve"):
         # measured plant: the car's own command-to-angle response replaces the
         # linear map. The policy's features still use the nominal bicycle.
-        steer = steer_curve_rad(action_dr["steer_curve"], command[:, 0:1])
+        steer = steer_curve_rad(
+            action_dr["steer_curve"],
+            command[:, 0:1],
+            left_gain=_as_col(getattr(env, "_steer_curve_g_l", None)),
+            right_gain=_as_col(getattr(env, "_steer_curve_g_r", None)),
+            offset_deg=_as_col(getattr(env, "_steer_curve_off_deg", None)),
+        )
     else:
         steer = command[:, 0:1] * math.radians(act["max_steering_deg"])
     scale = action_dr.get("throttle_scale")
@@ -92,14 +145,26 @@ def map_command(env: DeepRacerEnv, command: torch.Tensor) -> tuple[torch.Tensor,
         # Provenance: the law matched the car node's logged throttle exactly
         # (run R05, 2026-10-16); 0.35 stalls / 0.45 drives on the mat was
         # measured before that session. The m/s per throttle is NOT measured:
-        # the linear throttle -> [min_speed, max_speed] map below is assumed.
+        # the linear throttle -> [min_speed, max_speed] map below is assumed
+        # unless throttle_mps_per_unit is drawn per episode.
         # docs/reference/calibration.md#throttle-curve
         x = (command[:, 1:2] + 1) * 0.5
         throttle = (scale * (-1.2 * x ** 2 + 2.2 * x)).clamp(min=0.0, max=1.0)
-        deadband = float(action_dr.get("throttle_deadband") or 0.0)
+        deadband_t = _as_col(getattr(env, "_throttle_deadband", None))
+        deadband = (
+            deadband_t
+            if deadband_t is not None
+            else float(action_dr.get("throttle_deadband") or 0.0)
+        )
+        mps_t = _as_col(getattr(env, "_throttle_mps", None))
+        drive_speed = (
+            throttle * mps_t
+            if mps_t is not None
+            else act["min_speed"] + throttle * (act["max_speed"] - act["min_speed"])
+        )
         speed = torch.where(
-            throttle < deadband, torch.zeros_like(throttle),
-            act["min_speed"] + throttle * (act["max_speed"] - act["min_speed"]))
+            throttle < deadband, torch.zeros_like(throttle), drive_speed
+        )
     else:
         speed = act["min_speed"] + (command[:, 1:2] + 1) * 0.5 * (
             act["max_speed"] - act["min_speed"])

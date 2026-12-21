@@ -171,8 +171,22 @@ class Builder:
                 extra_dr["action_dr"].update({
                     "throttle_scale": ad.throttle_scale,
                     "throttle_deadband": ad.throttle_deadband})
+                if ad.throttle_mps_per_unit is not None:
+                    extra_dr["action_dr"]["throttle_mps_per_unit"] = tuple(
+                        ad.throttle_mps_per_unit)
+                if ad.throttle_deadband_range is not None:
+                    extra_dr["action_dr"]["throttle_deadband_range"] = tuple(
+                        ad.throttle_deadband_range)
             if ad.steer_curve:
                 extra_dr["action_dr"]["steer_curve"] = tuple(map(tuple, ad.steer_curve))
+                for key in (
+                    "steer_curve_left_gain",
+                    "steer_curve_right_gain",
+                    "steer_curve_offset_deg",
+                ):
+                    val = getattr(ad, key)
+                    if val is not None:
+                        extra_dr["action_dr"][key] = tuple(val)
         if obs_dr.image_aug:
             extra_dr["image_aug"] = dict(obs_dr.image_aug)
         # Opt-in output controller: emitted as the top-level ``control`` key the

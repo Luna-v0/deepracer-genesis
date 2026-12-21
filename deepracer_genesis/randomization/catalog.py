@@ -320,6 +320,37 @@ CATALOG: list[Knob] = [
          "car does not move (speed forced to 0); needs throttle_scale set; "
          "0 = off", wide=0.35, target=("action_dr", "throttle_deadband"),
          requires=("throttle_scale",), group="dynamics"),
+    Knob("steer_curve_left_gain", FloatRange(0.8, 1.2), "actuation",
+         "action_dr.steer_curve_left_gain", ("heading_err",),
+         "per-episode left-side gain range around steer_curve (command > 0); "
+         "needs steer_curve set; None = off",
+         wide=(0.8, 1.2), target=("action_dr", "steer_curve_left_gain"),
+         requires=("steer_curve",), group="dynamics"),
+    Knob("steer_curve_right_gain", FloatRange(0.8, 1.2), "actuation",
+         "action_dr.steer_curve_right_gain", ("heading_err",),
+         "per-episode right-side gain range around steer_curve (command <= 0); "
+         "needs steer_curve set; None = off",
+         wide=(0.8, 1.2), target=("action_dr", "steer_curve_right_gain"),
+         requires=("steer_curve",), group="dynamics"),
+    Knob("steer_curve_offset_deg", FloatRange(-3.0, 6.0), "actuation",
+         "action_dr.steer_curve_offset_deg", ("heading_err",),
+         "per-episode zero-command angle offset range in deg around "
+         "steer_curve; needs steer_curve set; None = off",
+         wide=(-3.0, 6.0), target=("action_dr", "steer_curve_offset_deg"),
+         requires=("steer_curve",), group="dynamics"),
+    Knob("throttle_mps_per_unit", FloatRange(1.7, 2.7), "actuation",
+         "action_dr.throttle_mps_per_unit", ("v_forward",),
+         "per-episode speed-per-throttle range in (m/s)/throttle replacing "
+         "the linear [min_speed, max_speed] map; needs throttle_scale set; "
+         "None = off",
+         wide=(1.7, 2.7), target=("action_dr", "throttle_mps_per_unit"),
+         requires=("throttle_scale",), group="dynamics"),
+    Knob("throttle_deadband_range", FloatRange(0.30, 0.40), "actuation",
+         "action_dr.throttle_deadband_range", ("v_forward",),
+         "per-episode breakaway throttle deadband range in [0, 1); needs "
+         "throttle_scale set; None = off",
+         wide=(0.30, 0.40), target=("action_dr", "throttle_deadband_range"),
+         requires=("throttle_scale",), group="dynamics"),
     # ---- image (env-side image DR on the camera obs) ----
     Knob("brightness", FloatRange(0.7, 1.3), "image", "obs_dr.image_aug.brightness",
          ("camera",), wide=(0.7, 1.3),

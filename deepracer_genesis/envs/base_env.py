@@ -276,6 +276,37 @@ class DeepRacerEnv:
             self._asym_trim = asym_trim
             self._asym_symmetric_frac = float(
                 self.action_dr.get("steer_asym_symmetric_frac") or 0.0)
+        # per-episode randomisation around steer_curve and throttle map
+        curve_l = self.action_dr.get("steer_curve_left_gain")
+        curve_r = self.action_dr.get("steer_curve_right_gain")
+        curve_o = self.action_dr.get("steer_curve_offset_deg")
+        self._steer_curve_dr_active = bool(self.action_dr.get("steer_curve")) and (
+            curve_l is not None or curve_r is not None or curve_o is not None
+        )
+        if self._steer_curve_dr_active:
+            self._steer_curve_left_range = (
+                (float(curve_l[0]), float(curve_l[1]))
+                if curve_l is not None else (1.0, 1.0)
+            )
+            self._steer_curve_right_range = (
+                (float(curve_r[0]), float(curve_r[1]))
+                if curve_r is not None else (1.0, 1.0)
+            )
+            self._steer_curve_offset_range = (
+                (float(curve_o[0]), float(curve_o[1]))
+                if curve_o is not None else (0.0, 0.0)
+            )
+        has_throttle = bool(self.action_dr.get("throttle_scale"))
+        raw_mps = self.action_dr.get("throttle_mps_per_unit")
+        self._throttle_mps_range = (
+            (float(raw_mps[0]), float(raw_mps[1]))
+            if has_throttle and raw_mps is not None else None
+        )
+        raw_db = self.action_dr.get("throttle_deadband_range")
+        self._throttle_deadband_range = (
+            (float(raw_db[0]), float(raw_db[1]))
+            if has_throttle and raw_db is not None else None
+        )
         # image-space DR config (applied on the camera obs by the vision subclass)
         self.image_aug = dict(env_cfg.get("image_aug", {}))
         # discrete action support: a (K, 2) table of [steer, speed] pairs.
@@ -546,6 +577,22 @@ class DeepRacerEnv:
             self._asym_g_l = torch.ones(N, device=self.device)
             self._asym_g_r = torch.ones(N, device=self.device)
             self._asym_b = torch.zeros(N, device=self.device)
+        if self._steer_curve_dr_active:
+            self._steer_curve_g_l = torch.ones(N, device=self.device)
+            self._steer_curve_g_r = torch.ones(N, device=self.device)
+            self._steer_curve_off_deg = torch.zeros(N, device=self.device)
+        else:
+            self._steer_curve_g_l = None
+            self._steer_curve_g_r = None
+            self._steer_curve_off_deg = None
+        self._throttle_mps = (
+            torch.zeros(N, device=self.device)
+            if self._throttle_mps_range is not None else None
+        )
+        self._throttle_deadband = (
+            torch.zeros(N, device=self.device)
+            if self._throttle_deadband_range is not None else None
+        )
         # actuation timing DR (ADR 0005): a per-env pending-command queue the
         # substep loop drains; None while every timing knob is unset, so the
         # legacy path stays bit-identical. Its draws come from its own
@@ -1117,6 +1164,45 @@ class DeepRacerEnv:
                 self._asym_g_l[env_ids] = g_l
                 self._asym_g_r[env_ids] = g_r
                 self._asym_b[env_ids] = b
+        if getattr(self, "_steer_curve_dr_active", False):
+            if scen is not None:
+                self._steer_curve_g_l[env_ids] = torch.tensor(
+                    [s.dr["steer_curve_left_gain"] for s in scen],
+                    dtype=torch.float32, device=self.device)
+                self._steer_curve_g_r[env_ids] = torch.tensor(
+                    [s.dr["steer_curve_right_gain"] for s in scen],
+                    dtype=torch.float32, device=self.device)
+                self._steer_curve_off_deg[env_ids] = torch.tensor(
+                    [s.dr["steer_curve_offset_deg"] for s in scen],
+                    dtype=torch.float32, device=self.device)
+            else:
+                l0, l1 = self._steer_curve_left_range
+                r0, r1 = self._steer_curve_right_range
+                o0, o1 = self._steer_curve_offset_range
+                self._steer_curve_g_l[env_ids] = (
+                    l0 + (l1 - l0) * torch.rand(n, device=self.device))
+                self._steer_curve_g_r[env_ids] = (
+                    r0 + (r1 - r0) * torch.rand(n, device=self.device))
+                self._steer_curve_off_deg[env_ids] = (
+                    o0 + (o1 - o0) * torch.rand(n, device=self.device))
+        if getattr(self, "_throttle_mps_range", None) is not None:
+            if scen is not None:
+                self._throttle_mps[env_ids] = torch.tensor(
+                    [s.dr["throttle_mps"] for s in scen],
+                    dtype=torch.float32, device=self.device)
+            else:
+                m0, m1 = self._throttle_mps_range
+                self._throttle_mps[env_ids] = (
+                    m0 + (m1 - m0) * torch.rand(n, device=self.device))
+        if getattr(self, "_throttle_deadband_range", None) is not None:
+            if scen is not None:
+                self._throttle_deadband[env_ids] = torch.tensor(
+                    [s.dr["throttle_deadband"] for s in scen],
+                    dtype=torch.float32, device=self.device)
+            else:
+                d0, d1 = self._throttle_deadband_range
+                self._throttle_deadband[env_ids] = (
+                    d0 + (d1 - d0) * torch.rand(n, device=self.device))
         if self._timing is not None:         # drop queued commands, redraw latency
             lat = (torch.tensor([s.dr["latency_ms"] for s in scen],
                                 dtype=torch.float32, device=self.device)

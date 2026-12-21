@@ -801,6 +801,16 @@ class DomainRandomizationActions(Stage):
             needs ``throttle_scale`` set.
         steer_curve: Measured steering response knots
             ``((command, degrees), ...)``, or None for the linear 30 deg map.
+        steer_curve_left_gain: Per-episode ``(lo, hi)`` left-side gain around
+            ``steer_curve``, or None.
+        steer_curve_right_gain: Per-episode ``(lo, hi)`` right-side gain around
+            ``steer_curve``, or None.
+        steer_curve_offset_deg: Per-episode ``(lo, hi)`` zero-command offset
+            in degrees around ``steer_curve``, or None.
+        throttle_mps_per_unit: Per-episode ``(lo, hi)`` speed in m/s per unit
+            throttle (needs ``throttle_scale``), or None.
+        throttle_deadband_range: Per-episode ``(lo, hi)`` breakaway throttle
+            threshold in ``[0, 1)`` (needs ``throttle_scale``), or None.
         KIND: Stage category tag (action_dr).
     """
 
@@ -816,21 +826,25 @@ class DomainRandomizationActions(Stage):
     throttle_scale: float | None = None
     throttle_deadband: float = 0.0
     steer_curve: tuple[tuple[float, float], ...] | None = None
+    steer_curve_left_gain: tuple[float, float] | None = None
+    steer_curve_right_gain: tuple[float, float] | None = None
+    steer_curve_offset_deg: tuple[float, float] | None = None
+    throttle_mps_per_unit: tuple[float, float] | None = None
+    throttle_deadband_range: tuple[float, float] | None = None
 
     KIND = "action_dr"
 
     def apply(self, spec: ExperimentSpec) -> ExperimentSpec:
-        latency = (tuple(float(v) for v in self.latency_ms)
-                   if self.latency_ms is not None else None)
-        ratio = (tuple(float(v) for v in self.steer_asym_ratio_range)
-                 if self.steer_asym_ratio_range is not None else None)
+        def _pair(val):
+            return tuple(float(v) for v in val) if val is not None else None
+
         return replace(spec, action_dr=ActionDRSpec(
             steer_noise=self.steer_noise, speed_noise=self.speed_noise,
             delay_steps=self.delay_steps,
-            latency_ms=latency,
+            latency_ms=_pair(self.latency_ms),
             latency_jitter_ms=float(self.latency_jitter_ms),
             decision_drop=float(self.decision_drop),
-            steer_asym_ratio_range=ratio,
+            steer_asym_ratio_range=_pair(self.steer_asym_ratio_range),
             steer_asym_trim=float(self.steer_asym_trim),
             steer_asym_symmetric_frac=float(self.steer_asym_symmetric_frac),
             throttle_scale=(float(self.throttle_scale)
@@ -838,6 +852,11 @@ class DomainRandomizationActions(Stage):
             throttle_deadband=float(self.throttle_deadband),
             steer_curve=(tuple((float(x), float(d)) for x, d in self.steer_curve)
                          if self.steer_curve else None),
+            steer_curve_left_gain=_pair(self.steer_curve_left_gain),
+            steer_curve_right_gain=_pair(self.steer_curve_right_gain),
+            steer_curve_offset_deg=_pair(self.steer_curve_offset_deg),
+            throttle_mps_per_unit=_pair(self.throttle_mps_per_unit),
+            throttle_deadband_range=_pair(self.throttle_deadband_range),
         ))
 
 

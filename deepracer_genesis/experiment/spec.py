@@ -427,8 +427,10 @@ HASH_EXEMPT_ACTION_DR_WHEN_UNSET = (
     # added after launch, so pre-existing run hashes stay stable while unset
     "steer_asym_ratio_range", "steer_asym_trim", "steer_asym_symmetric_frac",
     "throttle_scale", "throttle_deadband",
-    # measured steering response (2026-12-21); None = the linear 30 deg map
-    "steer_curve")
+    # measured steering response + per-episode curve/drive DR (2026-12-21)
+    "steer_curve",
+    "steer_curve_left_gain", "steer_curve_right_gain", "steer_curve_offset_deg",
+    "throttle_mps_per_unit", "throttle_deadband_range")
 
 
 @dataclass(frozen=True)
@@ -702,6 +704,16 @@ class ActionDRSpec:
             ``((command, degrees), ...)`` from -1 to +1, or None for the
             linear ``command * 30 deg``. It is the car, not randomisation:
             ``strip_dr`` keeps it. Features keep the nominal 30 deg bicycle.
+        steer_curve_left_gain: per-episode ``(lo, hi)`` gain on left
+            excursion around ``steer_curve``, or None.
+        steer_curve_right_gain: per-episode ``(lo, hi)`` gain on right
+            excursion around ``steer_curve``, or None.
+        steer_curve_offset_deg: per-episode ``(lo, hi)`` zero-command angle
+            offset in degrees around ``steer_curve``, or None.
+        throttle_mps_per_unit: per-episode ``(lo, hi)`` speed in m/s per unit
+            throttle (needs ``throttle_scale``), or None for the legacy map.
+        throttle_deadband_range: per-episode ``(lo, hi)`` breakaway throttle
+            fraction in ``[0, 1)`` (needs ``throttle_scale``), or None.
     """
 
     steer_noise: float = 0.0
@@ -723,6 +735,11 @@ class ActionDRSpec:
     throttle_scale: float | None = None
     throttle_deadband: float = 0.0
     steer_curve: tuple[tuple[float, float], ...] | None = None
+    steer_curve_left_gain: tuple[float, float] | None = None
+    steer_curve_right_gain: tuple[float, float] | None = None
+    steer_curve_offset_deg: tuple[float, float] | None = None
+    throttle_mps_per_unit: tuple[float, float] | None = None
+    throttle_deadband_range: tuple[float, float] | None = None
 
     @property
     def timing_active(self) -> bool:
@@ -733,12 +750,17 @@ class ActionDRSpec:
     @property
     def active(self) -> bool:
         """Whether any action-DR knob is set (noise, delay, ms-timing,
-        steering asymmetry or throttle curve) — the gate both spec validation
-        and the builder's ``action_dr`` config emission key off."""
+        steering asymmetry, curve DR or throttle curve) — the gate both spec
+        validation and the builder's ``action_dr`` config emission key off."""
         return bool(self.steer_noise or self.speed_noise or self.delay_steps
                     or self.timing_active or self.steer_asym_ratio_range
                     or self.steer_asym_trim or self.throttle_scale
-                    or bool(self.steer_curve))
+                    or bool(self.steer_curve)
+                    or self.steer_curve_left_gain is not None
+                    or self.steer_curve_right_gain is not None
+                    or self.steer_curve_offset_deg is not None
+                    or self.throttle_mps_per_unit is not None
+                    or self.throttle_deadband_range is not None)
 
 
 @dataclass(frozen=True)
@@ -1449,14 +1471,25 @@ class ExperimentSpec:
             raise SpecError("throttle_deadband needs throttle_scale set")
 
     def _validate_steer_curve(self) -> None:
-        """Check the measured steering curve: increasing commands over [-1, 1].
+        """Check the measured steering curve and its per-episode DR bounds.
 
         Raises:
-            SpecError: If the knots are malformed, do not span [-1, 1], the
-                angle falls as the command rises, or an angle is beyond the
-                +-57 deg hinge limit, or a steering PID is set.
+            SpecError: If the knots or bounds are malformed, ``steer_curve_*``
+                lacks ``steer_curve``, or ``steer_curve`` is combined with
+                ``steer_asym_*`` or a steering PID.
         """
-        curve = self.action_dr.steer_curve
+        ad = self.action_dr
+        curve = ad.steer_curve
+        has_curve_dr = (
+            ad.steer_curve_left_gain is not None
+            or ad.steer_curve_right_gain is not None
+            or ad.steer_curve_offset_deg is not None
+        )
+        if has_curve_dr and not curve:
+            raise SpecError(
+                "steer_curve_left_gain / steer_curve_right_gain / "
+                "steer_curve_offset_deg need steer_curve set"
+            )
         if not curve:
             return
         try:
@@ -1473,6 +1506,31 @@ class ExperimentSpec:
         if self.control is not None and self.control.steer is not None:
             raise SpecError("steer_curve is not compatible with the steering PID "
                             "(its gains are in rad at the linear 30 deg map)")
+        if ad.steer_asym_ratio_range is not None or ad.steer_asym_trim:
+            raise SpecError(
+                "steer_curve cannot be combined with steer_asym_* (both model "
+                "left/right steering gain and zero pull; use steer_curve_left_gain "
+                "/ steer_curve_right_gain / steer_curve_offset_deg instead)"
+            )
+        for name, val in (
+            ("steer_curve_left_gain", ad.steer_curve_left_gain),
+            ("steer_curve_right_gain", ad.steer_curve_right_gain),
+        ):
+            if val is not None:
+                lo, hi = _range_pair(val, f"{name} must be a (lo, hi) range")
+                if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0 or hi < lo:
+                    raise SpecError(f"{name} must satisfy 0 < lo <= hi; got {val!r}")
+        if ad.steer_curve_offset_deg is not None:
+            lo, hi = _range_pair(
+                ad.steer_curve_offset_deg,
+                "steer_curve_offset_deg must be a (lo, hi) range in deg",
+            )
+            if (not (math.isfinite(lo) and math.isfinite(hi))
+                    or hi < lo or max(abs(lo), abs(hi)) > 57.0):
+                raise SpecError(
+                    "steer_curve_offset_deg must satisfy -57 <= lo <= hi <= 57; "
+                    f"got {ad.steer_curve_offset_deg!r}"
+                )
 
     def _validate_action_dr(self) -> None:
         """Check action-DR magnitudes, the timing ranges, and their exclusions.
@@ -1520,6 +1578,36 @@ class ExperimentSpec:
         if ad.throttle_deadband and ad.throttle_scale is None:
             raise SpecError("throttle_deadband needs throttle_scale set (the "
                             "deadband applies to the throttle-curve fraction)")
+        if ad.throttle_mps_per_unit is not None:
+            if ad.throttle_scale is None:
+                raise SpecError("throttle_mps_per_unit needs throttle_scale set")
+            lo, hi = _range_pair(
+                ad.throttle_mps_per_unit,
+                "throttle_mps_per_unit must be a (lo, hi) range in m/s per throttle",
+            )
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0 or hi < lo:
+                raise SpecError(
+                    "throttle_mps_per_unit must satisfy 0 < lo <= hi; "
+                    f"got {ad.throttle_mps_per_unit!r}"
+                )
+        if ad.throttle_deadband_range is not None:
+            if ad.throttle_scale is None:
+                raise SpecError("throttle_deadband_range needs throttle_scale set")
+            if ad.throttle_deadband:
+                raise SpecError(
+                    "set either throttle_deadband (fixed) or "
+                    "throttle_deadband_range (per-episode), not both"
+                )
+            lo, hi = _range_pair(
+                ad.throttle_deadband_range,
+                "throttle_deadband_range must be a (lo, hi) range in [0, 1)",
+            )
+            if (not (math.isfinite(lo) and math.isfinite(hi))
+                    or lo < 0.0 or hi < lo or hi >= 1.0):
+                raise SpecError(
+                    "throttle_deadband_range must satisfy 0 <= lo <= hi < 1; "
+                    f"got {ad.throttle_deadband_range!r}"
+                )
         if not ad.timing_active:
             return
         if ad.delay_steps:

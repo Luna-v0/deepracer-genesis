@@ -159,5 +159,6 @@ nav:
       - 0006 Perception deploy contract: decisions/0006-perception-deploy-contract.md
       - 0008 Bootstrap resampling unit: decisions/0008-bootstrap-resampling-unit.md
       - 0010 Reserved circuits and variants: decisions/0010-reserved-circuits-and-variants.md
+      - 0011 Car randomisation bounds: decisions/0011-car-randomisation-bounds.md
       - Evaluation protocol and physics DR: decisions/eval-protocol-and-physics-dr.md
   - Ecosystem: ecosystem.md

@@ -98,7 +98,10 @@ def _wrap(k: Knob) -> EditorKnob:
         # read every step in mdp.map_command but never resampled); the
         # noise, jitter and drop knobs act on every decision
         if k.name in ("latency_ms", "obs_noise", "steer_asym_ratio",
-                      "steer_asym_trim", "steer_asym_symmetric_frac"):
+                      "steer_asym_trim", "steer_asym_symmetric_frac",
+                      "steer_curve_left_gain", "steer_curve_right_gain",
+                      "steer_curve_offset_deg", "throttle_mps_per_unit",
+                      "throttle_deadband_range"):
             schedule = "per_episode"
         elif k.name in ("throttle_scale", "throttle_deadband"):
             schedule = "per_run"

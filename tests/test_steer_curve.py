@@ -149,3 +149,209 @@ def test_measured_curve_is_recorded_with_provenance_and_matches_the_report():
 
 def test_calibrated_action_dr_is_unchanged_by_the_new_measurement():
     assert "steer_curve" not in measurements.calibrated().action_dr
+
+
+# ------------------------------------------------------ per-episode curve DR
+
+def test_curve_randomisation_scales_each_side_around_zero_and_offsets_zero():
+    cmd = torch.tensor([-1.0, -0.5, 0.0, 0.5, 1.0])
+    got = torch.rad2deg(
+        mdp.steer_curve_rad(
+            CURVE, cmd, left_gain=1.2, right_gain=0.8, offset_deg=2.0
+        )
+    )
+    # CURVE: (-1, -13.7), (0, -4.7), (1, 17.8); base0 = -4.7
+    # left excursion from base0: +22.5 -> +11.25 at 0.5, +22.5 at 1.0
+    # right excursion from base0: -9.0 -> -4.5 at -0.5, -9.0 at -1.0
+    expected = torch.tensor([
+        -4.7 + 2.0 + (-9.0) * 0.8,
+        -4.7 + 2.0 + (-4.5) * 0.8,
+        -4.7 + 2.0,
+        -4.7 + 2.0 + 11.25 * 1.2,
+        -4.7 + 2.0 + 22.5 * 1.2,
+    ])
+    assert torch.allclose(got, expected, atol=1e-4)
+
+
+def test_curve_randomisation_is_continuous_at_zero_and_clamps_to_hinge():
+    eps = 1e-6
+    near = torch.rad2deg(
+        mdp.steer_curve_rad(
+            CURVE,
+            torch.tensor([-eps, 0.0, eps]),
+            left_gain=1.5,
+            right_gain=0.5,
+            offset_deg=3.0,
+        )
+    )
+    assert torch.allclose(near, torch.full((3,), -1.7), atol=1e-3)
+    huge = torch.rad2deg(
+        mdp.steer_curve_rad(
+            CURVE,
+            torch.tensor([-1.0, 1.0]),
+            left_gain=4.0,
+            right_gain=8.0,
+            offset_deg=0.0,
+        )
+    )
+    assert torch.allclose(huge, torch.tensor([-57.0, 57.0]), atol=1e-4)
+
+
+def test_curve_randomisation_batched_per_env_tensors_do_not_cross_broadcast():
+    env = _Env({"steer_curve": CURVE})
+    env._steer_curve_g_l = torch.tensor([0.8, 1.2, 1.0])
+    env._steer_curve_g_r = torch.tensor([1.1, 0.9, 1.0])
+    env._steer_curve_off_deg = torch.tensor([1.0, -2.0, 4.7])
+    cmd = torch.tensor([[1.0, 0.0], [-1.0, 0.0], [0.0, 0.0]])
+    steer, _ = mdp.map_command(env, cmd)
+    assert steer.shape == (3, 1)
+    expected = torch.tensor([
+        -4.7 + 1.0 + 22.5 * 0.8,
+        -4.7 - 2.0 + (-9.0) * 0.9,
+        0.0,
+    ])
+    assert torch.allclose(torch.rad2deg(steer).flatten(), expected, atol=1e-4)
+
+
+def test_drive_randomisation_maps_mps_per_throttle_and_deadband_per_env():
+    env = _Env({"throttle_scale": 0.45})
+    env._throttle_mps = torch.tensor([2.2, 2.0, 2.5])
+    env._throttle_deadband = torch.tensor([0.35, 0.40, 0.30])
+    # x = 1.0 -> f(1) = 1.0 -> throttle = 0.45 (all above deadband)
+    # x = 0.5 -> f(0.5) = 0.8 -> throttle = 0.36 (env 0 & 2 move, env 1 stalls)
+    cmd = torch.tensor([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    _, speed = mdp.map_command(env, cmd)
+    assert speed.shape == (3, 1)
+    assert torch.allclose(
+        speed.flatten(), torch.tensor([0.36 * 2.2, 0.0, 0.36 * 2.5]), atol=1e-5
+    )
+
+
+def test_curve_dr_and_drive_dr_spec_validation_and_strip_dr():
+    dr = DomainRandomizationActions(
+        steer_curve=CURVE,
+        steer_curve_left_gain=(0.8, 1.2),
+        steer_curve_right_gain=(0.8, 1.2),
+        steer_curve_offset_deg=(-3.0, 6.0),
+        throttle_scale=0.45,
+        throttle_mps_per_unit=(1.7, 2.7),
+        throttle_deadband_range=(0.30, 0.40),
+    )
+    spec = (_feature() >> dr).build(seed=0)
+    fixed = (_feature() >> DomainRandomizationActions(steer_curve=CURVE)).build(seed=0)
+    assert spec.id() != fixed.id()
+
+    cfg_ad = Builder(spec).sim_cfg()["action_dr"]
+    assert cfg_ad["steer_curve_left_gain"] == (0.8, 1.2)
+    assert cfg_ad["steer_curve_right_gain"] == (0.8, 1.2)
+    assert cfg_ad["steer_curve_offset_deg"] == (-3.0, 6.0)
+    assert cfg_ad["throttle_mps_per_unit"] == (1.7, 2.7)
+    assert cfg_ad["throttle_deadband_range"] == (0.30, 0.40)
+
+    # strip_dr keeps the measured curve, strips all randomisation ranges
+    stripped = strip_dr(spec, keep=())
+    assert stripped.action_dr.steer_curve == CURVE
+    assert stripped.action_dr.steer_curve_left_gain is None
+    assert stripped.action_dr.steer_curve_right_gain is None
+    assert stripped.action_dr.steer_curve_offset_deg is None
+    assert stripped.action_dr.throttle_mps_per_unit is None
+    assert stripped.action_dr.throttle_deadband_range is None
+
+    # keep=("*",) preserves the randomisation ranges alongside the curve
+    kept = strip_dr(spec, keep=("*",))
+    assert kept.action_dr == spec.action_dr
+
+
+@pytest.mark.parametrize("bad_kwargs", [
+    {"steer_curve_left_gain": (0.8, 1.2)},
+    {"steer_curve_right_gain": (0.8, 1.2)},
+    {"steer_curve_offset_deg": (-2.0, 2.0)},
+    {"steer_curve": CURVE, "steer_curve_left_gain": (0.0, 1.2)},
+    {"steer_curve": CURVE, "steer_curve_left_gain": (1.2, 0.8)},
+    {"steer_curve": CURVE, "steer_curve_right_gain": (-0.5, 1.0)},
+    {"steer_curve": CURVE, "steer_curve_offset_deg": (5.0, -5.0)},
+    {"steer_curve": CURVE, "steer_curve_offset_deg": (-60.0, 5.0)},
+    {"throttle_mps_per_unit": (1.7, 2.7)},
+    {"throttle_scale": 0.45, "throttle_mps_per_unit": (0.0, 2.0)},
+    {"throttle_scale": 0.45, "throttle_mps_per_unit": (3.0, 2.0)},
+    {"throttle_deadband_range": (0.3, 0.4)},
+    {"throttle_scale": 0.45, "throttle_deadband_range": (-0.1, 0.4)},
+    {"throttle_scale": 0.45, "throttle_deadband_range": (0.3, 1.0)},
+    {"throttle_scale": 0.45, "throttle_deadband_range": (0.4, 0.3)},
+    {"throttle_scale": 0.45, "throttle_deadband": 0.35,
+     "throttle_deadband_range": (0.3, 0.4)},
+])
+def test_bad_curve_or_drive_dr_refuses_to_build(bad_kwargs):
+    with pytest.raises(SpecError):
+        (_feature() >> DomainRandomizationActions(**bad_kwargs)).build()
+
+
+@pytest.mark.parametrize("asym_kwargs", [
+    {"steer_asym_ratio_range": (0.7, 1.4)},
+    {"steer_asym_trim": 0.1},
+])
+def test_steer_curve_refuses_steer_asym_to_avoid_double_counting(asym_kwargs):
+    with pytest.raises(SpecError, match="steer_asym"):
+        (_feature() >> DomainRandomizationActions(
+            steer_curve=CURVE, **asym_kwargs
+        )).build()
+    with pytest.raises(SpecError, match="steer_asym"):
+        (_feature() >> DomainRandomizationActions(
+            steer_curve=CURVE,
+            steer_curve_left_gain=(0.8, 1.2),
+            **asym_kwargs,
+        )).build()
+
+
+def test_live_sim_resamples_curve_and_drive_per_episode_and_off_keeps_rng_identical():
+    def make_sim(dr):
+        torch.manual_seed(0)
+        env = FeatureEnvironment(
+            backend="cpu", num_envs=8, tracks=("reinvent_base",), random_start=False
+        )
+        return Builder((env >> dr >> VectorPolicy(keys=("state",)) >> PPO()).build(
+            seed=0
+        )).sim()
+
+    # Off by default: RNG state and rollout stay identical
+    s1 = make_sim(DomainRandomizationActions(steer_curve=CURVE))
+    rng1 = torch.get_rng_state().clone()
+    s2 = make_sim(DomainRandomizationActions(steer_curve=CURVE))
+    rng2 = torch.get_rng_state().clone()
+    assert torch.equal(rng1, rng2)
+    a = torch.tensor([[0.6, 0.2]] * 8)
+    o1, r1, d1, _ = s1.step(a.clone())
+    o2, r2, d2, _ = s2.step(a.clone())
+    assert torch.equal(o1["state"], o2["state"])
+    assert torch.equal(r1, r2) and torch.equal(d1, d2)
+
+    # On: draws per env within bounds, constant within episode, changes on reset
+    sim = make_sim(DomainRandomizationActions(
+        steer_curve=CURVE,
+        steer_curve_left_gain=(0.8, 1.2),
+        steer_curve_right_gain=(0.85, 1.15),
+        steer_curve_offset_deg=(-3.0, 6.0),
+        throttle_scale=0.45,
+        throttle_mps_per_unit=(1.7, 2.7),
+        throttle_deadband_range=(0.30, 0.40),
+    ))
+    gl0 = sim._steer_curve_g_l.clone()
+    gr0 = sim._steer_curve_g_r.clone()
+    off0 = sim._steer_curve_off_deg.clone()
+    mps0 = sim._throttle_mps.clone()
+    db0 = sim._throttle_deadband.clone()
+    assert (0.8 <= gl0).all() and (gl0 <= 1.2).all() and gl0.std() > 0
+    assert (0.85 <= gr0).all() and (gr0 <= 1.15).all() and gr0.std() > 0
+    assert (-3.0 <= off0).all() and (off0 <= 6.0).all() and off0.std() > 0
+    assert (1.7 <= mps0).all() and (mps0 <= 2.7).all() and mps0.std() > 0
+    assert (0.30 <= db0).all() and (db0 <= 0.40).all() and db0.std() > 0
+
+    sim.step(torch.tensor([[0.0, 0.0]] * 8))
+    assert torch.equal(sim._steer_curve_g_l, gl0)
+    assert torch.equal(sim._throttle_mps, mps0)
+
+    sim.reset_idx(torch.tensor([0, 1]))
+    assert not torch.equal(sim._steer_curve_g_l[:2], gl0[:2])
+    assert torch.equal(sim._steer_curve_g_l[2:], gl0[2:])
+    assert not torch.equal(sim._throttle_mps[:2], mps0[:2])
+    assert torch.equal(sim._throttle_mps[2:], mps0[2:])

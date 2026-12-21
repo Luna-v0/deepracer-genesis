@@ -841,3 +841,118 @@ def test_eval_seed_validation_and_record_round_trip():
     back = spec_from_record(rec)
     assert back.eval.eval_seed == 42
     assert back.id() == spec.id()
+
+
+def test_crn_steer_curve_and_drive_dr_are_per_episode_and_off_preserves_bank(tmp_path):
+    """Curve and drive DR draws belong to (seed, track, slot, k); off = unchanged."""
+    base_env = _FakeEnv()
+    assert (
+        build_scenario_bank(7, 8, base_env).digest()
+        == "43e226f90fd57b1d7437ddcd54041682cf51c1191198a8d4b5acac32cbe2a7b0"
+    )
+    base_bank = build_scenario_bank(7, 4, base_env)
+    assert "steer_curve_dr" not in base_bank.env_sig
+    assert "throttle_mps_per_unit" not in base_bank.env_sig
+    assert "throttle_deadband_range" not in base_bank.env_sig
+    for key in (
+        "steer_curve_left_gain",
+        "steer_curve_right_gain",
+        "steer_curve_offset_deg",
+        "throttle_mps",
+        "throttle_deadband",
+    ):
+        assert key not in base_bank.entries[0].dr
+
+    ad = {
+        "steer_curve": ((-1.0, -13.7), (0.0, -4.7), (1.0, 17.8)),
+        "steer_curve_left_gain": (0.8, 1.2),
+        "steer_curve_right_gain": (0.85, 1.15),
+        "steer_curve_offset_deg": (-3.0, 6.0),
+        "throttle_scale": 0.45,
+        "throttle_mps_per_unit": (1.7, 2.7),
+        "throttle_deadband_range": (0.30, 0.40),
+    }
+    env_single = _distinct_fake_env(["Singapore"], [0, 0])
+    env_single.cfg["action_dr"] = dict(ad)
+    env_pair = _distinct_fake_env(["Monaco", "Singapore"], [0, 1, 0, 1])
+    env_pair.cfg["action_dr"] = dict(ad)
+
+    bank_single = build_scenario_bank(19, 4, env_single)
+    bank_pair = build_scenario_bank(19, 4, env_pair)
+    path = bank_pair.save(str(tmp_path / BANK_FILENAME.format(seed=19)))
+    reloaded = ScenarioBank.load(path)
+    assert reloaded.digest() == bank_pair.digest()
+
+    for slot in range(2):
+        for k in range(4):
+            s1 = bank_single.scenario("Singapore", slot, k, track_geom=env_single.track)
+            s2 = reloaded.scenario("Singapore", slot, k, track_geom=env_pair.track)
+            assert s1.dr == s2.dr
+            assert 0.8 <= s1.dr["steer_curve_left_gain"] <= 1.2
+            assert 0.85 <= s1.dr["steer_curve_right_gain"] <= 1.15
+            assert -3.0 <= s1.dr["steer_curve_offset_deg"] <= 6.0
+            assert 1.7 <= s1.dr["throttle_mps"] <= 2.7
+            assert 0.30 <= s1.dr["throttle_deadband"] <= 0.40
+
+    # Same track, different slot or restart gives a different car
+    s00 = bank_single.scenario("Singapore", 0, 0, track_geom=env_single.track)
+    s10 = bank_single.scenario("Singapore", 1, 0, track_geom=env_single.track)
+    s01 = bank_single.scenario("Singapore", 0, 1, track_geom=env_single.track)
+    assert s00.dr["steer_curve_left_gain"] != s10.dr["steer_curve_left_gain"]
+    assert s00.dr["steer_curve_left_gain"] != s01.dr["steer_curve_left_gain"]
+
+
+def test_live_cpu_sim_replays_crn_curve_and_drive_car_draws():
+    from dataclasses import replace
+
+    from deepracer_genesis.experiment import (
+        PPO,
+        DomainRandomizationActions,
+        FeatureEnvironment,
+        VectorPolicy,
+    )
+    from deepracer_genesis.experiment.builder import Builder
+
+    curve = ((-1.0, -13.7), (0.0, -4.7), (1.0, 17.8))
+    spec = (
+        FeatureEnvironment(backend="cpu", tracks=("reinvent_base",), num_envs=4)
+        >> DomainRandomizationActions(
+            steer_curve=curve,
+            steer_curve_left_gain=(0.8, 1.2),
+            steer_curve_right_gain=(0.8, 1.2),
+            steer_curve_offset_deg=(-3.0, 6.0),
+            throttle_scale=0.45,
+            throttle_mps_per_unit=(1.7, 2.7),
+            throttle_deadband_range=(0.30, 0.40),
+        )
+        >> VectorPolicy()
+        >> PPO()
+    ).build(seed=3)
+    sim = Builder(replace(spec, crn=True)).sim()
+    bank = build_scenario_bank(13, 4, sim)
+    sim.attach_scenarios(bank)
+    sim.reset_scenarios()
+    sim.reset_idx(torch.arange(4))
+
+    expected = [bank.scenario("reinvent_base", i, 0, track_geom=sim.track).dr
+                for i in range(4)]
+    assert torch.allclose(
+        sim._steer_curve_g_l,
+        torch.tensor([d["steer_curve_left_gain"] for d in expected]),
+    )
+    assert torch.allclose(
+        sim._steer_curve_g_r,
+        torch.tensor([d["steer_curve_right_gain"] for d in expected]),
+    )
+    assert torch.allclose(
+        sim._steer_curve_off_deg,
+        torch.tensor([d["steer_curve_offset_deg"] for d in expected]),
+    )
+    assert torch.allclose(
+        sim._throttle_mps,
+        torch.tensor([d["throttle_mps"] for d in expected]),
+    )
+    assert torch.allclose(
+        sim._throttle_deadband,
+        torch.tensor([d["throttle_deadband"] for d in expected]),
+    )
