@@ -10,6 +10,7 @@ import torch
 # --- immutable geometry (URDF joint origins) -------------------------------
 WHEELBASE_M: float = 0.163974      # front-to-rear axle distance L (m)
 FRONT_TRACK_M: float = 0.159202    # left↔right front steering-hinge separation t (m)
+REAR_TRACK_M: float = 0.1621        # left↔right rear-wheel separation (m)
 
 # --- operational action-space caps (DeepRacer Box) -------------------------
 # NOTE: this 30° cap is the *action* limit, NOT the URDF steering-hinge joint
@@ -45,3 +46,29 @@ def ackermann_angles(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     left = torch.atan2(WHEELBASE_M * tan_d, WHEELBASE_M - half_t * tan_d)
     right = torch.atan2(WHEELBASE_M * tan_d, WHEELBASE_M + half_t * tan_d)
     return left, right
+
+
+def rolling_speed_ratios(delta: torch.Tensor) -> torch.Tensor:
+    """Speed of each wheel, relative to the rear-axle centre, when all four roll freely.
+
+    Exact for the hinge angles of :func:`ackermann_angles`; 1 for every wheel at zero.
+
+    Args:
+        delta: ``(N, 1)`` center (bicycle) steering angle in radians, positive = left.
+
+    Returns:
+        ``(N, 4)`` ratios in the ``WHEEL_DOFS`` order: left rear, right rear,
+        left front, right front.
+    """
+    # The car turns about a point on the rear-axle line, tan(delta)/L away from the
+    # centre in curvature terms; a wheel's speed is its distance from that point.
+    tan_d = torch.tan(delta)
+    kappa = tan_d / WHEELBASE_M
+    rear = 0.5 * REAR_TRACK_M * kappa
+    front = 0.5 * FRONT_TRACK_M * kappa
+    return torch.cat([
+        1.0 - rear,
+        1.0 + rear,
+        torch.hypot(1.0 - front, tan_d),
+        torch.hypot(1.0 + front, tan_d),
+    ], dim=1)

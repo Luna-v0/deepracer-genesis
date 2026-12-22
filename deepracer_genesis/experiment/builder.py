@@ -82,6 +82,7 @@ class Builder:
         cfg["vision"]["frame_stack"] = env.frame_stack
         # the exporter writes these same caps into model_card/model_metadata
         cfg["action"].update(action_caps(env))
+        cfg["car"]["wheel_speeds"] = env.wheel_speeds
         cfg["obs"]["lookahead_k"] = env.lookahead_k
         cfg["obs"]["feature_set"] = env.feature_set
         cfg["obs"]["feature_params"] = dict(env.feature_params)

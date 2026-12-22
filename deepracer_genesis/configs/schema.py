@@ -41,6 +41,7 @@ class CarConfig(TypedDict):
     wheel_kv: float
     wheel_max_torque: float
     steering_model: Literal["ackermann", "parallel"]
+    wheel_speeds: Literal["rolling", "equal"]
 
 
 class SpawnConfig(TypedDict):

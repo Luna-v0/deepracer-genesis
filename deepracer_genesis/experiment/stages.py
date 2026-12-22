@@ -226,6 +226,7 @@ class FeatureEnvironment(Stage):
             or None for the 1.2 m/s default.
         control_dt_s: Policy decision period in seconds (a whole multiple of
             the 0.01 s physics step), or None for the 0.02 s / 50 Hz default.
+        wheel_speeds: "rolling", or "equal" for the drive before ADR 0015.
         KIND: Stage category tag (environment).
     """
 
@@ -248,6 +249,7 @@ class FeatureEnvironment(Stage):
     laps_target: int | None = None     # end SUCCESSFULLY after N clean laps
     v_floor: float | None = None       # pace floor for the derived time guard
     control_dt_s: float | None = None  # decision period (None -> 0.02 s)
+    wheel_speeds: str = "rolling"      # "equal" = the drive before ADR 0015
 
     KIND = "environment"
 
@@ -270,6 +272,7 @@ class FeatureEnvironment(Stage):
             laps_target=self.laps_target,
             v_floor=self.v_floor,
             control_dt_s=self.control_dt_s,
+            wheel_speeds=self.wheel_speeds,
             backend=self.backend, view=self.view,
             realtime_factor=self.realtime_factor,
         ))
@@ -314,6 +317,7 @@ class CameraEnvironment(Stage):
             or None for the 1.2 m/s default.
         control_dt_s: Policy decision period in seconds (a whole multiple of
             the 0.01 s physics step), or None for the 0.02 s / 50 Hz default.
+        wheel_speeds: "rolling", or "equal" for the drive before ADR 0015.
         frame_interval_s: Spacing of the stacked frames in seconds (a whole
             multiple of the control period), or None for one control period.
         obs_routing: Per-signal routing (Part K.3) of feature blocks into
@@ -347,6 +351,7 @@ class CameraEnvironment(Stage):
     laps_target: int | None = None     # end SUCCESSFULLY after N clean laps
     v_floor: float | None = None       # pace floor for the derived time guard
     control_dt_s: float | None = None  # decision period (None -> 0.02 s)
+    wheel_speeds: str = "rolling"      # "equal" = the drive before ADR 0015
     frame_interval_s: float | None = None   # stack spacing (None -> control period)
     obs_routing: dict | None = None    # Part K.3 vectors beside the frames
 
@@ -371,6 +376,7 @@ class CameraEnvironment(Stage):
             laps_target=self.laps_target,
             v_floor=self.v_floor,
             control_dt_s=self.control_dt_s,
+            wheel_speeds=self.wheel_speeds,
             frame_interval_s=self.frame_interval_s,
             obs_routing=dict(self.obs_routing) if self.obs_routing is not None else None,
             backend=self.backend, view=self.view,

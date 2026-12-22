@@ -87,10 +87,10 @@ def _feature():
 
 
 def test_off_by_default_keeps_the_ids():
-    assert _feature().build(seed=0).id() == "954bac4294db"
+    assert _feature().build(seed=0).id() == "52e4aacd672e"
     dr = DomainRandomizationActions(steer_asym_ratio_range=(0.6, 1.7),
                                     throttle_scale=0.45, throttle_deadband=0.35)
-    assert (_feature() >> dr).build(seed=0).id() == "2844d767f956"
+    assert (_feature() >> dr).build(seed=0).id() == "684656c9119f"
 
 
 def test_on_changes_the_id_reaches_the_cfg_and_strip_dr_removes_it():

@@ -490,6 +490,8 @@ class EnvSpec:
             the 0.01 s physics step (None = the 0.02 s / 50 Hz default).
         frame_interval_s: spacing of the stacked camera frames in seconds, a
             whole multiple of the control period (None = one control period).
+        wheel_speeds: "rolling" drives each wheel at its own rolling speed;
+            "equal" is the drive before ADR 0015, kept to reproduce old runs.
         emits_cost: whether the env produces a cost signal for SafeRL.
         cost_fn: which cost function to emit.
         cost_budget: per-episode cost budget.
@@ -586,6 +588,9 @@ class EnvSpec:
     # and model card all carry the same value.
     control_dt_s: float | None = None
     frame_interval_s: float | None = None
+    # wheel drive (ADR 0015). "equal" is excluded from id(): a spec from before the
+    # field drove that way, so its id must name that car and not the new one.
+    wheel_speeds: Literal["rolling", "equal"] = "rolling"
     emits_cost: bool = False
     cost_fn: str | None = None
     cost_budget: float | None = None
@@ -1037,6 +1042,8 @@ class ExperimentSpec:
             for late in HASH_EXEMPT_ENV_WHEN_NONE:
                 if env_p.get(late) is None:
                     env_p.pop(late, None)
+            if env_p.get("wheel_speeds") == "equal":   # absent == equal (ADR 0015)
+                env_p.pop("wheel_speeds")
         action_p = payload.get("action_dr")
         if action_p:
             for late in HASH_EXEMPT_ACTION_DR_WHEN_UNSET:
@@ -1194,6 +1201,9 @@ class ExperimentSpec:
             raise SpecError(
                 "laps_target must be an int >= 1 (or None for no lap target); "
                 "got %r" % (laps_target,))
+        if env.wheel_speeds not in ("rolling", "equal"):
+            raise SpecError("wheel_speeds must be 'rolling' or 'equal'; "
+                            f"got {env.wheel_speeds!r}")
         v_floor = getattr(env, "v_floor", None)
         if v_floor is not None and (
                 isinstance(v_floor, bool)

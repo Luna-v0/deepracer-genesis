@@ -73,6 +73,8 @@ def get_env_cfg(vision: bool = False, track: str | list[str] = "reinvent_base",
             "wheel_max_torque": 3.0,
             # "ackermann" (per-wheel inner/outer) | "parallel" (legacy, both equal)
             "steering_model": "ackermann",
+            # "rolling" (per-wheel rolling speeds) | "equal" (before ADR 0015)
+            "wheel_speeds": "rolling",
         },
         "spawn": {
             "random_start": True,

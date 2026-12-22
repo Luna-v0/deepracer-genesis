@@ -10,7 +10,7 @@ import os
 import genesis as gs
 import torch
 
-from ..physics.limits import ackermann_angles
+from ..physics.limits import ackermann_angles, rolling_speed_ratios
 
 _ASSETS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
 _URDF = os.path.join(_ASSETS, "urdf", "deepracer", "deepracer_processed.urdf")
@@ -29,6 +29,8 @@ class Car:
     Attributes:
         entity: The wrapped Genesis car entity loaded from the URDF.
         steering_model: Steering geometry mode, ``"ackermann"`` or ``"parallel"``.
+        wheel_speeds: Drive mode, ``"rolling"`` (each wheel at its own rolling speed)
+            or ``"equal"`` (one speed for all four, the behaviour before ADR 0015).
         wheel_dofs: Local DOF indices of the four drive wheels.
         steer_dofs: Local DOF indices of the two steering hinges.
         wheel_radius: Rear-wheel radius used to map linear speed to angular speed.
@@ -49,6 +51,7 @@ class Car:
                            merge_fixed_links=merge_fixed_links,
                            links_to_keep=["camera_link"]))
         self.steering_model = "ackermann"
+        self.wheel_speeds = "rolling"
 
     def __getattr__(self, name: str):
         """Forward undefined attribute lookups to the wrapped Genesis entity.
@@ -71,13 +74,15 @@ class Car:
         Args:
             car_cfg: The ``car`` config section: ``steer_kp``/``steer_kv``
                 (steering PD gains), ``wheel_kv`` (drive velocity gain),
-                ``wheel_max_torque`` (drive torque cap), and ``steering_model``
-                (``"ackermann"`` or ``"parallel"``).
+                ``wheel_max_torque`` (drive torque cap), ``steering_model``
+                (``"ackermann"`` or ``"parallel"``), and ``wheel_speeds``
+                (``"rolling"`` or ``"equal"``).
             device: Torch device on which to place the gain/limit tensors.
 
         Raises:
             ValueError: If ``steering_model`` is not ``"ackermann"`` or
-                ``"parallel"``.
+                ``"parallel"``, or ``wheel_speeds`` is not ``"rolling"`` or
+                ``"equal"``.
         """
         e = self.entity
         self.wheel_dofs = [e.get_joint(n).dof_idx_local for n in WHEEL_DOFS]
@@ -96,6 +101,12 @@ class Car:
         if self.steering_model not in ("ackermann", "parallel"):
             raise ValueError("steering_model must be 'ackermann' or 'parallel', "
                              f"got {self.steering_model!r}")
+        # drive: "rolling" lets the tyres roll through a bend, as differentials do;
+        # "equal" scrubs them and doubles the turning radius (ADR 0015)
+        self.wheel_speeds = car_cfg.get("wheel_speeds", "rolling")
+        if self.wheel_speeds not in ("rolling", "equal"):
+            raise ValueError("wheel_speeds must be 'rolling' or 'equal', "
+                             f"got {self.wheel_speeds!r}")
         import trimesh
         self.wheel_radius = float(trimesh.load(_WHEEL_STL).extents[2]) / 2.0
 
@@ -116,15 +127,20 @@ class Car:
 
     # ----------------------------------------------------------- per-step control
     def drive(self, steer_center: torch.Tensor, speed: torch.Tensor) -> None:
-        """Apply one control step: front steering angle and rear-wheel speed.
+        """Apply one control step: steering angle and wheel speeds.
 
         Args:
             steer_center: Commanded center steering angle as an ``(N, 1)``
                 tensor.
-            speed: Commanded rear-wheel linear speed as an ``(N, 1)`` tensor.
+            speed: Commanded linear speed of the rear-axle centre as an
+                ``(N, 1)`` tensor; negative drives backwards.
         """
         self.entity.control_dofs_position(self.steer_targets(steer_center), self.steer_dofs)
-        wheel_omega = (speed / self.wheel_radius).repeat(1, 4)
+        omega = speed / self.wheel_radius
+        if self.wheel_speeds == "equal":
+            wheel_omega = omega.repeat(1, 4)
+        else:
+            wheel_omega = omega * rolling_speed_ratios(steer_center)
         self.entity.control_dofs_velocity(wheel_omega, self.wheel_dofs)
 
     # ------------------------------------------------------------------- reset

@@ -643,6 +643,9 @@ def _spec_from_record(payload: dict) -> ExperimentSpec:
                            block, name, dump[block][name])
             dump[block][name] = None
 
+    if isinstance(dump.get("env"), dict):
+        # a record without the field drove every wheel at one speed (ADR 0015)
+        dump["env"] = {"wheel_speeds": "equal", **dump["env"]}
     kwargs = _known_fields(ExperimentSpec, dump, "")
     for block, cls in _BLOCKS.items():
         # records older than the control block were trained without a controller
