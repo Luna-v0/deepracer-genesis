@@ -133,7 +133,8 @@ class PerceptionCNN(nn.Module):
 
 
 def save_checkpoint(net: PerceptionCNN, path, *,
-                    frame_interval_s: float | None = None) -> None:
+                    frame_interval_s: float | None = None,
+                    input_transform: str | None = None) -> None:
     """Write an arch-carrying checkpoint: the architecture travels with it.
 
     Args:
@@ -142,11 +143,14 @@ def save_checkpoint(net: PerceptionCNN, path, *,
         frame_interval_s: Seconds between the stacked frames it was trained
             on (``RolloutDataset.frame_interval_s``); recorded so an env with
             a different stack spacing refuses the checkpoint (ADR 0005).
+        input_transform: Optional name of the preprocessing used on input frames.
     """
     payload = {"arch": dict(net.arch), "state_dict": net.state_dict()}
     interval = net.frame_interval_s if frame_interval_s is None else frame_interval_s
     if interval is not None:
         payload["frame_interval_s"] = float(interval)
+    if input_transform is not None:
+        payload["input_transform"] = input_transform
     torch.save(payload, path)
 
 
