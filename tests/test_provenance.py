@@ -177,3 +177,14 @@ def test_is_json_ready():
     record = capture_provenance()
     assert json.loads(json.dumps(record)) == record
     assert record["started_at"].endswith("+00:00")
+
+
+def test_capture_code_is_the_code_block_and_never_asks_for_the_gpu(repo, monkeypatch):
+    def no_gpu():
+        raise AssertionError("capture_code must not touch the GPU")
+
+    monkeypatch.setattr(provenance, "_gpu_name", no_gpu)
+    code = provenance.capture_code(repo / "run.py")
+    assert code["driver"] == {"name": "study", "sha": _head(repo), "dirty": False,
+                              "reason": None}
+    assert set(code) == {"deepracer_genesis", "driver"}

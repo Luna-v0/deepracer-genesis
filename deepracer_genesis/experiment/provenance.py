@@ -61,10 +61,26 @@ def capture_provenance(driver: str | Path | None = None) -> dict:
             "genesis-world": _version("genesis-world"),
             GENESIS: _version(GENESIS),
         },
-        "code": {
-            "deepracer_genesis": _genesis_code(),
-            "driver": _checkout_code(checkout, checkout_reason),
-        },
+        "code": _code_block(checkout, checkout_reason),
+    }
+
+
+def capture_code(driver: str | Path | None = None) -> dict:
+    """The `code` block of `capture_provenance()`, without asking for the GPU.
+
+    Args:
+        driver: As in `capture_provenance()`.
+
+    Returns:
+        `{"deepracer_genesis": {...}, "driver": {...}}` with name, sha, dirty, reason.
+    """
+    return _code_block(*_attempt(_driver_checkout, driver))
+
+
+def _code_block(checkout: Checkout | None, reason: str | None) -> dict:
+    return {
+        "deepracer_genesis": _genesis_code(),
+        "driver": _checkout_code(checkout, reason),
     }
 
 

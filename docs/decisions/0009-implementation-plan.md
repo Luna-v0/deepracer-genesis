@@ -2,6 +2,12 @@
 
 - Status: **proposed**, companion of [ADR 0009](0009-distributed-hpo.md)
 - Delete this page once the last package is merged.
+- **2026-12-21:** W1–W5 are built in a simplified form, as `deepracer_genesis/campaign/`
+  rather than `hpo/`, against a hosted Postgres instead of a tunnel (see the
+  [ADR's revision](0009-distributed-hpo.md#revision-of-2026-12-21-the-owners-decisions-and-the-first-version)).
+  W0 was already done on `dev`. The interfaces below are the original proposal; the
+  built ones are in the [API page](../api/campaign.md). Steps 8 and 14 (tunnel) are
+  replaced by the [two-machine rehearsal](../guides/campaign-rehearsal.md).
 
 ## C0: the dress rehearsal
 

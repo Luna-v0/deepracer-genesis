@@ -1,9 +1,75 @@
 # 0009 — Distributed HPO: one Optuna database, one worker command
 
-- Status: **proposed** (nothing here is built; the user reviews this first)
-- Date: 2026-12-21
+- Status: **accepted in part**. A first version is built (see the revision below);
+  the rest is still proposed.
+- Date: 2026-12-21 (proposal), revised 2026-12-21 (owner's decisions, first version)
 - How it will be used: [Distributed HPO guide](../guides/distributed-hpo.md)
 - Rehearsal and work packages: [implementation plan](0009-implementation-plan.md)
+
+## Revision of 2026-12-21: the owner's decisions and the first version
+
+The owner reviewed the proposal and changed four things. Where the sections below
+disagree with this one, this one wins; the sections are kept for their reasoning.
+
+**1. Hosted Postgres, not the home machine.** Every worker uses the same
+`HPO_STORAGE_URL`, read from the environment; the password comes from `PGPASSWORD` (or
+the URL from the environment), never from a file. A remote host must use TLS
+(`sslmode=require` or stricter); `dr-hpo` refuses otherwise. No SSH tunnels, no
+Tailscale: section 5 is replaced. The "cluster without a route" fallback (its own
+Postgres for whole studies, merged with `optuna.copy_study`) stays as a documented
+option only.
+
+**2. An optional subpackage, `deepracer_genesis/campaign/`.** Not a new repo. Its
+third-party dependencies (`optuna>=4.9`, `psycopg[binary]`) are only in the `hpo` extra.
+Nothing else in `deepracer_genesis` imports it, and it imports only public names of the
+rest; `tests/test_campaign_boundary.py` fails otherwise. Dependencies point one way:
+campaign → core.
+
+Named `campaign`, not `hpo`, because:
+
+- the unit it manages is the campaign of this ADR (search now, final runs next), not
+  one hyperparameter search;
+- `hpo` already names `HPOSearch`, the `hpo` extra and `guides/hpo.md`, which are the
+  old single-machine search; a second `hpo` would make "which HPO?" a daily question.
+
+The command keeps the short name `dr-hpo`.
+
+**3. Start simple: Optuna's machinery wherever it exists.** The first version uses
+`RDBStorage(heartbeat_interval, grace_period, heartbeat_stale_trial_callback=RetryHeartbeatStaleTrialCallback(max_retry=1))`
+(`RetryFailedTrialCallback` and `failed_trial_callback` are the names deprecated in
+Optuna 4.9), `TPESampler(constant_liar=True)`, `MedianPruner`, `load_if_exists`,
+`enqueue_trial` for the baseline and `study.optimize(..., n_trials=1, catch=...)`.
+Our own code is only where Optuna has nothing:
+
+| Ours | Why Optuna does not cover it |
+|---|---|
+| Fold plan: round r hides fold r, inner folds r+1, r+2 | Protocol, not a library concern |
+| Study names; the code-version check (two SHAs and the campaign file hash stored as study user attributes; dirty tree or mismatch refused) | Provenance of our runs |
+| One child process **per cell**, killed at the trial's time limit | CUDA OOM aborts the process; a hung training keeps beating from its thread |
+| Pick the open study with the fewest trials, and an exact cap | `MaxTrialsCallback` stops the calling loop only after a trial ends, so concurrent workers can still exceed the cap; each worker checks, right after `ask`, that its trial is among the first *cap* live ones, and a later one gives way |
+| Heartbeat that survives one failed beat; reaping every study | The two Optuna behaviours below |
+
+*One child per cell rather than per trial:* the parent then owns every database call
+(ask, report, prune, tell) and the child needs no database at all. Crash isolation is the
+same, and the trial's time limit is enforced across its cells.
+
+The two Optuna findings of section 6 were checked again against the installed Optuna
+4.9.0, on a throwaway SQLite study, before writing any workaround. Both still hold:
+a single exception in `record_heartbeat` ends `HeartbeatThread` (`storages/_heartbeat.py`,
+`_record_heartbeat` has no `try`), and `fail_stale_trials` runs only for the study being
+asked (`study/_optimize.py`, `_run_trial`). So `CampaignStorage.record_heartbeat` logs a
+failed beat and carries on, and the worker reaps every study before choosing one.
+
+**4. What was cut from the first version** (listed as not built in the guide): `select`,
+`create … final`, `collect`, the GPU-hour cap, `min_vram_gib`, `--stop-after`, `rsync`
+of run folders, surviving a database outage inside a trial (the worker exits and its
+trial is retried), and the launch and Slurm scripts in studies. `HPOSearch` and
+`runpod_optuna/` are not deleted yet: that waits for the two-machine rehearsal
+([runbook](../guides/campaign-rehearsal.md)) and the owner's OK.
+
+**Evaluator:** the blocking item of [Consequences](#consequences) is resolved on `dev`
+(commit `2f0de37`): the evaluator scores one episode per environment and records
+`episode_rule: first_per_env`. The campaign's score refuses any record without it.
 
 ## Context
 
@@ -97,7 +163,7 @@ ADR 0001's rule applies: library in genesis, drivers in studies.
 
 | Place | Contents |
 |---|---|
-| genesis `deepracer_genesis/hpo/` | `campaign.py` (dataclasses, fold plan; pure), `storage.py` (open the database), `trial.py` (steps 4–6), `worker.py` (the loop), `cli.py` (the `dr-hpo` command) |
+| genesis `deepracer_genesis/campaign/` (optional, `hpo` extra) | Pure core: `plan.py`, `definition.py`, `naming.py`, `scoring.py`, `selection.py`, `version.py`. Shell: `files.py`, `storage.py`, `studies.py`, `child.py`, `trial.py`, `worker.py`, `cli.py`. Map: [how the campaign code is organised](../guides/campaign-code.md) |
 | studies `campaigns/<name>.py` | The campaign: pipelines, search spaces, budgets. No loops. |
 | studies `campaigns/launch.sh` | Starts one `dr-hpo work` per GPU slot on this machine. A Slurm job calls the same command. |
 
@@ -139,6 +205,9 @@ A search with asynchronous workers cannot be replayed. What is reproducible is e
 **cell**, from its record.
 
 ### 5. Reaching the database
+
+*Superseded by the revision above: a hosted Postgres reached directly over TLS. The
+original reasoning follows.*
 
 Postgres listens on `localhost` of the home machine and nowhere else. Every other machine
 opens an SSH tunnel, so **the database is at `localhost:54329` everywhere** and
@@ -255,7 +324,8 @@ trials of every study, with one *T* for all.
 ## Consequences
 
 - A new pipeline is one function, `run_cell(cell) -> EvalRecord`. A new machine is one command.
-- The home machine becomes a single point of failure. An hourly `pg_dump` limits the damage.
+- The database becomes a single point of failure (hosted, per the revision, rather than the
+  home machine). The provider's backups, or an hourly `pg_dump`, limit the damage.
 - **The evaluator must be fixed first.** It counts every episode that ends in the window,
   including restarts: a median of 1.17 per environment, and up to 75. The protocol counts
   one per environment. On 80 stored state evaluations, mean clean completion is 0.524 as
@@ -294,8 +364,8 @@ Decoupled and distilled cells have never been timed; the camera figure stands in
    0.93), so little depends on it.
 6. **59 or 55 tracks in the pool?** The code has 59; line 1896 says 55. The difference
    matches the four former evaluation tracks. Recommended: 59, and correct the text.
-7. **Where does Postgres live, and which cluster access exists (Q4)?** Recommended: the
-   home machine. Needed from the professor: GPU models, Slurm or plain SSH, whether the
+7. **Where does Postgres live, and which cluster access exists (Q4)?** *Decided
+   2026-12-21: hosted Postgres with TLS.* Originally recommended: the home machine. Needed from the professor: GPU models, Slurm or plain SSH, whether the
    login node allows a forwarded port, and whether jobs may SSH to it.
 8. **Delete `runpod_optuna/` and `HPOSearch` after the rehearsal?** Recommended: yes. Git
    keeps them.

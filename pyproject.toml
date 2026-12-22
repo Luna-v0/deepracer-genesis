@@ -36,6 +36,10 @@ Homepage = "https://github.com/Luna-v0/deepracer-genesis"
 Repository = "https://github.com/Luna-v0/deepracer-genesis"
 Documentation = "https://luna-v0.github.io/deepracer-genesis/"
 
+[project.scripts]
+# needs the hpo extra (optuna, psycopg); see docs/guides/distributed-hpo.md
+dr-hpo = "deepracer_genesis.campaign.cli:main"
+
 [project.optional-dependencies]
 # camera observations. gs-madrona (batch renderer) and gs-nyx (path tracer) are
 # GPU-only and version-coupled to genesis; the lower bounds are the versions
@@ -44,7 +48,10 @@ Documentation = "https://luna-v0.github.io/deepracer-genesis/"
 vision = ["gs-madrona>=0.0.10"]
 nyx = ["gs-nyx>=0.1.4", "gs-nyx-plugin>=0.1.5"]
 tracking = ["mlflow"]
-hpo = ["optuna"]
+hpo = [
+    "optuna>=4.9",
+    "psycopg[binary]>=3.2",
+]
 # telemetry DataFrames + trajectory plots (analysis/ package; not needed on
 # the car or for training itself); gradio+plotly serve the dash/ dashboard,
 # kaleido rasterises tbdash's plotly track charts/aggregates to PNG for TB
@@ -99,6 +106,7 @@ dev = [
     "optuna>=4.9.0",
     "papermill>=2.7.0",
     "ruff>=0.17.0",
+    "psycopg[binary]>=3.2",
 ]
 # GPU renderers, synced by default for local `uv run` (camera/Nyx experiments)
 # so `uv run experiments/foo.py` "just works". These mirror the [vision]/[nyx]
@@ -124,4 +132,5 @@ default-groups = ["dev", "renderers"]
 pythonpath = ["."]
 markers = [
     "smoke: bounded end-to-end pre-flight that builds real (CPU) sims; deselect with -m 'not smoke'",
+    "docker: starts a throwaway Postgres container; skipped when Docker is absent",
 ]
