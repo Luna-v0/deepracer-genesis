@@ -237,6 +237,10 @@ def run_queue(
             str(job.output),
             "--control",
             job.control,
+            "--protocol",
+            job.protocol,
+            "--reward",
+            job.reward,
         ]
         status = run_job(
             job, mode, command, root / "heartbeat.json", gpu_uuid=gpu, lock_fd=lock_fd

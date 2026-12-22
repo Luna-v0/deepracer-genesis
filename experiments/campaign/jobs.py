@@ -17,12 +17,19 @@ from experiments.policy_protocol import PILOT_SEEDS
 
 ARMS = ("F-full", "F-cam", "F-cam-noisy", "F-wp", "F-cam-speed")
 SPEEDS = (1.0, 1.5)
+# The S2c sweep adds caps that are not part of the S2 decision table.
+SWEEP_SPEEDS = (0.7, *SPEEDS, 2.0)
 LAYOUTS = ("A2", "A4", "A10")
 SEEDS = (*PILOT_SEEDS, 834107921, 1247393027)
 SCHEMA = 1
 CAPPED = "capped"
 STEER_ONLY = "steer-only"
 CONTROLS = (CAPPED, STEER_ONLY)
+LEGACY = "legacy"
+S2D = "s2d"
+PLAIN = "plain"
+CURV = "curv"
+CURV_SEEDS = 3
 
 
 @dataclass(frozen=True)
@@ -33,19 +40,29 @@ class Job:
     seed_index: int
     output: Path
     control: str = CAPPED
+    protocol: str = LEGACY
+    reward: str = PLAIN
 
     def __post_init__(self) -> None:
         if (
             self.arm not in ARMS
-            or self.speed_mps not in SPEEDS
+            or self.speed_mps not in SWEEP_SPEEDS
             or self.layout not in LAYOUTS
             or self.seed_index not in range(len(SEEDS))
             or self.control not in CONTROLS
+            or self.protocol not in (LEGACY, S2D)
+            or self.reward not in (PLAIN, CURV)
+            or (
+                self.reward == CURV
+                and (self.arm, self.control, self.protocol, self.layout)
+                != ("F-cam-speed", CAPPED, S2D, "A4")
+            )
+            or (self.reward == CURV and self.seed_index >= CURV_SEEDS)
         ):
             raise ValueError(f"Invalid S2 job {self}")
 
     def identity(self) -> dict[str, str | float | int]:
-        return {
+        identity = {
             "arm": self.arm,
             "speed_mps": self.speed_mps,
             "layout": self.layout,
@@ -53,10 +70,13 @@ class Job:
             "train_seed": SEEDS[self.seed_index],
             "control": self.control,
         }
+        if self.protocol == S2D:
+            identity.update(protocol=self.protocol, reward=self.reward)
+        return identity
 
 
 def read_jobs(path: Path) -> list[Job]:
-    """Read jobs rooted at the repo, with an optional final control column."""
+    """Read jobs with optional control, protocol, and reward columns."""
     jobs = []
     outputs = set()
     identities = set()
@@ -65,10 +85,10 @@ def read_jobs(path: Path) -> list[Job]:
         if not fields:
             continue
         try:
-            if len(fields) == 5:
-                fields.append(CAPPED)
-            arm, speed, layout, seed, output, control = fields
-            job = Job(arm, float(speed), layout, int(seed), Path(output), control)
+            arm, speed, layout, seed, output, *options = fields
+            if len(options) > 3:
+                raise ValueError("Expected at most eight columns")
+            job = Job(arm, float(speed), layout, int(seed), Path(output), *options)
             identity = tuple(job.identity().values())
             resolved = job.output.resolve()
             if resolved in outputs or identity in identities:
@@ -110,6 +130,8 @@ def is_complete(record: dict[str, Any]) -> bool:
 
 
 def matches(record: dict[str, Any], job: Job, mode: str) -> bool:
-    return record.get("mode") == mode and all(
-        record.get(key) == value for key, value in job.identity().items()
+    return (
+        record.get("mode") == mode
+        and record.get("protocol", LEGACY) == job.protocol
+        and all(record.get(key) == value for key, value in job.identity().items())
     )

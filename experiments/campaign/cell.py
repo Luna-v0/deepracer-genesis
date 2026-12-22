@@ -16,13 +16,15 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from deepracer_genesis.configs.lap_guard import lap_guard_steps
+from deepracer_genesis.envs.rewards import SPEED_BAND_DEFAULTS, speed_band
 from deepracer_genesis.experiment import ActionDRSpec
 from deepracer_genesis.experiment.provenance import capture_provenance
 from deepracer_genesis.measurements import real_steer_curve
 from experiments.campaign.jobs import CAPPED
 
 # isort: split
-from experiments.campaign.jobs import CONTROLS
+from experiments.campaign.jobs import CONTROLS, CURV, LEGACY, PLAIN, S2D
 
 # isort: split
 from experiments.campaign.jobs import SCHEMA
@@ -35,6 +37,11 @@ from experiments.campaign.jobs import Job
 
 # isort: split
 from experiments.campaign.jobs import write_record
+from experiments.campaign.stall import (
+    STALL_DURATION_S,
+    STALL_SPEED_MPS,
+    with_stall_termination,
+)
 from experiments.sight_speed_pilot import EVAL_SEED
 
 # isort: split
@@ -122,13 +129,52 @@ def specs(job: Job, mode: str) -> tuple[ExperimentSpec, ExperimentSpec]:
         variant=f"{job.arm}_{job.control}_{job.speed_mps:g}_{job.layout}",
     )
     held_out = replace(evaluation.env, **feature)
+    if job.reward == CURV:
+        spec = replace(
+            spec,
+            env=replace(
+                spec.env,
+                reward=speed_band,
+                reward_params={
+                    **SPEED_BAND_DEFAULTS,
+                    "speed_shape": "curv",
+                    "target_from": "truth",
+                    # The default 2 m/s² barely binds on these tracks at 1 m/s.
+                    "a_eff": 1.0,
+                    "v_floor": 0.6,
+                    "v_ceil": job.speed_mps,
+                    # The environment charges the same terminal penalty for both failures.
+                    "w_off": 0.0,
+                },
+            ),
+            variant=f"{spec.variant}_curv",
+        )
+    if mode != "smoke":
+        held_out = replace(held_out, episode_length_s=None)
     return spec, replace(spec, env=held_out, seed=EVAL_SEED)
 
 
-def make_policy_env(spec: ExperimentSpec, job: Job) -> VectorDeepRacerEnv | SteerOnly:
+def evaluation_limit_s(length_m: torch.Tensor, speed_mps: float) -> torch.Tensor:
+    """Budget a first lap at the cell's cap or nominal steer-only speed."""
+    return 1.5 * length_m.double() / speed_mps + 10.0
+
+
+def make_policy_env(
+    spec: ExperimentSpec, job: Job, *, per_track_limit: bool = False
+) -> VectorDeepRacerEnv | SteerOnly:
     """Expose the selected action space with the same actuator in both modes."""
     capped = job.control == CAPPED
-    sim = make_sim(spec, spec.seed, cap_wheel_speed=capped)
+    sim = make_sim(
+        spec,
+        spec.seed,
+        cap_wheel_speed=capped,
+        adapt_env=with_stall_termination if job.protocol == S2D else None,
+    )
+    if per_track_limit:
+        sim.episode_time_guard_s = evaluation_limit_s(
+            sim.track.total_len_env, job.speed_mps
+        )
+        sim.max_episode_length = lap_guard_steps(sim.episode_time_guard_s, sim.dt)
     return sim if capped else SteerOnly(sim, job.speed_mps)
 
 
@@ -155,6 +201,7 @@ def run(job: Job, mode: str, out: Path) -> None:
     config = {
         "train": spec.to_dict(),
         "evaluation": evaluation.to_dict(),
+        "evaluation_time_limit": "per_track_speed" if mode != "smoke" else "fixed",
         "train_config": cfg,
         "iterations": iterations,
         "speed_mps": job.speed_mps,
@@ -163,6 +210,11 @@ def run(job: Job, mode: str, out: Path) -> None:
         "policy_action_dim": 2 if job.control == CAPPED else SteerOnly.num_actions,
         "mode": mode,
     }
+    if job.protocol == S2D:
+        config["stall_rule"] = {
+            "speed_mps": STALL_SPEED_MPS,
+            "duration_s": STALL_DURATION_S,
+        }
     payload = dumps(config, sort_keys=True, indent=2)
     spec_hash = sha256(payload.encode()).hexdigest()
     (out / "config.json").write_text(payload, encoding="utf-8")
@@ -177,7 +229,7 @@ def run(job: Job, mode: str, out: Path) -> None:
     policy = runner.get_inference_policy(device=str(sim.device))
 
     eval_started = perf_counter()
-    eval_sim = make_policy_env(evaluation, job)
+    eval_sim = make_policy_env(evaluation, job, per_track_limit=mode != "smoke")
     scenarios = dumps([asdict(s) for s in eval_sim.scenarios.entries], sort_keys=True)
     (out / "scenarios.json").write_text(scenarios, encoding="utf-8")
     lap_data = first_laps(eval_sim, policy)
@@ -195,6 +247,8 @@ def run(job: Job, mode: str, out: Path) -> None:
         "iterations": iterations,
         "train_steps": spec.total_env_steps,
         "train_s": train_s,
+        "track_length_m": eval_sim.track.total_len_v.tolist(),
+        "time_limit_s": eval_sim.episode_time_guard_s.tolist(),
         "evaluation_s": perf_counter() - eval_started,
         "wall_s": perf_counter() - started,
         **lap_data,
@@ -212,6 +266,8 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("attempt", type=Path)
     parser.add_argument("--control", choices=CONTROLS, default=CAPPED)
+    parser.add_argument("--protocol", choices=(LEGACY, S2D), default=LEGACY)
+    parser.add_argument("--reward", choices=(PLAIN, CURV), default=PLAIN)
     parser.add_argument("--mode", required=True, choices=MODES)
     args = parser.parse_args()
     run(
@@ -222,6 +278,8 @@ def main() -> None:
             args.seed_index,
             args.output,
             args.control,
+            args.protocol,
+            args.reward,
         ),
         args.mode,
         args.attempt,

@@ -105,7 +105,7 @@ def load_cell(path: Path, arm: str, seed: int, smoke: bool) -> tuple[Scores, str
         or len(record["tracks"]) != track_count
         or len(set(record["tracks"])) != track_count
         or Counter(record["track_index"]) != {i: cars for i in range(track_count)}
-        or set(terminal) - {0, 1, 2, 3}
+        or set(terminal) - {0, 1, 2, 3, 4}
     ):
         raise ValueError(f"{path}: invalid first-episode coverage")
     if (

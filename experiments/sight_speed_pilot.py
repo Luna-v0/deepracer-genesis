@@ -23,7 +23,7 @@ from deepracer_genesis.seeding import seed_everything
 from experiments.policy_protocol import CARS_PER_TRACK
 
 # isort: split
-from experiments.policy_protocol import EVAL_SEED
+from experiments.policy_protocol import EVAL_SEED, STALLED_CODE
 from experiments.sight_speed_features import SIGHTS_M
 
 # isort: split
@@ -83,7 +83,12 @@ def build_spec(
 
 
 def make_sim(
-    spec: ExperimentSpec, scenario_seed: int, *, cap_wheel_speed: bool = False
+    spec: ExperimentSpec,
+    scenario_seed: int,
+    *,
+    cap_wheel_speed: bool = False,
+    adapt_env: Callable[[type[VectorDeepRacerEnv]], type[VectorDeepRacerEnv]]
+    | None = None,
 ) -> VectorDeepRacerEnv:
     from deepracer_genesis._gs import ensure_init
     from deepracer_genesis.crn import build_scenario_bank
@@ -115,7 +120,11 @@ def make_sim(
     # Construction has no scenario bank yet. Use the known waypoint-zero anchor
     # during construction, then use explicit scenario anchors for every trial.
     cfg["spawn"]["random_start"] = False
-    env_class = CappedPilotEnv if cap_wheel_speed else PilotEnv
+    env_class: type[VectorDeepRacerEnv] = (
+        CappedPilotEnv if cap_wheel_speed else PilotEnv
+    )
+    if adapt_env is not None:
+        env_class = adapt_env(env_class)
     sim = env_class(num_envs=spec.env.num_envs, env_cfg=cfg)
     cfg["spawn"]["random_start"] = random_start
     sim.attach_scenarios(build_scenario_bank(scenario_seed, 1, sim))
@@ -139,7 +148,10 @@ def first_laps(
     terminal = torch.full((sim.num_envs,), -1, dtype=torch.long, device=device)
     steps = torch.zeros_like(terminal)
     speed_sum = torch.zeros(sim.num_envs, device=device)
-    for _ in range(sim.max_episode_length):
+    lap_fraction = torch.zeros_like(speed_sum)
+    has_stalls = False
+    max_steps = int(torch.as_tensor(sim.max_episode_length).max())
+    for _ in range(max_steps):
         if on_step is not None:
             station = sim.progress_m.clone()
         _, _, dones, _ = sim.step(policy(sim.get_observations()))
@@ -147,26 +159,42 @@ def first_laps(
         if on_step is not None:
             on_step(station, active, info)
         steps += active.long()
-        speed_sum += torch.where(active, info["v_forward"], 0.0)
-        new = active & dones
-        # Pre-reset terminal flags. An off-track or flipped last step is a
-        # failure even if the progress meter has crossed one lap length.
-        reason = torch.where(
-            info["success"],
-            0,
-            torch.where(info["offtrack"], 1, torch.where(info["flipped"], 2, 3)),
+        valid = active & ~info["nonfinite"]
+        speed_sum += torch.where(valid, info["v_forward"], 0.0)
+        lap_fraction = torch.where(
+            valid, info["laps_done"].clamp(0.0, 1.0), lap_fraction
         )
+        new = active & dones
+        # Pre-reset flags, ordered from lowest to highest priority.
+        reason = torch.where(info["time_out"], 3, -1)
+        if "stalled" in info:
+            has_stalls = True
+            reason = torch.where(info["stalled"], STALLED_CODE, reason)
+        reason = torch.where(info["flipped"], 2, reason)
+        reason = torch.where(info["offtrack"], 1, reason)
+        reason = torch.where(info["success"], 0, reason)
+        reason = torch.where(info["nonfinite"], 4, reason)
         terminal = torch.where(new, reason, terminal)
         active = active & ~dones
         if not active.any():
             break
     if active.any():
         raise RuntimeError("Some first episodes exceeded the configured time limit")
+    if (terminal < 0).any():
+        raise RuntimeError("Some first episodes ended without a termination reason")
     return {
         "track_index": sim.track.variant_idx.tolist(),
         "tracks": list(sim.track.names),
         "terminal": terminal.tolist(),
-        "termination_codes": {"clean": 0, "offtrack": 1, "flip": 2, "other": 3},
+        "termination_codes": {
+            "clean": 0,
+            "offtrack": 1,
+            "flip": 2,
+            "timeout": 3,
+            "nonfinite": 4,
+            **({"stalled": STALLED_CODE} if has_stalls else {}),
+        },
+        "lap_fraction": lap_fraction.tolist(),
         "active_steps": steps.tolist(),
         "forward_speed_sum": speed_sum.tolist(),
         "control_dt_s": sim.dt,
