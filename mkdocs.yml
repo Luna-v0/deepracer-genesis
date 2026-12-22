@@ -114,6 +114,7 @@ nav:
       - Track zoo: guides/track-zoo.md
       - HPO: guides/hpo.md
       - K-fold CV + HPO: kfold-cv.md
+      - Distributed HPO (proposal): guides/distributed-hpo.md
       - Deployment (ONNX): guides/deployment.md
       - Sim-to-sim and onto the car: guides/sim-to-sim.md
       - Camera overlay (what the CNN believes): guides/camera-overlay.md
@@ -158,6 +159,8 @@ nav:
       - 0005 Control timing and latency: decisions/0005-control-timing-and-actuation-latency.md
       - 0006 Perception deploy contract: decisions/0006-perception-deploy-contract.md
       - 0008 Bootstrap resampling unit: decisions/0008-bootstrap-resampling-unit.md
+      - 0009 Distributed HPO (proposed): decisions/0009-distributed-hpo.md
+      - 0009 Implementation plan: decisions/0009-implementation-plan.md
       - 0010 Reserved circuits and variants: decisions/0010-reserved-circuits-and-variants.md
       - 0011 Car randomisation bounds: decisions/0011-car-randomisation-bounds.md
       - 0012 Start and stop shaping: decisions/0012-start-and-stop-shaping.md
