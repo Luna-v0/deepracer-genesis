@@ -7,6 +7,7 @@ import torch
 from experiments.car_steering import CarSteering
 from experiments.delay_aware_pursuit import DECISION_S
 from experiments.gyroscope import GyroscopePursuit
+from experiments.gyroscope import TurnMeter
 from tests.test_pull_estimate import PULLS
 from tests.test_pull_estimate import RULE
 from tests.test_pull_estimate import seen
@@ -14,7 +15,8 @@ from tests.test_pull_estimate import seen
 
 def test_the_learned_pull_is_the_true_pull() -> None:
     rate = torch.zeros(len(PULLS))
-    driver = GyroscopePursuit(rule=RULE, least_weight=0.06, wait=0, turn_rate=lambda: rate)
+    meter = TurnMeter(lambda: rate)
+    driver = GyroscopePursuit(rule=RULE, least_weight=0.06, wait=0, turned=meter)
     sent = torch.zeros(len(PULLS), 6)
     for _ in range(150):
         command = driver(seen(torch.zeros(len(PULLS), 3), sent[:, :4]))[:, :1]

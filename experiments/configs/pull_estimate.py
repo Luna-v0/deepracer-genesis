@@ -18,11 +18,14 @@ from experiments.delay_aware_pursuit import DelayAwarePursuit
 from experiments.gyroscope import Gyroscope
 from experiments.gyroscope import GyroscopeErrors
 from experiments.gyroscope import GyroscopePursuit
+from experiments.gyroscope import TurnMeter
 from experiments.pull_estimate import InformedPursuit
 from experiments.pull_estimate import OffsetIntegralPursuit
 from experiments.pull_estimate import PullEstimatingPursuit
 from experiments.pure_pursuit import build_test
 from experiments.pure_pursuit import score
+from experiments.turn_rate_loop import LoopGains
+from experiments.turn_rate_loop import TurnRateLoop
 
 if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
@@ -57,8 +60,16 @@ def road_movement(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driv
 def gyroscope(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
     sensor = Gyroscope(sim, GyroscopeErrors())
     return [
-        GyroscopePursuit(rule=rule, least_weight=weight, wait=WAIT, turn_rate=sensor)
+        GyroscopePursuit(rule=rule, least_weight=weight, wait=WAIT, turned=TurnMeter(sensor))
         for weight in (0.02, 0.06)
+    ]
+
+
+def turn_rate_loop(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
+    sensor = Gyroscope(sim, GyroscopeErrors())
+    return [
+        TurnRateLoop(rule, rule, gains, TurnMeter(sensor), WAIT)
+        for gains in (LoopGains(now=0.0, lasting=0.1), LoopGains(now=0.3, lasting=0.1))
     ]
 
 
@@ -75,6 +86,7 @@ ARMS = {
     "offset_integral": offset_integral,
     "road_movement": road_movement,
     "gyroscope": gyroscope,
+    "turn_rate_loop": turn_rate_loop,
     "knows_pull": knows_pull,
     "knows_steering": knows_steering,
 }

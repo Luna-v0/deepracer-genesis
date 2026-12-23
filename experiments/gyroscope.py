@@ -50,9 +50,9 @@ class Gyroscope:
         return self.sim.yaw_rate + self.offset + self.noise * self.draw()
 
 
-@dataclass(kw_only=True)
-class GyroscopePursuit(PullEstimatingPursuit):
-    """The delay-aware rule that learns each car's pull from its measured turn rate.
+@dataclass
+class TurnMeter:
+    """Measures how far each car turned between two decisions.
 
     Attributes:
         turn_rate: Reads the turn rate of every car in rad/s, positive to the left.
@@ -62,13 +62,28 @@ class GyroscopePursuit(PullEstimatingPursuit):
     turn_rate: Callable[[], torch.Tensor]
     last_rate: torch.Tensor | None = None
 
+    def __call__(self) -> torch.Tensor:
+        """Returns ``(cars,)`` radians turned to the left since the previous call."""
+        rate = self.turn_rate()
+        before = rate if self.last_rate is None else self.last_rate
+        self.last_rate = rate
+        return (before + rate) / 2 * DECISION_S
+
+
+@dataclass(kw_only=True)
+class GyroscopePursuit(PullEstimatingPursuit):
+    """The delay-aware rule that learns each car's pull from its measured turn.
+
+    Attributes:
+        turned: Measures the radians turned since the previous decision.
+    """
+
+    turned: Callable[[], torch.Tensor]
+
     def extra_turn(
         self,
         points: tuple[torch.Tensor, torch.Tensor],
         moved: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         """Compares the measured turn since the previous decision with the expected one."""
-        rate = self.turn_rate()
-        before = rate if self.last_rate is None else self.last_rate
-        self.last_rate = rate
-        return (before + rate) / 2 * DECISION_S - moved[2]
+        return self.turned() - moved[2]
