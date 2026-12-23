@@ -6,6 +6,7 @@ Each function reads the live env's per-step attributes and writes its per-env bu
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -82,14 +83,33 @@ def shape_wheel_speed(
 _HINGE_LIMIT_DEG = 57.0
 
 
+@lru_cache(maxsize=16)
+def _curve_knots(
+    curve: tuple, dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Put a curve's knots on the device once, not at every physics step."""
+    with torch.inference_mode(False):
+        commands = torch.tensor([k[0] for k in curve], dtype=dtype, device=device)
+        degrees = torch.tensor([k[1] for k in curve], dtype=dtype, device=device)
+    return commands, degrees
+
+
 def _interp_curve_deg(curve, command: torch.Tensor) -> torch.Tensor:
     """Linearly interpolate ``((command, degrees), ...)`` knots."""
-    xs = torch.tensor([k[0] for k in curve], dtype=command.dtype, device=command.device)
-    ys = torch.tensor([k[1] for k in curve], dtype=command.dtype, device=command.device)
-    c = command.clamp(float(xs[0]), float(xs[-1]))
-    i = torch.searchsorted(xs, c, right=True).clamp(1, len(xs) - 1)
+    xs, ys = _curve_knots(curve, command.dtype, command.device)
+    c = command.clamp(curve[0][0], curve[-1][0])
+    i = torch.searchsorted(xs, c, right=True).clamp(1, len(curve) - 1)
     t = (c - xs[i - 1]) / (xs[i] - xs[i - 1])
     return ys[i - 1] + t * (ys[i] - ys[i - 1])
+
+
+@lru_cache(maxsize=16)
+def _zero_command_deg(
+    curve: tuple, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """The angle the wheels take at command 0."""
+    with torch.inference_mode(False):
+        return _interp_curve_deg(curve, torch.zeros((), dtype=dtype, device=device))
 
 
 def _as_col(t: torch.Tensor | None) -> torch.Tensor | None:
@@ -122,10 +142,10 @@ def steer_curve_rad(
     Returns:
         The steering angle in radians, same shape as ``command``.
     """
+    curve = tuple(map(tuple, curve))
     deg = _interp_curve_deg(curve, command)
     if left_gain is not None or right_gain is not None or offset_deg is not None:
-        zero = torch.zeros((), dtype=command.dtype, device=command.device)
-        base0 = _interp_curve_deg(curve, zero)
+        base0 = _zero_command_deg(curve, command.dtype, command.device)
         g_l = torch.as_tensor(
             1.0 if left_gain is None else left_gain,
             dtype=command.dtype,

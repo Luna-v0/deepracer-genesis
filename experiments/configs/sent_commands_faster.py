@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,7 +22,7 @@ def pair(seed: int) -> tuple[MindrRun, MindrRun]:
     """Describes both ways to learn, with two remembered commands.
 
     Args:
-        seed: Training seed, 0 to 4.
+        seed: Training seed, 0 to 9.
     """
     return (
         run("correction_0.2", SPEED, seed, base=RULE, correction_size=SMALL),
@@ -29,12 +30,15 @@ def pair(seed: int) -> tuple[MindrRun, MindrRun]:
     )
 
 
-RUNS = [
-    replace(entry, arm=arm, out=OUT / entry.out.name)
-    for arm in ("F-cam-lasting-sent4", "F-cam-lasting-sent")
-    for seed in range(5)
-    for entry in pair(seed)
-]
+def runs(seeds: Iterable[int]) -> list[MindrRun]:
+    """Lists both ways to learn, with four and with two remembered commands."""
+    return [
+        replace(entry, arm=arm, out=OUT / entry.out.name)
+        for arm in ("F-cam-lasting-sent4", "F-cam-lasting-sent")
+        for seed in seeds
+        for entry in pair(seed)
+    ]
+
 
 if __name__ == "__main__":
-    run_batch(RUNS, PARALLEL)
+    run_batch(runs(range(5)), PARALLEL)
