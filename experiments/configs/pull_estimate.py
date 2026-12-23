@@ -12,6 +12,8 @@ from multiprocessing import get_context
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import torch
+
 from experiments.camera_motion_features import register
 from experiments.car_steering import CarSteering
 from experiments.delay_aware_pursuit import DelayAwarePursuit
@@ -65,12 +67,32 @@ def gyroscope(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
     ]
 
 
-def turn_rate_loop(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
+def turn_rate_loops(
+    rule: DelayAwarePursuit, sim: VectorDeepRacerEnv, speed: Callable[[], torch.Tensor]
+) -> list[Driver]:
+    """Wraps one rule in a steering loop with each of the gains to try.
+
+    Args:
+        rule: The driver, and the model of our car.
+        sim: The simulator in which they will drive.
+        speed: What the loop takes for the cars' speeds in m/s.
+    """
     sensor = Gyroscope(sim, GyroscopeErrors())
     return [
-        TurnRateLoop(rule, rule, gains, TurnMeter(sensor), WAIT)
+        TurnRateLoop(rule, rule, gains, TurnMeter(sensor), speed, WAIT)
         for gains in (LoopGains(now=0.0, lasting=0.1), LoopGains(now=0.3, lasting=0.1))
     ]
+
+
+def turn_rate_loop(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
+    assumed = torch.full((sim.num_envs,), rule.speed, device=sim.device)
+    return turn_rate_loops(rule, sim, lambda: assumed)
+
+
+def turn_rate_loop_true_speed(
+    rule: DelayAwarePursuit, sim: VectorDeepRacerEnv
+) -> list[Driver]:
+    return turn_rate_loops(rule, sim, lambda: sim.v_forward)
 
 
 def knows_pull(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
@@ -87,6 +109,7 @@ ARMS = {
     "road_movement": road_movement,
     "gyroscope": gyroscope,
     "turn_rate_loop": turn_rate_loop,
+    "turn_rate_loop_true_speed": turn_rate_loop_true_speed,
     "knows_pull": knows_pull,
     "knows_steering": knows_steering,
 }

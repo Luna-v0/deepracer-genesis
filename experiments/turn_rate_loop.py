@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from experiments.learned_correction import Driver
 
 LARGEST_LASTING = radians(10.0)  # the wheels of no random car are further off
+LEAST_SPEED = 0.3  # m/s; below it a car turns too little to measure its steering
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class TurnRateLoop:
         car: Our car's model of movement: its speed and delay.
         gains: How strongly to correct.
         turned: Measures the radians turned since the previous decision.
+        speed: Gives ``(cars,)`` speeds in m/s; the assumed one or a measured one.
         wait: Decisions before the first correction, while the car speeds up.
         wanted: ``(cars, 6)`` steering commands that the driver wanted, the newest first.
         lasting: ``(cars,)`` radians of steering that the loop always adds.
@@ -64,6 +66,7 @@ class TurnRateLoop:
     car: DelayAwarePursuit
     gains: LoopGains
     turned: Callable[[], torch.Tensor]
+    speed: Callable[[], torch.Tensor]
     wait: int
     wanted: torch.Tensor = field(default_factory=lambda: torch.zeros(1, KEPT_COMMANDS))
     lasting: torch.Tensor = field(default_factory=lambda: torch.zeros(1))
@@ -89,10 +92,10 @@ class TurnRateLoop:
 
     def angle_error(self) -> torch.Tensor:
         """Finds how many radians further left the wheels should have pointed."""
-        angles = steering_angle(self.wanted)
-        wanted_turn = self.car.motion_between(angles, -DECISION_S, 0.0)[2]
-        missing_turn = wanted_turn - self.turned()
-        return missing_turn * WHEELBASE_M / (self.car.speed * DECISION_S)
+        distance = self.speed().clamp(min=LEAST_SPEED) * DECISION_S
+        assumed_distance = self.car.speed * DECISION_S
+        planned_turn = self.car.motion_between(steering_angle(self.wanted), -DECISION_S, 0.0)[2]
+        return (planned_turn / assumed_distance - self.turned() / distance) * WHEELBASE_M
 
 
 def as_wanted(observations: TensorDict, wanted: torch.Tensor) -> TensorDict:
