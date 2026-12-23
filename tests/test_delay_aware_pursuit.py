@@ -35,7 +35,7 @@ def test_without_delay_it_is_plain_pure_pursuit() -> None:
 
 def test_commands_on_their_way_fill_exactly_the_delay() -> None:
     driver = DelayAwarePursuit(1, 1.0, speed=1.0, delay_s=0.12)
-    assert driver.times(4) == pytest.approx([0.0, 0.0, 0.05, 0.07])
+    assert driver.times(4, 0.0, 0.12) == pytest.approx([0.0, 0.0, 0.05, 0.07])
 
 
 def test_a_steady_turn_follows_its_circle() -> None:

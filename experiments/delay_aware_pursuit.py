@@ -63,8 +63,24 @@ class DelayAwarePursuit:
         Returns:
             Metres forward, metres to the left, and radians turned to the left.
         """
+        return self.motion_between(angles, 0.0, self.delay_s)
+
+    def motion_between(
+        self, angles: torch.Tensor, start: float, end: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Works out how the car moves in a time window.
+
+        Args:
+            angles: ``(cars, commands)`` steering angles in radians, the newest first.
+            start: Start of the window in seconds from now; negative is the past.
+            end: End of the window in seconds from now.
+
+        Returns:
+            Metres forward, metres to the left, and radians turned to the left.
+        """
         forward, left, turn = torch.zeros(3, len(angles), device=angles.device)
-        for angle, seconds in zip(angles.T.flip(0), self.times(angles.shape[1]), strict=True):
+        times = self.times(angles.shape[1], start, end)
+        for angle, seconds in zip(angles.T.flip(0), times, strict=True):
             distance = self.speed * seconds
             bend = distance * torch.tan(angle) / WHEELBASE_M
             forward = forward + distance * torch.cos(turn + bend / 2)
@@ -72,15 +88,17 @@ class DelayAwarePursuit:
             turn = turn + bend
         return forward, left, turn
 
-    def times(self, commands: int) -> list[float]:
-        """Lists how long the car still follows each sent command, in seconds, oldest first.
+    def times(self, commands: int, start: float, end: float) -> list[float]:
+        """Lists how long the car follows each sent command, in seconds, oldest first.
 
         Args:
-            commands: How many sent commands are known.
+            commands: How many sent commands are known; the newest is one decision old.
+            start: Start of the window in seconds from now.
+            end: End of the window in seconds from now.
         """
+        begins = [self.delay_s - age * DECISION_S for age in range(commands, 0, -1)]
         return [
-            max(0.0, min(DECISION_S, self.delay_s - (age - 1) * DECISION_S))
-            for age in range(commands, 0, -1)
+            max(0.0, min(end, begin + DECISION_S) - max(start, begin)) for begin in begins
         ]
 
 
