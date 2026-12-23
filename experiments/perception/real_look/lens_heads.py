@@ -25,6 +25,8 @@ from experiments.perception.real_look.colour_quantization import (
     preprocess_colour,
 )
 from experiments.perception.real_look.lens_corpus import DT, ROOT, policy_split
+from experiments.perception.real_look.lens_motion import MOTION, POSES, SPEED_SCALE, TURN_SCALE
+from experiments.perception.real_look.lens_paint import LOOK_ARMS, MIXED, PARTS, dress
 from experiments.perception.real_look.train import Recipe
 from experiments.perception.real_look.waypoint_geometry import (
     WAYPOINT_SCALE_M,
@@ -37,6 +39,7 @@ from experiments.perception.real_look.waypoint_real import BEND_REPORT, SIGN, re
 
 ARMS = (
     "base",
+    "base_long",  # plain look with the training length of mix_long
     "low",
     "high",
     "strip",
@@ -49,11 +52,25 @@ ARMS = (
     *COLOUR_ARMS,
     "alldr",
     "alldr_geo",
+    *LOOK_ARMS,
 )
+# Trained on part codes, scored on plain frames.
+PAINTED = ("border", "real", "mix", "real_long", "mix_long", "speed_long", "edge_long", "wide_long")
+# Also predicts speed and turn rate.
+MOTION_ARMS = ("speed_long",)
+# Corpora that an arm trains on; the others use "base" only.
+EXTRA_PARTS = {
+    "speed_long": ("base", "slow"),
+    "edge_long": ("base", "edge"),
+    "wide_long": ("base", "lens", "mount"),
+}
+TRAIN_ONLY_PARTS = ("lens", "mount")  # these have no pictures of the held-out tracks
 BATCH = 128
 STEPS = 5000
+LONG_STEPS = 15_000
 STRIP_ROWS = slice(47, 71)
 MIRROR = (1, -1) * 4 + (-1, -1)
+MIRROR_MOTION = (1, -1)
 SENSOR = {"blur": 1.25, "brightness": (0.75, 1.25), "noise": 0.025}
 MIX_GEOMETRIES = ("base", "lens", "mount")
 
@@ -61,20 +78,31 @@ MIX_GEOMETRIES = ("base", "lens", "mount")
 class Frames:
     """Read bounded stacks through memory-mapped, deduplicated RGB frames."""
 
-    def __init__(self, path: Path, arm: str, geometry: str = "base") -> None:
+    def __init__(
+        self, path: Path, arm: str, geometry: str = "base", *, motion: bool = False
+    ) -> None:
         self.name = path.name
         self.geometry = geometry
         self.lookup = np.load(path / "lookup.npy", mmap_mode="r")
         self.target = np.load(path / "target.npy", mmap_mode="r")
+        self.pose = None
+        if motion:
+            self.target = np.hstack((self.target, np.load(path / MOTION)))
+            self.pose = np.load(path / POSES)
+        source = "native.npy" if arm in ("high", "strip") else "low.npy"
         self.rgb = np.load(
-            path / ("native.npy" if arm in ("high", "strip") else "low.npy"),
-            mmap_mode="r",
+            path / (PARTS if arm in PAINTED else source), mmap_mode="r"
+        )
+        self.plain = (
+            np.load(path / "low.npy", mmap_mode="r") if arm in MIXED else None
         )
         self.strip = arm == "strip"
         self.low = np.load(path / "low.npy", mmap_mode="r") if self.strip else None
 
     def batch(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         ids = self.lookup[rows]
+        if self.plain is not None:
+            return np.concatenate((self.plain[ids], self.rgb[ids]), -1), None
         if self.low is None:
             return self.rgb[ids], None
         start, stop = STRIP_ROWS.start * 2, STRIP_ROWS.stop * 2
@@ -163,6 +191,7 @@ def _input(
     flip: Tensor | None = None,
     *,
     training: bool = False,
+    pose: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     images = torch.as_tensor(rgb, device=device).movedim(-1, 2).float() / 255
     strip = None
@@ -173,13 +202,22 @@ def _input(
         images = torch.where(mask, images.flip(-1), images)
         if strip is not None:
             strip = torch.where(mask, strip.flip(-1), strip)
+        if pose is not None:  # the mirrored car drives the mirrored path
+            mirrored = pose * pose.new_tensor((1, -1, -1, 1))
+            pose = torch.where(flip[:, None, None], mirrored, pose)
+    if training and arm in LOOK_ARMS:
+        if arm in PAINTED:  # undo the colour scale: these channels are part codes
+            codes = (images[:, :, -2:] * 255).round()
+            images = torch.cat((images[:, :, :-2], codes), 2)
+        images = dress(images, arm, pose).contiguous(memory_format=torch.channels_last)
+        return images, None
     images = preprocess_colour(images, arm)
     images, parts = appearance(images, arm) if training else (images, None)
     return pack(images, strip).contiguous(memory_format=torch.channels_last), parts
 
 
 def _corpus(
-    arm: str, geometry: str, group: str, tracks: Sequence[str]
+    arm: str, geometry: str, group: str, tracks: Sequence[str], *, motion: bool = False
 ) -> dict[str, Frames]:
     paths = {
         track: completed(ROOT, corpus_name(geometry, group, track), "corpus.json")
@@ -189,7 +227,7 @@ def _corpus(
     if missing:
         raise FileNotFoundError(f"Incomplete {geometry}/{group} corpus: {missing}")
     return {
-        track: Frames(path, arm, geometry)
+        track: Frames(path, arm, geometry, motion=motion)
         for track, path in paths.items()
         if path is not None
     }
@@ -203,7 +241,19 @@ def _data(arm: str, group: str) -> dict[str, Frames]:
             for geometry in MIX_GEOMETRIES
             for track, data in _corpus(arm, geometry, group, tracks).items()
         }
+    if arm in EXTRA_PARTS:
+        motion = arm in MOTION_ARMS
+        look = arm if group == "train" else "base"
+        skipped = () if group == "train" else TRAIN_ONLY_PARTS
+        return {
+            f"{part}/{track}": data
+            for part in EXTRA_PARTS[arm]
+            if part not in skipped
+            for track, data in _corpus(look, part, group, tracks, motion=motion).items()
+        }
     geometry = arm if group == "train" and arm in ("lens", "mount") else "base"
+    if group != "train" and arm in PAINTED:
+        arm = "base"
     return _corpus(arm, geometry, group, tracks)
 
 
@@ -229,9 +279,9 @@ def mixed_picks(
 
 def _batch(
     data: Sequence[Frames], picks: np.ndarray, ends: np.ndarray, arm: str
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None]:
     tracks = np.searchsorted(ends, picks, side="right")
-    frames, details, targets = [], [], []
+    frames, details, targets, poses = [], [], [], []
     for track in np.unique(tracks):
         selected = data[track]
         rows = picks[tracks == track] - (ends[track - 1] if track > 0 else 0)
@@ -240,10 +290,13 @@ def _batch(
         targets.append(selected.target[rows])
         if strip is not None:
             details.append(strip)
+        if selected.pose is not None:
+            poses.append(selected.pose[rows])
     return (
         np.concatenate(frames),
         np.concatenate(details) if arm == "strip" else None,
         np.concatenate(targets),
+        np.concatenate(poses) if poses else None,
     )
 
 
@@ -276,7 +329,8 @@ def train(
     in_channels = 60 if arm == "strip" else 12
     input_hw = (240, 320) if arm == "high" else (120, 160)
     network = PartMapCNN if arm == "partmap" else PerceptionCNN
-    model = network(in_channels=in_channels, input_hw=input_hw, n_targets=10).to(
+    outputs = data[0].target.shape[1]
+    model = network(in_channels=in_channels, input_hw=input_hw, n_targets=outputs).to(
         device=device, memory_format=torch.channels_last
     )
     recipe = Recipe()
@@ -289,7 +343,7 @@ def train(
     schedule = CosineAnnealingLR(optimizer, T_max=steps)
     torch.manual_seed(seed + 456)
     flips = torch.Generator(device=device).manual_seed(seed + 789)
-    signs = torch.tensor(MIRROR, device=device)
+    signs = torch.tensor((*MIRROR, *MIRROR_MOTION)[:outputs], device=device)
     start = perf_counter()
     for i in range(steps):
         picks = (
@@ -297,9 +351,10 @@ def train(
             if bounds is not None
             else order.integers(int(ends[-1]), size=batch_size)
         )
-        rgb, strip, values = _batch(data, picks, ends, arm)
+        rgb, strip, values, path = _batch(data, picks, ends, arm)
+        pose = None if path is None else torch.as_tensor(path, device=device)
         flip = torch.rand(batch_size, device=device, generator=flips) < 0.5
-        image, parts = _input(rgb, strip, device, arm, flip, training=True)
+        image, parts = _input(rgb, strip, device, arm, flip, training=True, pose=pose)
         target = torch.as_tensor(values, device=device)
         target = torch.where(flip[:, None], target * signs, target)
         optimizer.zero_grad(set_to_none=True)
@@ -350,7 +405,12 @@ def evaluate(
         scores[name]["lateral_mae_half_widths"] = float(
             abs(values[:, 8] - truth[:, 8]).mean()
         )
-        np.savez(out / f"predictions-{name}.npz", prediction=values, target=truth)
+        if truth.shape[1] > 10:
+            gap = abs(values[:, 10:] - truth[:, 10:]).mean(0)
+            scores[name]["speed_mae_mps"] = float(gap[0] * SPEED_SCALE)
+            scores[name]["turn_mae_radps"] = float(gap[1] * TURN_SCALE)
+        label = name.replace("/", "-")
+        np.savez(out / f"predictions-{label}.npz", prediction=values, target=truth)
     return scores
 
 
@@ -428,6 +488,13 @@ def real_bends(model: PerceptionCNN, arm: str, device: str) -> dict:
     }
 
 
+def _macro(scores: dict[str, dict]) -> dict[str, float]:
+    """Averages every metric over the tracks that have it."""
+    names = {key for row in scores.values() for key in row}
+    found = {key: [row[key] for row in scores.values() if row.get(key) is not None] for key in names}
+    return {key: float(np.mean(values)) for key, values in found.items() if values}
+
+
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("arm", choices=ARMS)
@@ -439,9 +506,15 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     if args.smoke:
         device, steps, batch = "cpu", 2, 4
-        data, held = ({path.name: Frames(path, args.arm)} for path in args.smoke)
+        data, held = (
+            {path.name: Frames(path, look, motion=args.arm in MOTION_ARMS)}
+            for path, look in zip(
+                args.smoke, (args.arm, "base" if args.arm in PAINTED else args.arm), strict=True
+            )
+        )
     else:
-        device, steps, batch = "cuda", STEPS, BATCH
+        steps = LONG_STEPS if args.arm.endswith("_long") else STEPS
+        device, batch = "cuda", BATCH
         data, held = (_data(args.arm, group) for group in ("train", "held-out"))
     model = train(list(data.values()), args.arm, args.seed, device, steps, batch)
     if isinstance(model, PartMapCNN):
@@ -470,13 +543,8 @@ def main() -> None:
             input_transform=args.arm if args.arm in COLOUR_ARMS else None,
         )
     scores = evaluate(model, held, device, args.out, arm=args.arm)
-    macro = {
-        key: float(
-            np.mean([row[key] for row in scores.values() if row[key] is not None])
-        )
-        for key in next(iter(scores.values()))
-        if any(row[key] is not None for row in scores.values())
-    }
+    macro = _macro(scores)
+    parts = sorted({name.split("/")[0] for name in scores if "/" in name})
     report = {
         "arm": args.arm,
         "seed": args.seed,
@@ -484,11 +552,16 @@ def main() -> None:
         "batch": batch,
         "held_out": scores,
         "macro": macro,
+        "macro_by_part": {
+            part: _macro({k: v for k, v in scores.items() if k.startswith(part)})
+            for part in parts
+        },
         "train_tracks": list(data),
         "target_order": [
             f"waypoint_{i}_{xy}/2m" for i in range(1, 5) for xy in ("forward", "left")
         ]
-        + ["lateral/half_width", "heading_error/pi"],
+        + ["lateral/half_width", "heading_error/pi"]
+        + (["speed/2mps", "turn/3radps"] if args.arm in MOTION_ARMS else []),
         "wall_s": perf_counter() - started,
     }
     if not args.smoke:
@@ -501,7 +574,7 @@ def main() -> None:
     if args.arm == "alldr_geo":
         report["train_geometries"] = MIX_GEOMETRIES
     write_record(args.out / "metrics.json", report)
-    print(macro, flush=True)
+    print(report["macro_by_part"] or macro, flush=True)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,12 @@ from experiments.perception.real_look.lens_corpus import (
 STATUS = Path("logs/s3/heartbeat.json")
 S4Q_STATUS = STATUS.with_name("s4q-heartbeat.json")
 S4ALL_STATUS = STATUS.with_name("s4all-heartbeat.json")
+S4LOOK_STATUS = STATUS.with_name("s4look-heartbeat.json")
+S4MIX_STATUS = STATUS.with_name("s4mix-heartbeat.json")
+S4LONG_STATUS = STATUS.with_name("s4long-heartbeat.json")
+S4SPEED_STATUS = STATUS.with_name("s4speed-heartbeat.json")
+S4EDGE_STATUS = STATUS.with_name("s4edge-heartbeat.json")
+S4WIDE_STATUS = STATUS.with_name("s4wide-heartbeat.json")
 SEEDS = (0, 1, 2)
 COLLECT = "experiments.perception.real_look.lens_corpus"
 TRAIN = "experiments.perception.real_look.lens_heads"
@@ -110,6 +116,18 @@ def jobs(stages: Sequence[str]) -> list[Job]:
         queue.extend(_training("s4q", COLOUR_ARMS))
     if "s4all" in stages:
         queue.extend(_training("s4all", ("alldr", "alldr_geo")))
+    if "s4look" in stages:
+        queue.extend(_training("s4look", ("jitter", "border", "real")))
+    if "s4mix" in stages:
+        queue.extend(_training("s4mix", ("mix", "real_long", "mix_long")))
+    if "s4long" in stages:
+        queue.extend(_training("s4long", ("base_long",)))
+    if "s4speed" in stages:
+        queue.extend(_training("s4speed", ("speed_long",)))
+    if "s4edge" in stages:
+        queue.extend(_training("s4edge", ("edge_long",)))
+    if "s4wide" in stages:
+        queue.extend(_training("s4wide", ("wide_long",)))
     return queue
 
 
@@ -353,7 +371,7 @@ def run_campaign(
 def main() -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(
-        "stages", nargs="+", choices=("s1", "s3", "s3b", "s4", "s4q", "s4all")
+        "stages", nargs="+", choices=("s1", "s3", "s3b", "s4", "s4q", "s4all", "s4look", "s4mix", "s4long", "s4speed", "s4edge", "s4wide")
     )
     stages = parser.parse_args().stages
     if "s4q" in stages and stages != ["s4q"]:
@@ -375,7 +393,7 @@ def main() -> int:
         parser.exit(1, f"Start with experiments/campaign/run_s3.sh: {error}\n")
     signal(SIGINT, _interrupt)
     signal(SIGTERM, _interrupt)
-    status = {"s4q": S4Q_STATUS, "s4all": S4ALL_STATUS}.get(stages[0], STATUS)
+    status = {"s4q": S4Q_STATUS, "s4all": S4ALL_STATUS, "s4look": S4LOOK_STATUS, "s4mix": S4MIX_STATUS, "s4long": S4LONG_STATUS, "s4speed": S4SPEED_STATUS, "s4edge": S4EDGE_STATUS, "s4wide": S4WIDE_STATUS}.get(stages[0], STATUS)
     return run_campaign(jobs(stages), ROOT, RAW_ROOT, status, 9)
 
 

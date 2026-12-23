@@ -16,7 +16,7 @@ from deepracer_genesis.perception.model import load_checkpoint, save_checkpoint
 from experiments.campaign import s3_queue
 from experiments.campaign.jobs import read_record, write_record
 from experiments.campaign.s3_queue import Job, completed, jobs, run_job
-from experiments.perception.real_look import lens_corpus
+from experiments.perception.real_look import lens_corpus, lens_heads, lens_motion
 from experiments.perception.real_look.lens_corpus import (
     mesh_hash,
     policy_split,
@@ -216,3 +216,101 @@ def test_raw_path_accepts_the_relative_root_used_at_launch(tmp_path, monkeypatch
     root = Path("runs/s3")
     assert run_job(job, root, Path("heartbeat.json"), None, raw_root=tmp_path / "raw") != 0
     assert (root / "s1" / "heartbeat.json").is_file()
+
+
+def test_painted_arm_trains_on_part_codes(tmp_path: Path) -> None:
+    from experiments.perception.real_look.lens_paint import dress, split_track
+
+    folder = tmp_path / "track" / "attempt-x"
+    folder.mkdir(parents=True)
+    frame = np.full((120, 160, 3), 255, np.uint8)
+    frame[:33] = 0
+    frame[33:, 40:120] = (98, 101, 117)
+    np.save(folder / "low.npy", frame[None])
+    assert split_track(folder) == "track"
+    parts = np.load(folder / "parts.npy")
+    assert parts.shape == (1, 120, 160, 2)
+    assert parts[0, 0, 0, 0] == 0 and parts[0, 100, 80, 0] == 1
+    # Outside codes grow with the floor distance from the road edge.
+    assert 3 <= parts[0, 110, 39, 0] < parts[0, 110, 5, 0]
+    stack = torch.from_numpy(parts).movedim(-1, 1).float()[None].expand(2, 4, -1, -1, -1)
+    for arm in ("border", "real"):
+        torch.manual_seed(0)
+        image = dress(stack, arm)
+        assert image.shape == (2, 12, 120, 160)
+        assert image.min() >= 0 and image.max() <= 1
+
+
+def test_mixed_arm_keeps_half_of_the_stacks_plain(monkeypatch) -> None:
+    from experiments.perception.real_look import lens_paint
+
+    monkeypatch.setattr(lens_paint, "through_camera", lambda image: image)
+    plain = torch.rand(64, 4, 3, 120, 160)
+    codes = torch.ones(64, 4, 2, 120, 160)
+    torch.manual_seed(0)
+    image = lens_paint.dress(torch.cat((plain, codes), 2), "mix")
+    kept = (image == plain.movedim(2, -1)).flatten(1).all(1)
+    assert 16 < int(kept.sum()) < 48
+
+
+def test_long_plain_arm_reads_plain_frames_and_has_its_own_stage() -> None:
+    names = [job.name for job in s3_queue.jobs(["s4long"])]
+    assert names == [f"s4long/base_long/s{seed}" for seed in range(3)]
+    assert "base_long" in lens_heads.ARMS
+    assert "base_long" not in lens_heads.PAINTED
+
+
+def test_relative_poses_put_the_newest_picture_at_the_origin() -> None:
+    # Driving along world +y at 1 m/s while turning left by 0.1 rad per picture.
+    pose = np.zeros((1, 4, 4))
+    pose[0, :, 1] = np.arange(4) * 0.07
+    pose[0, :, 2] = np.pi / 2 + np.arange(4) * 0.1 - 0.3
+    relative = lens_motion.relative_poses(pose)
+    np.testing.assert_allclose(relative[0, :, 0], [-0.21, -0.14, -0.07, 0], atol=1e-9)
+    np.testing.assert_allclose(relative[0, :, 1], 0, atol=1e-9)
+    np.testing.assert_allclose(relative[0, :, 2], [-0.3, -0.2, -0.1, 0], atol=1e-9)
+
+
+def test_slow_picks_spread_speeds_evenly_and_never_repeat() -> None:
+    rng = np.random.default_rng(0)
+    speed = rng.uniform(0, 4, 5000) ** 1.5 / 2  # some speeds are much more common
+    picks = lens_motion.slow_picks(np.arange(5000), speed, 240, seed=1)
+    counts = np.histogram(speed[picks], np.linspace(0, lens_motion.SLOW_LIMIT, 13))[0]
+    assert len(set(picks)) == len(picks) == 240
+    assert (counts == 20).all()
+
+
+def test_mirrored_stacks_get_the_mirrored_path(monkeypatch) -> None:
+    seen = {}
+    monkeypatch.setattr(
+        lens_heads, "dress", lambda images, arm, pose: seen.update(pose=pose) or images[:, :, 0]
+    )
+    rgb = np.zeros((2, 4, 6, 8, 5), np.uint8)
+    pose = torch.tensor([1.0, 2.0, 3.0, 0.0]).expand(2, 4, 4)
+    flip = torch.tensor([False, True])
+    lens_heads._input(rgb, None, "cpu", "speed_long", flip, training=True, pose=pose)
+    assert seen["pose"][0, 0].tolist() == [1, 2, 3, 0]
+    assert seen["pose"][1, 0].tolist() == [1, -2, -3, 0]
+
+
+def test_edge_picks_come_from_the_outside_of_bends_only() -> None:
+    target = np.zeros((4, 10))
+    target[:, 7] = [0.6, 0.6, -0.6, 0.1]  # waypoint at 2 m: left, left, right, straight
+    target[:, 8] = [-0.95, 0.95, 0.95, 0.95]  # the car stands right, left, left, left
+    np.testing.assert_allclose(lens_motion.outside_of_bend(target), [0.95, -0.95, 0.95, 0])
+
+
+def test_edge_picks_spread_evenly_and_never_repeat() -> None:
+    outside = np.random.default_rng(0).uniform(-1.4, 1.4, 5000)
+    picks = lens_motion.edge_picks(np.arange(5000), outside, 200, seed=1)
+    counts = np.histogram(outside[picks], lens_motion.EDGE_STEPS)[0]
+    assert len(set(picks)) == len(picks) == 200
+    assert (counts == 50).all()
+
+
+def test_wide_arm_is_scored_without_the_train_only_corpora(monkeypatch) -> None:
+    monkeypatch.setattr(lens_heads, "_corpus", lambda *args, **kwargs: {"track": args[1]})
+    train = lens_heads._data("wide_long", "train")
+    held_out = lens_heads._data("wide_long", "held-out")
+    assert list(train) == ["base/track", "lens/track", "mount/track"]
+    assert list(held_out) == ["base/track"]
