@@ -18,23 +18,37 @@ from experiments.configs.camera_chain_random_car import PARALLEL
 from experiments.configs.camera_chain_random_car import network
 from experiments.configs.retrain_sent_commands import RULE
 from experiments.configs.retrain_sent_commands import SMALL
+from experiments.configs.sent_commands_faster import RULE as FAST_RULE
+from experiments.configs.sent_commands_faster import SPEED as FAST
 
 # Same cars, starts and cameras as logs/chain/fixes.
 OUT = Path("logs/chain/sent_commands")
 MIXED, WIDE = "s4mix/mix_long", "s4wide/wide_long"  # WIDE also saw other lenses and mounts
 TWO, FOUR = "F-cam-lasting-sent", "F-cam-lasting-sent4"  # remembered commands
-FOLDER = {TWO: "logs/mindr37", FOUR: "logs/mindr38"}
+RULES = RULE | {FAST: FAST_RULE}
+
+
+def folder(arm: str, speed: float) -> str:
+    """Finds the experiment that trained these policies.
+
+    Args:
+        arm: ``TWO`` or ``FOUR``.
+        speed: Speed cap in m/s, a key of ``RULES``.
+    """
+    if speed == FAST:
+        return "logs/mindr39"
+    return "logs/mindr37" if arm == TWO else "logs/mindr38"
 
 
 def rule(speed: float) -> list[Condition]:
     """Lists pure pursuit with every finished network.
 
     Args:
-        speed: Speed cap in m/s, a key of ``RULE``.
+        speed: Speed cap in m/s, a key of ``RULES``.
     """
     cameras = [(f"mixed_p{seed}", network(MIXED, seed)) for seed in range(NETWORK_SEEDS)]
     cameras.append(("wide_p0", network(WIDE, 0)))
-    return [Condition(f"rule-{name}", RULE[speed], NETWORK, camera) for name, camera in cameras]
+    return [Condition(f"rule-{name}", RULES[speed], NETWORK, camera) for name, camera in cameras]
 
 
 def correction(arm: str, speed: float, seed: int) -> Condition:
@@ -42,17 +56,17 @@ def correction(arm: str, speed: float, seed: int) -> Condition:
 
     Args:
         arm: ``TWO`` or ``FOUR``.
-        speed: Speed cap in m/s, a key of ``RULE``.
+        speed: Speed cap in m/s, a key of ``RULES``.
         seed: Training seed, 0 to 4.
     """
-    policy = Path(f"{FOLDER[arm]}/correction_0.2/{arm}_{CAR}_{speed}_s{seed}/model.pt")
+    policy = Path(f"{folder(arm, speed)}/correction_0.2/{arm}_{CAR}_{speed}_s{seed}/model.pt")
     camera = network(MIXED, seed % NETWORK_SEEDS)
-    return Condition(f"correction_p{seed}", policy, NETWORK, camera, RULE[speed], SMALL)
+    return Condition(f"correction_p{seed}", policy, NETWORK, camera, RULES[speed], SMALL)
 
 
 def whole(arm: str, speed: float, seed: int) -> Condition:
     """Describes the policy that learned the whole command; same arguments as ``correction``."""
-    policy = Path(f"{FOLDER[arm]}/whole_less_exploration/{arm}_{CAR}_{speed}_s{seed}/model.pt")
+    policy = Path(f"{folder(arm, speed)}/whole_less_exploration/{arm}_{CAR}_{speed}_s{seed}/model.pt")
     return Condition(f"whole_p{seed}", policy, NETWORK, network(MIXED, seed % NETWORK_SEEDS))
 
 
@@ -66,7 +80,7 @@ def tests(
 
     Args:
         arm: ``TWO`` or ``FOUR``.
-        speed: Speed cap in m/s, a key of ``RULE``.
+        speed: Speed cap in m/s, a key of ``RULES``.
         kinds: What was learned: ``correction``, ``whole`` or both.
         others: More drivers for the same cars.
     """

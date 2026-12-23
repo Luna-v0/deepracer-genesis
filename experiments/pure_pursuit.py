@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from tensordict import TensorDict
 
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
+    from experiments.learned_correction import Driver
 
 WHEELBASE_M = 0.1634
 FULL_SPEED = 1.0  # speed action; the simulator limits it to the speed cap
@@ -59,9 +60,23 @@ class PurePursuit:
         first_x = state.shape[1] - ROAD_COLUMNS
         x = state[:, first_x + self.waypoint] * POINT_SCALE_M
         y = state[:, first_x + POINTS + self.waypoint] * POINT_SCALE_M
-        angle = self.gain * torch.atan(2 * WHEELBASE_M * y / (x**2 + y**2))
-        steer = steering_command(angle.rad2deg())
-        return torch.stack((steer, torch.full_like(steer, FULL_SPEED)), dim=1)
+        return pursuit_command(x, y, self.gain)
+
+
+def pursuit_command(x: torch.Tensor, y: torch.Tensor, gain: float) -> torch.Tensor:
+    """Steers along the circle through one point, at full allowed speed.
+
+    Args:
+        x: Metres from the car to the point, forward.
+        y: Metres from the car to the point, to the left.
+        gain: Factor on the steering angle; 1 is plain pure pursuit.
+
+    Returns:
+        ``(cars, 2)`` steering and speed commands.
+    """
+    angle = gain * torch.atan(2 * WHEELBASE_M * y / (x**2 + y**2))
+    steer = steering_command(angle.rad2deg())
+    return torch.stack((steer, torch.full_like(steer, FULL_SPEED)), dim=1)
 
 
 def steering_command(angle_deg: torch.Tensor) -> torch.Tensor:
@@ -102,7 +117,7 @@ def build_test(arm: str, plant: str, speed: float, group: str) -> VectorDeepRace
 
 
 @torch.inference_mode()
-def score(sim: VectorDeepRacerEnv, drivers: Sequence[PurePursuit]) -> list[float]:
+def score(sim: VectorDeepRacerEnv, drivers: Sequence[Driver]) -> list[float]:
     """Drives one first lap per car with every driver, always from the same starts.
 
     Args:
@@ -122,7 +137,7 @@ def score(sim: VectorDeepRacerEnv, drivers: Sequence[PurePursuit]) -> list[float
     return shares
 
 
-def run_case(case: Case, drivers: Sequence[PurePursuit], out: Path) -> str:
+def run_case(case: Case, drivers: Sequence[Driver], out: Path) -> str:
     """Picks the best driver on the training tracks and scores it on the unseen ones.
 
     Args:
@@ -144,7 +159,7 @@ def run_case(case: Case, drivers: Sequence[PurePursuit], out: Path) -> str:
 
 
 def tune_and_test(
-    cases: Sequence[Case], drivers: Sequence[PurePursuit], out: Path, parallel: int
+    cases: Sequence[Case], drivers: Sequence[Driver], out: Path, parallel: int
 ) -> None:
     """Runs every case in its own process and prints one line for each.
 
