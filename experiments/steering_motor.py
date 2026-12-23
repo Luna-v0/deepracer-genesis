@@ -31,7 +31,7 @@ def motor_factors(cars: int, slowest: float, fastest: float, seed: int) -> torch
         ``(cars, 2)`` factors, equal for both front wheels.
     """
     random = torch.Generator().manual_seed(seed)
-    share = torch.rand(cars, 1, generator=random)
+    share = torch.rand(cars, 1, generator=random, device="cpu")
     return torch.exp(log(slowest) + share * (log(fastest) - log(slowest))).expand(-1, WHEELS)
 
 

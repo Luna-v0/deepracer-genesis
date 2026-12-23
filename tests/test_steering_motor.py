@@ -58,6 +58,13 @@ def test_same_seed_draws_the_same_motors() -> None:
     assert not torch.equal(motor_factors(9, 1.0, 10.0, seed=1), motor_factors(9, 1.0, 10.0, seed=2))
 
 
+def test_drawing_works_when_new_numbers_go_to_another_device() -> None:
+    expected = motor_factors(9, 1.0, 10.0, seed=1)
+    with torch.device("meta"):  # stands in for the GPU, which Genesis makes the default
+        drawn = motor_factors(9, 1.0, 10.0, seed=1)
+    assert torch.equal(drawn, expected)
+
+
 def test_each_car_gets_its_own_motor() -> None:
     sim = FakeSim()
     give_steering_motors(sim, torch.tensor([[1.0, 1.0], [2.0, 2.0], [10.0, 10.0]]))
