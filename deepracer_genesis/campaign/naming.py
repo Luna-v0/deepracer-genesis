@@ -1,55 +1,53 @@
-"""Study names: `<campaign>.search.<pipeline>.r<round>` (pure)."""
+"""Names of the Optuna studies that a campaign creates in the shared database."""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
+from re import compile as compile_pattern
 
-_NAME = re.compile(r"[A-Za-z0-9_-]+")
-
-
-def check_name(name: str) -> str:
-    """Return `name` if it can be part of a study name.
-
-    Raises:
-        ValueError: If it is empty or holds anything but letters, digits, _ and -.
-    """
-    if not _NAME.fullmatch(name):
-        raise ValueError(f"{name!r}: use only letters, digits, '_' and '-'")
-    return name
+_ALLOWED_PART = compile_pattern(r"[A-Za-z0-9_-]+")
+_SEARCH_STUDY = compile_pattern(
+    r"(?P<campaign>[A-Za-z0-9_-]+)\.search\.(?P<method>[A-Za-z0-9_-]+)\.r(?P<round>\d+)"
+)
 
 
 @dataclass(frozen=True, order=True)
-class StudyKey:
-    """Which campaign, pipeline and round a search study belongs to."""
+class SearchStudy:
+    """One hyperparameter search: one method, tuned in one round of the folds.
 
-    campaign: str
-    pipeline: str
-    round: int
-
-    def __str__(self) -> str:
-        return f"{self.campaign}.search.{self.pipeline}.r{self.round}"
-
-
-def study_name(campaign: str, pipeline: str, round_: int) -> str:
-    """The study name of one pipeline in one round.
-
-    Raises:
-        ValueError: If a part is not a valid name or the round is negative.
+    Attributes:
+        campaign_name: The campaign's `name`, for example "thesis_jan".
+        method_name: The compared way to build a driver, for example "end_to_end".
+        round_index: The round; the fold with this number stays unseen in the search.
     """
-    if round_ < 0:
-        raise ValueError(f"round must be >= 0, got {round_}")
-    return str(StudyKey(check_name(campaign), check_name(pipeline), round_))
 
+    campaign_name: str
+    method_name: str
+    round_index: int
 
-def parse_study_name(name: str) -> StudyKey | None:
-    """The key of a search study name, or None if `name` is not one."""
-    match = re.fullmatch(r"([A-Za-z0-9_-]+)\.search\.([A-Za-z0-9_-]+)\.r(\d+)", name)
-    if match is None:
-        return None
-    return StudyKey(match[1], match[2], int(match[3]))
+    def __post_init__(self) -> None:
+        for part in (self.campaign_name, self.method_name):
+            if not _ALLOWED_PART.fullmatch(part):
+                raise ValueError(f"{part!r}: use only letters, digits, '_' and '-'")
+        if self.round_index < 0:
+            raise ValueError(f"round_index must be >= 0, got {self.round_index}")
 
+    @property
+    def database_name(self) -> str:
+        """The name Optuna stores, for example "thesis_jan.search.end_to_end.r0"."""
+        return f"{self.campaign_name}.search.{self.method_name}.r{self.round_index}"
 
-def search_prefix(campaign: str) -> str:
-    """The prefix shared by every search study of a campaign."""
-    return f"{check_name(campaign)}.search."
+    @classmethod
+    def from_database_name(cls, database_name: str) -> SearchStudy | None:
+        """Reads a study back from the name Optuna stores.
+
+        Args:
+            database_name: Any study name found in the database.
+
+        Returns:
+            The study, or None if the name was not made by a campaign.
+        """
+        match = _SEARCH_STUDY.fullmatch(database_name)
+        if match is None:
+            return None
+        return cls(match["campaign"], match["method"], int(match["round"]))

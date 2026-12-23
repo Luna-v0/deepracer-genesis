@@ -1,4 +1,3 @@
-"""Distributed hyperparameter campaigns: nested folds, Optuna on Postgres, one command.
-
-Optional: needs the `hpo` extra. Nothing else in deepracer_genesis imports this package.
+"""Distributed hyperparameter search with nested folds and Optuna on Postgres.
+The worker needs the optional hpo extra.
 """

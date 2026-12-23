@@ -4,22 +4,30 @@ FAKE_CELL_MODE: ok, abort, hang, raise or restarts. FAKE_CELL_SECONDS: the sleep
 """
 
 import os
-import time
+from pathlib import Path
+from time import sleep
 
-from deepracer_genesis.campaign.definition import Campaign
-from deepracer_genesis.campaign.definition import Pipeline
+from deepracer_genesis.campaign.definition import Campaign, Method
 from deepracer_genesis.campaign.plan import Cell
 from deepracer_genesis.experiment.records import EvalRecord
 
 
 def run_cell(cell: Cell) -> EvalRecord:
-    """Score = hp x on every scoring track, after an optional sleep or crash."""
+    """Score hp x on every scoring track.
+
+    Args:
+        cell: Training and scoring settings for this fake run.
+
+    Returns:
+        An evaluation record with a score for each track.
+    """
+    print(f"running cell pid={os.getpid()}", flush=True)
     mode = os.environ.get("FAKE_CELL_MODE", "ok")
-    time.sleep(float(os.environ.get("FAKE_CELL_SECONDS", "0")))
+    sleep(float(os.environ.get("FAKE_CELL_SECONDS", "0")))
     if mode == "abort":
         os.abort()  # what a CUDA out-of-memory abort looks like from outside
     if mode == "hang":
-        time.sleep(3600)
+        sleep(3600)
     if mode == "raise":
         raise RuntimeError("deliberate failure")
     rule = "all_finished" if mode == "restarts" else "first_per_env"
@@ -38,8 +46,8 @@ def run_cell(cell: Cell) -> EvalRecord:
 
 CAMPAIGN = Campaign(
     name="fake",
-    pipelines={
-        "sleepy": Pipeline(
+    methods={
+        "sleepy": Method(
             run_cell=run_cell,
             space={"x": {"type": "float", "low": 0.0, "high": 1.0}},
             baseline={"x": 0.5},
@@ -54,4 +62,11 @@ CAMPAIGN = Campaign(
     pruner_startup_trials=100,
     heartbeat_interval_s=1,
     grace_period_s=4,
+    allow_dirty=True,
 )
+
+
+if __name__ == "__main__":
+    from deepracer_genesis.campaign.worker import run_worker
+
+    run_worker(CAMPAIGN, config_file=Path(__file__))

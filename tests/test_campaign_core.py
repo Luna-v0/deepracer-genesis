@@ -1,5 +1,6 @@
 """The pure core: fold plan, naming, score, study choice, code check."""
 
+from dataclasses import fields
 from dataclasses import replace
 from itertools import chain
 from pathlib import Path
@@ -7,12 +8,10 @@ from pathlib import Path
 import pytest
 
 from deepracer_genesis.campaign.definition import Campaign
-from deepracer_genesis.campaign.definition import Pipeline
-from deepracer_genesis.campaign.naming import parse_study_name
-from deepracer_genesis.campaign.naming import study_name
+from deepracer_genesis.campaign.definition import Method
+from deepracer_genesis.campaign.naming import SearchStudy
 from deepracer_genesis.campaign.plan import Cell
 from deepracer_genesis.campaign.plan import FoldPlan
-from deepracer_genesis.campaign.plan import search_cells
 from deepracer_genesis.campaign.scoring import hpo_score
 from deepracer_genesis.campaign.scoring import track_score
 from deepracer_genesis.campaign.selection import StudyLoad
@@ -24,17 +23,10 @@ from deepracer_genesis.campaign.version import refusals
 TRACKS = tuple(f"track{i}" for i in range(12))
 
 
-def _cells(plan, round_, inner=4, seeds=(0, 1)):
-    return search_cells(
-        plan,
-        round_,
-        inner_folds=inner,
-        seeds=seeds,
-        pipeline="p",
-        hp={"lr": 1e-3},
-        steps=10,
-        root=Path("/tmp/x"),
-    )
+def _cells(plan, round_index, inner=4, seeds=(0, 1)):
+    campaign = _campaign(fold_seed=plan.seed, inner_folds=inner, search_seeds=seeds)
+    study = SearchStudy(campaign.name, "state", round_index)
+    return campaign.cells(study, {"lr": 1e-3}, Path("/tmp/x"))
 
 
 # --- fold plan --------------------------------------------------------------
@@ -47,11 +39,11 @@ def test_every_track_is_in_exactly_one_fold():
     assert len(plan.folds) == 5
 
 
-@pytest.mark.parametrize("round_", range(5))
-def test_no_search_cell_ever_sees_the_test_fold(round_):
+@pytest.mark.parametrize("round_index", range(5))
+def test_no_search_cell_ever_sees_the_test_fold(round_index):
     plan = FoldPlan(TRACKS)
-    hidden = set(plan.test_fold(round_))
-    for cell in _cells(plan, round_):
+    hidden = set(plan.test_fold(round_index))
+    for cell in _cells(plan, round_index):
         assert not hidden & set(cell.train_tracks)
         assert not hidden & set(cell.score_tracks)
         assert not set(cell.train_tracks) & set(cell.score_tracks)
@@ -60,8 +52,8 @@ def test_no_search_cell_ever_sees_the_test_fold(round_):
 
 
 def test_cell_has_no_field_that_could_carry_the_test_fold():
-    assert set(Cell.__dataclass_fields__) == {
-        "pipeline",
+    assert {field.name for field in fields(Cell)} == {
+        "method_name",
         "hp",
         "seed",
         "steps",
@@ -99,11 +91,9 @@ def test_reserved_tracks_are_refused(reserved):
         FoldPlan((*TRACKS[:9], reserved))
 
 
-def test_cell_refuses_overlap_and_round_trips_json():
+def test_cell_refuses_overlap():
     with pytest.raises(ValueError, match="scoring tracks"):
         Cell("p", {}, 0, 1, ("a", "b"), ("b",), Path("/r"))
-    cell = Cell("p", {"lr": 0.1}, 2, 5, ("a",), ("b",), Path("/r"))
-    assert Cell.from_json(cell.to_json()) == cell
 
 
 # --- campaign definition ----------------------------------------------------
@@ -112,13 +102,18 @@ def test_cell_refuses_overlap_and_round_trips_json():
 def _campaign(**changes):
     fields = {
         "name": "c0",
-        "pipelines": {"state": Pipeline(lambda cell: None, {"x": (1, 2)})},
+        "methods": {"state": Method(lambda cell: None, {"x": (1, 2)})},
         "tracks": TRACKS,
         "trials_per_study": 3,
         "search_steps": 10,
         "trial_timeout_s": 60,
     }
     return Campaign(**{**fields, **changes})
+
+
+def test_campaign_validates_worker_settings():
+    assert _campaign().runs_root == Path("runs/campaigns")
+    assert _campaign().allow_dirty is False
 
 
 def test_campaign_validates_names_rounds_and_heartbeat():
@@ -130,22 +125,22 @@ def test_campaign_validates_names_rounds_and_heartbeat():
     with pytest.raises(ValueError, match="grace"):
         _campaign(heartbeat_interval_s=60, grace_period_s=60)
     with pytest.raises(ValueError, match="baseline"):
-        Pipeline(lambda cell: None, {"x": (1, 2)}, baseline={"y": 1})
+        Method(lambda cell: None, {"x": (1, 2)}, baseline={"y": 1})
 
 
 # --- naming -----------------------------------------------------------------
 
 
 def test_study_names_round_trip_and_refuse_bad_parts():
-    name = study_name("c0", "state", 3)
+    name = SearchStudy("c0", "state", 3).database_name
     assert name == "c0.search.state.r3"
-    key = parse_study_name(name)
-    assert (key.campaign, key.pipeline, key.round) == ("c0", "state", 3)
-    assert parse_study_name("c0.final.state") is None
+    key = SearchStudy.from_database_name(name)
+    assert (key.campaign_name, key.method_name, key.round_index) == ("c0", "state", 3)
+    assert SearchStudy.from_database_name("c0.final.state") is None
     with pytest.raises(ValueError):
-        study_name("c0", "a.b", 0)
+        SearchStudy("c0", "a.b", 0)
     with pytest.raises(ValueError):
-        study_name("c0", "state", -1)
+        SearchStudy("c0", "state", -1)
 
 
 # --- HPO score --------------------------------------------------------------
@@ -189,7 +184,7 @@ def test_worker_serves_the_open_study_with_fewest_trials():
         StudyLoad("c", live=1, running=0, cap=5, paused=True),
         StudyLoad("d", live=5, running=0, cap=5),
     ]
-    assert decide(loads).study == "a"
+    assert decide(loads).study_name == "a"
 
 
 def test_worker_waits_while_trials_run_and_stops_when_all_done():
@@ -197,7 +192,7 @@ def test_worker_waits_while_trials_run_and_stops_when_all_done():
         StudyLoad("a", live=3, running=1, cap=3),
         StudyLoad("b", live=3, running=0, cap=3),
     ]
-    assert decide(full).study is None and not decide(full).done
+    assert decide(full).study_name is None and not decide(full).done
     finished = [replace(load, running=0) for load in full]
     assert decide(finished).done
     paused = [StudyLoad("a", live=1, running=1, cap=3, paused=True)]
@@ -205,9 +200,9 @@ def test_worker_waits_while_trials_run_and_stops_when_all_done():
 
 
 def test_later_trial_gives_way_at_the_cap():
-    assert within_cap([0, 1, 2, 4], mine=4, cap=4)
-    assert not within_cap([0, 1, 2, 4, 5], mine=5, cap=4)
-    assert within_cap([0, 1, 2, 4, 5], mine=4, cap=4)
+    assert within_cap([0, 1, 2, 4], trial_number=4, cap=4)
+    assert not within_cap([0, 1, 2, 4, 5], trial_number=5, cap=4)
+    assert within_cap([0, 1, 2, 4, 5], trial_number=4, cap=4)
 
 
 # --- code version -----------------------------------------------------------
@@ -222,18 +217,24 @@ def test_clean_identical_code_may_join():
 
 
 def test_dirty_or_unknown_trees_are_refused_unless_allowed():
-    dirty = replace(CLEAN, driver_dirty=True)
+    dirty = replace(CLEAN, config_repo_dirty=True)
     assert any("dirty" in r for r in refusals(dirty, CLEAN))
     assert refusals(dirty, CLEAN, allow_dirty=True) == []
     unknown = replace(CLEAN, genesis_sha=None, genesis_dirty=None)
     assert any("commit unknown" in r for r in refusals(unknown, allow_dirty=True))
 
 
-@pytest.mark.parametrize("field", ["genesis_sha", "driver_sha", "campaign_sha256"])
-def test_any_mismatch_is_refused_and_names_both_values(field):
-    other = replace(CLEAN, **{field: "zzz"})
+@pytest.mark.parametrize(
+    ("other", "expected"),
+    [
+        (replace(CLEAN, genesis_sha="zzz"), CLEAN.genesis_sha),
+        (replace(CLEAN, config_repo_sha="zzz"), CLEAN.config_repo_sha),
+        (replace(CLEAN, campaign_sha256="zzz"), CLEAN.campaign_sha256),
+    ],
+)
+def test_any_mismatch_is_refused_and_names_both_values(other, expected):
     (reason,) = refusals(other, CLEAN)
-    assert "zzz" in reason and getattr(CLEAN, field) in reason
+    assert "zzz" in reason and expected in reason
 
 
 def test_code_version_round_trips_as_dict():

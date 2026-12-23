@@ -373,3 +373,13 @@ Decoupled and distilled cells have never been timed; the camera figure stands in
 Questions a test can answer (inner folds and seeds for camera runs, which checkpoint to
 score, GPU-type effect, tunnel reliability) are tests T1–T5 in the
 [implementation plan](0009-implementation-plan.md).
+
+## 2026-12-22 amendment
+
+A campaign is defined and started from one Python file. Its main guard calls
+`run_worker(CAMPAIGN, config_file=Path(__file__))`, which creates missing studies
+and verifies their code version before taking trials. Status, pause and resume
+are Python functions.
+
+The campaign package calls each compared way to build a driver a **method**.
+Optuna study names retain their existing format and values.

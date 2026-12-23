@@ -31,4 +31,4 @@ Optional package (install the `hpo` extra). How the modules fit together:
 
 ::: deepracer_genesis.campaign.worker
 
-::: deepracer_genesis.campaign.cli
+::: deepracer_genesis.campaign.report

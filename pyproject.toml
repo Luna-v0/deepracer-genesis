@@ -38,7 +38,6 @@ Documentation = "https://luna-v0.github.io/deepracer-genesis/"
 
 [project.scripts]
 # needs the hpo extra (optuna, psycopg); see docs/guides/distributed-hpo.md
-dr-hpo = "deepracer_genesis.campaign.cli:main"
 
 [project.optional-dependencies]
 # camera observations. gs-madrona (batch renderer) and gs-nyx (path tracer) are

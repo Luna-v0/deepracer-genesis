@@ -7,10 +7,10 @@
 
 One worker on this PC and one on the lab's LCC machine, both pointing at one Postgres,
 run a **small real campaign**: a few short state-policy trials. We watch it with
-`dr-hpo status` and optuna-dashboard, kill one worker on purpose, and read off the
+`show_status(CAMPAIGN)` and optuna-dashboard, kill one worker on purpose, and read off the
 GPU-hours per cell on each machine to size the real campaign.
 
-Code layout: [How the campaign code is organised](campaign-code.md). Commands:
+Code layout: [How the campaign code is organised](campaign-code.md). Worker guide:
 [Distributed HPO](distributed-hpo.md).
 
 ## 0. What must exist before the day
@@ -24,7 +24,11 @@ Code layout: [How the campaign code is organised](campaign-code.md). Commands:
 
     ```python
     # deepracer-studies/campaigns/rehearsal_state.py
-    from deepracer_genesis.campaign.definition import Campaign, Pipeline
+    from pathlib import Path
+
+    from deepracer_genesis.campaign.definition import Campaign
+    from deepracer_genesis.campaign.definition import Method
+    from deepracer_genesis.campaign.worker import run_worker
     from deepracer_genesis.experiment import run
     from deepracer_genesis.experiment.stages import (
         PPO, Evaluation, FeatureEnvironment, VectorPolicy)
@@ -40,7 +44,7 @@ Code layout: [How the campaign code is organised](campaign-code.md). Commands:
 
     CAMPAIGN = Campaign(
         name="rehearsal-2026-12",
-        pipelines={"state": Pipeline(
+        methods={"state": Method(
             run_cell=run_state_cell,
             space={"lr": {"type": "float", "low": 5e-5, "high": 1e-3, "log": True},
                    "entropy_coef": {"type": "float", "low": 1e-3, "high": 1e-2,
@@ -59,6 +63,13 @@ Code layout: [How the campaign code is organised](campaign-code.md). Commands:
     )
     ```
 
+    `rehearsal_state.py` ends with the main guard below.
+
+    ```python
+    if __name__ == "__main__":
+        run_worker(CAMPAIGN, config_file=Path(__file__))
+    ```
+
     The record must come from the current evaluator (`episode_rule: first_per_env`):
     the score refuses records that count restarts.
 3. **A Postgres both machines can reach** (next section), and its password in your
@@ -67,7 +78,7 @@ Code layout: [How the campaign code is organised](campaign-code.md). Commands:
 ## 1. Where the Postgres lives for this test
 
 Every worker uses the same `HPO_STORAGE_URL`. A remote host must use TLS
-(`sslmode=require` in the URL or `PGSSLMODE=require`); `dr-hpo` refuses otherwise.
+(`sslmode=require` in the URL, or a stricter mode).
 
 **Check reachability from the LCC first.** On the LCC:
 
@@ -141,49 +152,45 @@ export HPO_STORAGE_URL='postgresql+psycopg://hpo@<host>:5432/hpo?sslmode=require
     nvidia-smi --query-gpu=name,memory.used --format=csv
     ```
 
-    If jobs go through Slurm, wrap step 3's `work` command in the job script; the
+    If jobs go through Slurm, wrap step 3's campaign script in the job script; the
     environment variables must be exported into the job.
 
 ## 3. Run
 
-On **this PC** (once):
-
-```bash
-uv run dr-hpo create campaigns/rehearsal_state.py
-uv run dr-hpo status campaigns/rehearsal_state.py   # 2 studies, 1 waiting each (baseline)
-```
-
-Then start one worker on each machine, in a terminal you keep open (or `tmux`):
+Start one worker on each machine from the studies checkout. The workers register
+both studies and their baselines automatically.
 
 ```bash
 # this PC
-CUDA_VISIBLE_DEVICES=0 uv run dr-hpo work campaigns/rehearsal_state.py \
-    --worker pc-gpu0 2>&1 | tee pc-gpu0.log
+CUDA_VISIBLE_DEVICES=0 uv run campaigns/rehearsal_state.py 2>&1 | tee pc-gpu0.log
 # LCC
-CUDA_VISIBLE_DEVICES=0 uv run dr-hpo work campaigns/rehearsal_state.py \
-    --worker lcc-gpu0 2>&1 | tee lcc-gpu0.log
+CUDA_VISIBLE_DEVICES=0 uv run campaigns/rehearsal_state.py 2>&1 | tee lcc-gpu0.log
 ```
 
-Run folders go to `runs/campaigns/rehearsal-2026-12/<worker>/` on each machine.
+Run folders go to `runs/campaigns/rehearsal-2026-12/<host>-<pid>/` on each machine.
 
 ### The kill drill
 
 When the PC worker is in the middle of a cell (its log shows a trial started and
-`dr-hpo status` shows 1 running), kill it hard:
+`show_status(CAMPAIGN)` shows 1 running), kill it hard:
 
 ```bash
-pkill -9 -f 'dr-hpo work.*pc-gpu0'
+kill -KILL <worker-pid>
 ```
 
-Its child exits by itself within a second (check `nvidia-smi`: no process left). After
-the grace period (180 s) the LCC worker, at its next study choice, marks the trial failed
-and runs it again with the same parameters. Start the PC worker again under a new name
-(`--worker pc-gpu0b`) so the two attempts are told apart.
+The cell process exits when its worker dies. Check `nvidia-smi` for the
+released GPU. After the grace period (180 s), the LCC worker marks the trial failed and
+retries the same parameters. Restarting the PC worker gives it a new PID.
 
 ## 4. What to watch
 
-```bash
-watch -n 30 uv run dr-hpo status campaigns/rehearsal_state.py
+From a notebook in the studies checkout, run this cell as needed.
+
+```python
+from campaigns.rehearsal_state import CAMPAIGN
+from deepracer_genesis.campaign.report import show_status
+
+show_status(CAMPAIGN)
 ```
 
 The second table is the measurement: cells, wall-clock hours and hours per cell for each
@@ -243,9 +250,12 @@ database, or a cell record without `first_per_env` (the trial fails with that me
 
 ## 6. Clean up
 
-```bash
-uv run dr-hpo pause campaigns/rehearsal_state.py    # if anything is still running
-# stop workers (Ctrl-C once finishes the trial; twice stops at once)
+If trials are still running, pause the campaign in the notebook.
+
+```python
+from deepracer_genesis.campaign.studies import pause
+
+pause(CAMPAIGN)
 ```
 
 - **Database, option A:** `docker rm -f hpo-rehearsal && sudo rm -rf ~/hpo-rehearsal-db`,

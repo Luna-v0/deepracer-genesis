@@ -1,224 +1,258 @@
-"""The campaign's studies in the database: create, inspect, pause (impure)."""
+"""Manage a campaign's search studies and reclaim stale Optuna trials."""
 
 from __future__ import annotations
 
-import logging
-import warnings
-from collections.abc import Sequence
-from dataclasses import dataclass
+from warnings import catch_warnings
+from warnings import simplefilter
 
-import optuna
+from optuna import create_study
+from optuna import get_all_study_names
+from optuna import load_study
 from optuna.exceptions import ExperimentalWarning
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
 from optuna.storages import BaseStorage
 from optuna.storages import fail_stale_trials
 from optuna.study import Study
-from optuna.trial import FrozenTrial
 from optuna.trial import TrialState
 
 from deepracer_genesis.campaign.definition import Campaign
-from deepracer_genesis.campaign.naming import parse_study_name
-from deepracer_genesis.campaign.naming import search_prefix
-from deepracer_genesis.campaign.naming import study_name
+from deepracer_genesis.campaign.naming import SearchStudy
 from deepracer_genesis.campaign.selection import StudyLoad
+from deepracer_genesis.campaign.storage import startup_storage
 from deepracer_genesis.campaign.version import CodeVersion
 from deepracer_genesis.campaign.version import refusals
 
-logger = logging.getLogger(__name__)
-
-#: Trials that count against a study's cap.
 LIVE_STATES = (TrialState.COMPLETE, TrialState.PRUNED, TrialState.RUNNING)
-
-#: User attribute set on a trial that gave way to another at the cap.
 WITHDRAWN = "withdrawn"
 
 
 class CampaignRefused(RuntimeError):
-    """This process may not create or work on the campaign; the message says why."""
+    """The worker's code does not meet the campaign's version requirements."""
 
 
-def load(campaign: Campaign, name: str, storage: BaseStorage) -> Study:
-    """Open one study with the campaign's sampler and pruner."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ExperimentalWarning)  # constant_liar: since 2.8
-        # constant_liar: running trials count as bad guesses, so parallel workers
-        # do not propose the same point. No seed: workers would draw the same start.
+def open_study(campaign: Campaign, study_name: str, storage: BaseStorage) -> Study:
+    """Open an existing study with the campaign's sampler and pruner.
+
+    Args:
+        campaign: Configuration with the pruner's startup trial count.
+        study_name: Optuna name, for example "thesis_jan.search.state.r0".
+        storage: Shared Optuna study storage.
+
+    Returns:
+        The configured Optuna study.
+
+    Raises:
+        KeyError: If the study does not exist.
+    """
+    with catch_warnings():
+        simplefilter("ignore", ExperimentalWarning)
+        # Count running trials as bad guesses so workers avoid their parameters.
         sampler = TPESampler(constant_liar=True)
-    return optuna.load_study(
-        study_name=name,
+    return load_study(
+        study_name=study_name,
         storage=storage,
         sampler=sampler,
         pruner=MedianPruner(n_startup_trials=campaign.pruner_startup_trials),
     )
 
 
-def create(
-    campaign: Campaign,
-    storage: BaseStorage,
-    code: CodeVersion,
-    *,
-    allow_dirty: bool = False,
+def create_studies(
+    campaign: Campaign, storage: BaseStorage, code: CodeVersion
 ) -> list[str]:
-    """Create every search study (again: a no-op) and store the code version in each.
+    """Create missing search studies and register their code and baselines.
+
+    Args:
+        campaign: Configuration defining methods, rounds and the dirty-tree policy.
+        storage: Optuna storage, with startup serialized by the caller.
+        code: The starting worker's commits, tree status, and config file hash.
+
+    Returns:
+        Database names of the configured search studies.
 
     Raises:
         CampaignRefused: If the code is dirty or differs from an existing study's.
     """
-    problems = refusals(code, allow_dirty=allow_dirty)
+    problems = refusals(code, allow_dirty=campaign.allow_dirty)
     if problems:
         raise CampaignRefused("; ".join(problems))
-    names = []
-    for pipeline_name, pipeline in campaign.pipelines.items():
-        for round_ in campaign.rounds:
-            name = study_name(campaign.name, pipeline_name, round_)
-            study = optuna.create_study(
-                study_name=name,
-                storage=storage,
-                direction="maximize",
-                load_if_exists=True,
+    for study in campaign_studies(campaign, storage):
+        if problems := _study_refusals(study, code, unfinished_ok=True):
+            raise CampaignRefused(
+                f"{study.study_name} exists with other code: {problems}"
             )
-            if "code" in study.user_attrs:
-                stored = CodeVersion.from_dict(study.user_attrs["code"])
-                mismatch = refusals(code, stored, allow_dirty=True)
-                if mismatch:
-                    raise CampaignRefused(f"{name} exists with other code: {mismatch}")
-            else:
-                study.set_user_attr("code", code.to_dict())
-                study.set_user_attr("allow_dirty", allow_dirty)
-                study.set_user_attr("paused", False)
-                if pipeline.baseline is not None:
-                    study.enqueue_trial(dict(pipeline.baseline))
-            names.append(name)
-    return names
+    return [
+        _create_search_study(campaign, storage, code, search)
+        for search in _planned_searches(campaign)
+    ]
 
 
-def campaign_studies(campaign: Campaign, storage: BaseStorage) -> list[str]:
-    """Names of the campaign's search studies that exist in the database, sorted."""
-    prefix = search_prefix(campaign.name)
-    return sorted(
-        name
-        for name in optuna.get_all_study_names(storage)
-        if name.startswith(prefix) and parse_study_name(name) is not None
+def _planned_searches(campaign: Campaign) -> tuple[SearchStudy, ...]:
+    """Match each configured method with each round of the search."""
+    return tuple(
+        SearchStudy(campaign.name, method_name, round_index)
+        for method_name in campaign.methods
+        for round_index in campaign.rounds
     )
 
 
+def _create_search_study(
+    campaign: Campaign, storage: BaseStorage, code: CodeVersion, search: SearchStudy
+) -> str:
+    """Pin the code and finish study setup, including after interrupted startup."""
+    study = create_study(
+        study_name=search.database_name,
+        storage=storage,
+        direction="maximize",
+        load_if_exists=True,
+    )
+    attrs = study.user_attrs
+    if "code" not in attrs:
+        study.set_user_attr("initializing", True)
+        study.set_user_attr("allow_dirty", campaign.allow_dirty)
+        study.set_user_attr("code", code.to_dict())
+    elif not attrs.get("initializing"):
+        return study.study_name
+    baseline = campaign.methods[search.method_name].baseline
+    if baseline is not None:
+        study.enqueue_trial(dict(baseline), skip_if_exists=True)
+    study.set_user_attr("paused", False)
+    study.set_user_attr("initializing", False)
+    return study.study_name
+
+
+def campaign_studies(campaign: Campaign, storage: BaseStorage) -> list[Study]:
+    """Find the existing search studies for a campaign.
+
+    Args:
+        campaign: Configuration whose name identifies the search studies.
+        storage: Shared Optuna study storage.
+
+    Returns:
+        Studies sorted by their database name.
+    """
+    return [
+        load_study(study_name=study_name, storage=storage)
+        for study_name in sorted(get_all_study_names(storage))
+        if (search := SearchStudy.from_database_name(study_name)) is not None
+        and search.campaign_name == campaign.name
+    ]
+
+
 def check_worker(campaign: Campaign, storage: BaseStorage, code: CodeVersion) -> None:
-    """Refuse to work unless every study exists and was created with this code.
+    """Check every search study before a worker begins taking trials.
+
+    Args:
+        campaign: Configuration whose studies the worker will serve.
+        storage: Shared Optuna study storage.
+        code: The worker's commits, tree status, and config file hash.
 
     Raises:
-        CampaignRefused: With every reason, so one run of the command shows them all.
+        CampaignRefused: If any configured study is missing or the code cannot join.
     """
-    names = campaign_studies(campaign, storage)
-    if not names:
-        raise CampaignRefused(
-            f"no studies for {campaign.name!r}: run `dr-hpo create` first"
-        )
-    problems = []
-    for name in names:
-        attrs = optuna.load_study(study_name=name, storage=storage).user_attrs
-        stored = CodeVersion.from_dict(attrs["code"])
-        for reason in refusals(
-            code, stored, allow_dirty=bool(attrs.get("allow_dirty"))
-        ):
-            problems.append(f"{name}: {reason}")
+    studies = campaign_studies(campaign, storage)
+    expected_names = {search.database_name for search in _planned_searches(campaign)}
+    missing = expected_names.difference(study.study_name for study in studies)
+    problems = [f"missing study: {study_name}" for study_name in sorted(missing)]
+    problems.extend(
+        f"{study.study_name}: {reason}"
+        for study in studies
+        for reason in _study_refusals(study, code)
+    )
     if problems:
         raise CampaignRefused("\n".join(problems))
 
 
+def _study_refusals(
+    study: Study, code: CodeVersion, *, unfinished_ok: bool = False
+) -> list[str]:
+    """Compare pinned code and, for a running worker, require finished setup."""
+    attrs = study.user_attrs
+    problems = []
+    if not unfinished_ok and (attrs.get("initializing") or "code" not in attrs):
+        problems.append("study initialization is incomplete")
+    if "code" not in attrs:
+        return problems
+    problems.extend(
+        refusals(
+            code,
+            CodeVersion.from_dict(attrs["code"]),
+            allow_dirty=bool(attrs.get("allow_dirty")),
+        )
+    )
+    return problems
+
+
 def set_paused(campaign: Campaign, storage: BaseStorage, paused: bool) -> list[str]:
-    """Stop (or restart) handing out new trials of every study; running ones finish."""
-    names = campaign_studies(campaign, storage)
-    for name in names:
-        optuna.load_study(study_name=name, storage=storage).set_user_attr(
-            "paused", paused
-        )
-    return names
+    """Change whether the campaign hands out new trials.
 
+    Args:
+        campaign: Configuration whose studies are paused or resumed together.
+        storage: Shared Optuna study storage.
+        paused: True to pause; False to offer new trials again.
 
-def loads(campaign: Campaign, storage: BaseStorage) -> list[StudyLoad]:
-    """How full each study is, after failing the trials whose worker went silent.
-
-    Optuna reaps only the study it is asked for, and nobody asks a full one.
+    Returns:
+        Database names of the affected studies.
     """
-    result = []
-    for name in campaign_studies(campaign, storage):
-        study = load(campaign, name, storage)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", ExperimentalWarning)
-            fail_stale_trials(study)
-        trials = study.get_trials(deepcopy=False, states=LIVE_STATES)
-        result.append(
-            StudyLoad(
-                name=name,
-                live=len(trials),
-                running=sum(t.state == TrialState.RUNNING for t in trials),
-                cap=campaign.trials_per_study,
-                paused=bool(study.user_attrs.get("paused")),
-            )
-        )
-    return result
+    studies = campaign_studies(campaign, storage)
+    for study in studies:
+        study.set_user_attr("paused", paused)
+    return [study.study_name for study in studies]
 
 
-@dataclass(frozen=True)
-class StudyStatus:
-    """One row of `dr-hpo status`."""
+def study_loads(campaign: Campaign, storage: BaseStorage) -> list[StudyLoad]:
+    """Count live trials after reclaiming stale trials in every study.
 
-    name: str
-    paused: bool
-    counts: dict[str, int]
-    best: float | None
-    cell_hours: float
+    Args:
+        campaign: Configuration defining the search studies and their trial cap.
+        storage: Shared Optuna study storage with heartbeats enabled.
 
-
-@dataclass(frozen=True)
-class GpuUse:
-    """Cells and wall-clock hours one GPU type spent on the campaign."""
-
-    gpu: str
-    cells: int
-    hours: float
-
-
-def status(
-    campaign: Campaign, storage: BaseStorage
-) -> tuple[list[StudyStatus], list[GpuUse]]:
-    """Counts per state, the best value and hours per study; hours per GPU type."""
-    rows, per_gpu = [], {}
-    for name in campaign_studies(campaign, storage):
-        study = optuna.load_study(study_name=name, storage=storage)
-        trials = study.get_trials(deepcopy=False)
-        counts = {state.name.lower(): 0 for state in TrialState}
-        counts[WITHDRAWN] = 0
-        for trial in trials:
-            key = (
-                WITHDRAWN
-                if trial.user_attrs.get(WITHDRAWN)
-                else trial.state.name.lower()
-            )
-            counts[key] += 1
-        hours = 0.0
-        for cell in _cells(trials):
-            gpu = per_gpu.setdefault(cell.get("gpu") or "unknown", [0, 0.0])
-            gpu[0] += 1
-            gpu[1] += cell["seconds"] / 3600
-            hours += cell["seconds"] / 3600
-        done = [t for t in trials if t.state == TrialState.COMPLETE]
-        best = max((t.value for t in done), default=None)
-        rows.append(
-            StudyStatus(name, bool(study.user_attrs.get("paused")), counts, best, hours)
-        )
-    gpus = [
-        GpuUse(gpu, cells, hours) for gpu, (cells, hours) in sorted(per_gpu.items())
-    ]
-    return rows, gpus
-
-
-def _cells(trials: Sequence[FrozenTrial]) -> list[dict]:
-    """The cell summaries of every trial that ran; a queued retry holds a copy."""
+    Returns:
+        The load and pause state of each search study.
+    """
     return [
-        cell
-        for trial in trials
-        if trial.state != TrialState.WAITING
-        for cell in trial.user_attrs.get("cells", [])
+        _read_load(study, campaign.trials_per_study)
+        for study in campaign_studies(campaign, storage)
     ]
+
+
+def _read_load(study: Study, cap: int) -> StudyLoad:
+    """Reclaim stale trials before counting the trials occupying slots."""
+    # Optuna normally reaps only when asked for a trial, which full studies never are.
+    with catch_warnings():
+        simplefilter("ignore", ExperimentalWarning)
+        fail_stale_trials(study)
+    trials = study.get_trials(deepcopy=False, states=LIVE_STATES)
+    return StudyLoad(
+        study_name=study.study_name,
+        live=len(trials),
+        running=sum(trial.state == TrialState.RUNNING for trial in trials),
+        cap=cap,
+        paused=bool(study.user_attrs.get("paused")),
+    )
+
+
+def pause(campaign: Campaign) -> None:
+    """Pause new trials while letting current trials finish.
+
+    Args:
+        campaign: Configuration imported from the campaign script.
+
+    Raises:
+        StorageConfigError: If the environment does not specify an allowed database.
+    """
+    with startup_storage(campaign) as storage:
+        set_paused(campaign, storage, True)
+
+
+def resume(campaign: Campaign) -> None:
+    """Let workers take new trials after a pause.
+
+    Args:
+        campaign: Configuration imported from the campaign script.
+
+    Raises:
+        StorageConfigError: If the environment does not specify an allowed database.
+    """
+    with startup_storage(campaign) as storage:
+        set_paused(campaign, storage, False)

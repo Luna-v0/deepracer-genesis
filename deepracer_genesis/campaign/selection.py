@@ -1,4 +1,4 @@
-"""Which study a worker serves next, and whether a new trial fits the cap (pure)."""
+"""Choose which study to serve and enforce the trial cap."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ class StudyLoad:
     """How full one study is.
 
     Attributes:
-        name: Study name.
+        study_name: Optuna name, for example "thesis_jan.search.state.r0".
         live: Trials that count against the cap: complete, pruned or running.
-        running: Trials running now (a subset of `live`).
-        cap: Trials the study needs.
-        paused: Whether the campaign's owner paused it.
+        running: Trials running now, a subset of live.
+        cap: Target number of finished trials for the study.
+        paused: Whether the owner has paused the study.
     """
 
-    name: str
+    study_name: str
     live: int
     running: int
     cap: int
@@ -26,34 +26,52 @@ class StudyLoad:
 
     @property
     def has_room(self) -> bool:
+        """Whether a worker can take a new trial from this study."""
         return not self.paused and self.live < self.cap
 
 
 @dataclass(frozen=True)
 class Decision:
-    """What a worker does next: serve `study`, or wait, or stop when `done`."""
+    """Worker's next action: serve a study, wait for running trials, or stop.
 
-    study: str | None = None
+    Attributes:
+        study_name: Study to serve, or None to wait or stop.
+        done: True when nothing is left to run.
+    """
+
+    study_name: str | None = None
     done: bool = False
 
 
-def decide(loads: Iterable[StudyLoad]) -> Decision:
-    """Serve the open study with the fewest live trials (ties: first name), else wait.
+def decide(study_loads: Iterable[StudyLoad]) -> Decision:
+    """Choose the study with fewest live trials, breaking ties by name.
 
-    Waiting while trials run lets a dead worker's trial be retried by a live one.
+    Args:
+        study_loads: Trial counts, caps and pause flags for the candidate studies.
+
+    Returns:
+        A study to serve, a request to wait, or a decision to stop.
     """
-    loads = sorted(loads, key=lambda load: load.name)
-    open_ = [load for load in loads if load.has_room]
-    if open_:
-        return Decision(study=min(open_, key=lambda load: load.live).name)
-    if any(load.running for load in loads if not load.paused):
+    candidates = sorted(study_loads, key=lambda load: load.study_name)
+    available = [load for load in candidates if load.has_room]
+    if available:
+        return Decision(
+            study_name=min(available, key=lambda load: load.live).study_name
+        )
+    if any(load.running for load in candidates if not load.paused):
         return Decision()
     return Decision(done=True)
 
 
-def within_cap(live_numbers: Sequence[int], mine: int, cap: int) -> bool:
-    """Whether trial `mine` is among the first `cap` live trials of its study.
+def within_cap(live_numbers: Sequence[int], trial_number: int, cap: int) -> bool:
+    """Give slots to the earliest live trials when workers race.
 
-    Two workers can ask for the last slot at once; the later trial gives way.
+    Args:
+        live_numbers: Trial numbers in the study that currently count toward the cap.
+        trial_number: Number of the new trial requesting a slot.
+        cap: Target number of finished trials for this study.
+
+    Returns:
+        True if the requested trial number is among the first cap live trials.
     """
-    return mine in sorted(live_numbers)[:cap]
+    return trial_number in sorted(live_numbers)[:cap]
