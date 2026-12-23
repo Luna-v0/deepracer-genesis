@@ -65,7 +65,7 @@ def test_together(runs: Sequence[MindrRun]) -> None:
     """Drives every test of saved policies and writes each policy's ``result.json``.
 
     Args:
-        runs: Runs that differ only in their training seed, with ``model.pt`` in their folders.
+        runs: Runs that can share a simulator, with ``model.pt`` in their folders.
     """
     register()
     first = runs[0]

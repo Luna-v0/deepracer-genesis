@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from random import Random
 from typing import TYPE_CHECKING
 
 import torch
@@ -182,7 +183,10 @@ MOTION_ARMS = {
 
 # Seeds 5-9, for questions where five runs differ too much. The campaign keeps its own five.
 CAMPAIGN_SEEDS = jobs.SEEDS
-EXTRA_SEEDS = (1093846217, 402771593, 1850236409, 677120381, 1529904763)
+FIRST_EXTRA_SEEDS = (1093846217, 402771593, 1850236409, 677120381, 1529904763)
+# For policies that train together; drawn once, so they never change.
+MORE_SEEDS = tuple(Random(20261223).sample(range(1, 2**31 - 1), 70))
+EXTRA_SEEDS = (*FIRST_EXTRA_SEEDS, *MORE_SEEDS)
 
 
 def register() -> None:

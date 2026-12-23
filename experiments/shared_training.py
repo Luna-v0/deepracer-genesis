@@ -19,6 +19,7 @@ from rsl_rl.runners import OnPolicyRunner
 
 from deepracer_genesis.seeding import seed_everything
 from experiments.camera_motion_features import register
+from experiments.mindr_train import Learning
 from experiments.mindr_train import describe
 from experiments.mindr_train import ppo_settings
 from experiments.mindr_train import training_sim
@@ -58,16 +59,10 @@ def train_together(runs: Sequence[MindrRun]) -> None:
     """Trains one policy per run and saves each as ``<out>/<name>/model.pt``.
 
     Args:
-        runs: Runs that differ only in their training seed.
-
-    Raises:
-        ValueError: If the runs differ in anything else, or use a memory.
+        runs: Runs that pass ``check_runs``.
     """
+    check_runs(runs)
     first = runs[0]
-    if any(replace(run, seed_index=first.seed_index) != first for run in runs):
-        raise ValueError("Runs that share a simulator may differ only in seed_index")
-    if first.gru_size is not None:
-        raise ValueError("Shared training has no memory (gru_size) yet")
     register()
     training, _ = describe(first, first.plant)
     every_car = replace(training.env, num_envs=training.env.num_envs * len(runs))
@@ -90,6 +85,32 @@ def train_together(runs: Sequence[MindrRun]) -> None:
     for run, runner in zip(runs, runners, strict=True):
         runner.save(str(folder_of(run) / "model.pt"))
         (folder_of(run) / STATE_FILE).unlink(missing_ok=True)
+
+
+def check_runs(runs: Sequence[MindrRun]) -> None:
+    """Checks that the runs can share a simulator.
+
+    They may differ in their seed, folder, entropy, first action noise and ``learning``.
+
+    Args:
+        runs: The runs that should train together.
+
+    Raises:
+        ValueError: If they differ in anything else, use a memory, or share a folder.
+    """
+    if any(simulator_part(run) != simulator_part(runs[0]) for run in runs):
+        raise ValueError("Runs that share a simulator need equal cars, inputs, speed and length")
+    if runs[0].gru_size is not None:
+        raise ValueError("Shared training has no memory (gru_size) yet")
+    if len({run.out / run.name for run in runs}) < len(runs):
+        raise ValueError("Every run needs its own folder: change seed_index or out")
+
+
+def simulator_part(run: MindrRun) -> MindrRun:
+    """Removes what every policy may choose for itself; the rest belongs to the simulator."""
+    return replace(
+        run, seed_index=0, out=Path(), entropy=None, init_std=None, learning=Learning()
+    )
 
 
 def folder_of(run: MindrRun) -> Path:
@@ -153,7 +174,7 @@ def train_or_report_memory(runs: Sequence[MindrRun]) -> bool:
     """Trains the runs together.
 
     Args:
-        runs: Runs that differ only in their training seed.
+        runs: Runs that pass ``check_runs``.
 
     Returns:
         True when they are trained, False when the memory was not enough.
@@ -175,7 +196,7 @@ def train_safely(
     """Trains all runs; if the memory runs out, two halves continue from the last saved state.
 
     Args:
-        runs: Runs that differ only in their training seed.
+        runs: Runs that pass ``check_runs``.
         train: Trains one group in a new process and says whether the memory was enough.
 
     Raises:
@@ -216,7 +237,7 @@ def train_then_test(runs: Sequence[MindrRun]) -> None:
     """Trains all runs together on the GPU, then drives all their tests together.
 
     Args:
-        runs: Runs that differ only in their training seed.
+        runs: Runs that pass ``check_runs``.
     """
     together = [replace(run, backend="gpu") for run in runs]
     train_safely(together)

@@ -114,7 +114,13 @@ class StackedNetwork:
 class StackedAdam:
     """Adam with one learning rate per policy, after limiting each policy's gradient."""
 
-    def __init__(self, weights: torch.Tensor, max_grad_norm: float) -> None:
+    def __init__(self, weights: torch.Tensor, max_grad_norm: torch.Tensor) -> None:
+        """Starts with empty averages.
+
+        Args:
+            weights: ``(policies, numbers)`` weights that the steps will move.
+            max_grad_norm: ``(policies, 1)`` largest length of each policy's gradient.
+        """
         self.weights = weights
         self.max_grad_norm = max_grad_norm
         self.average = torch.zeros_like(weights)
@@ -137,7 +143,6 @@ class StackedAdam:
         self.average_square.mul_(second).addcmul_(gradient, gradient, value=1 - second)
         size = (self.average_square / (1 - second**self.steps)).sqrt() + ADAM_EPS
         self.weights -= rates * (self.average / (1 - first**self.steps)) / size
-
 
     def state(self, policy: int) -> dict[str, torch.Tensor | int]:
         """Copies one policy's running averages."""
@@ -179,26 +184,70 @@ class Rollout:
     dones: torch.Tensor
 
 
+@dataclass
+class PpoNumbers:
+    """PPO's settings that may differ between policies, ``(policies, 1)`` each.
+
+    Attributes:
+        learning_rate: Learning rate at the start.
+        clip: How far an update may change the chance of an action, and a critic's answer.
+        gamma: How much the next step's reward counts compared with this one's.
+        lam: How far advantages look ahead: 0 is one step, 1 is to the end.
+        entropy: Bonus for keeping the action noise large.
+        value_weight: Weight of the critic's error in the loss.
+        wanted_kl: Change per update that the learning rate aims at.
+        max_grad_norm: Largest length of the gradient.
+    """
+
+    learning_rate: torch.Tensor
+    clip: torch.Tensor
+    gamma: torch.Tensor
+    lam: torch.Tensor
+    entropy: torch.Tensor
+    value_weight: torch.Tensor
+    wanted_kl: torch.Tensor
+    max_grad_norm: torch.Tensor
+
+    @classmethod
+    def of(cls, algorithms: Sequence[PPO], like: torch.Tensor) -> PpoNumbers:
+        """Reads the settings of rsl-rl algorithms.
+
+        Args:
+            algorithms: One per policy.
+            like: Tensor whose device and number type to use.
+        """
+        rows = [
+            (
+                ppo.learning_rate, ppo.clip_param, ppo.gamma, ppo.lam, ppo.entropy_coef,
+                ppo.value_loss_coef, ppo.desired_kl, ppo.max_grad_norm,
+            )
+            for ppo in algorithms
+        ]
+        return cls(*like.new_tensor(rows).T[..., None])
+
+
 class StackedPpo:
     """Trains many policies side by side with the settings of their rsl-rl algorithms.
 
+    The policies may differ in everything that ``PpoNumbers`` lists.
+
     Attributes:
+        numbers: The settings that may differ.
         actor: The policies' networks.
         critic: The networks that estimate how good a situation is.
         rates: ``(policies, 1)`` learning rates; each adapts to its own policy.
     """
 
     def __init__(self, algorithms: Sequence[PPO]) -> None:
-        self.settings = algorithms[0]
+        self.epochs, self.batches = shared_settings(algorithms)
         self.policies = len(algorithms)
         self.actor = StackedNetwork([algorithm.actor for algorithm in algorithms])
         self.critic = StackedNetwork([algorithm.critic for algorithm in algorithms])
-        limit = self.settings.max_grad_norm
+        self.numbers = PpoNumbers.of(algorithms, self.actor.weights)
+        limit = self.numbers.max_grad_norm
         self.optimizers = [StackedAdam(net.weights, limit) for net in (self.actor, self.critic)]
-        self.rates = torch.full(
-            (self.policies, 1), self.settings.learning_rate, device=self.actor.weights.device
-        )
-        storage = self.settings.storage
+        self.rates = self.numbers.learning_rate
+        storage = algorithms[0].storage
         self.steps, self.cars = storage.num_transitions_per_env, storage.num_envs
         self.rollout = self._empty_rollout(storage.actions.shape[-1])
         self.step = 0
@@ -260,7 +309,7 @@ class StackedPpo:
         memory, now = self.rollout, self.step
         self.actor.update_statistics(self.by_policy(self.actor.inputs(seen)))
         self.critic.update_statistics(self.by_policy(self.critic.inputs(seen)))
-        rest = self.settings.gamma * memory.values[now] * self.by_policy(time_outs)
+        rest = self.numbers.gamma * memory.values[now] * self.by_policy(time_outs)
         memory.rewards[now] = self.by_policy(reward) + rest
         memory.dones[now] = self.by_policy(done).float()
         self.step += 1
@@ -275,14 +324,14 @@ class StackedPpo:
         Returns:
             Returns and normalised advantages, ``(steps, policies, cars)`` each.
         """
-        memory, gamma = self.rollout, self.settings.gamma
+        memory, gamma = self.rollout, self.numbers.gamma
         next_value = self.critic(self.by_policy(self.critic.inputs(seen))).squeeze(-1)
         advantage = torch.zeros_like(next_value)
         advantages = torch.zeros_like(memory.values)
         for step in reversed(range(self.steps)):
             goes_on = 1.0 - memory.dones[step]
             surprise = memory.rewards[step] + goes_on * gamma * next_value - memory.values[step]
-            advantage = surprise + goes_on * gamma * self.settings.lam * advantage
+            advantage = surprise + goes_on * gamma * self.numbers.lam * advantage
             advantages[step] = advantage
             next_value = memory.values[step]
         spread, mean = torch.std_mean(advantages, dim=(0, 2), keepdim=True)
@@ -302,11 +351,10 @@ class StackedPpo:
                            memory.log_probs, memory.values, returns, advantages)
         ]
         old_std = self.std().detach()
-        batches = self.settings.num_mini_batches
         # One shuffle for all policies: their data have nothing in common, so it links nothing.
         order = torch.randperm(self.steps * self.cars, device=returns.device)
-        for _ in range(self.settings.num_learning_epochs):
-            for picks in order.chunk(batches):
+        for _ in range(self.epochs):
+            for picks in order.chunk(self.batches):
                 self._improve(old_std, *(values[:, picks] for values in data))
         self.step = 0
 
@@ -322,7 +370,7 @@ class StackedPpo:
         returns: torch.Tensor,
         advantages: torch.Tensor,
     ) -> None:
-        clip = self.settings.clip_param
+        clip = self.numbers.clip
         mean, std = self.actor(actor_inputs), self.std()
         values = self.critic(critic_inputs).squeeze(-1)
         self._adapt_rates(gaussian_kl(old_means, old_std, mean.detach(), std.detach()))
@@ -334,8 +382,8 @@ class StackedPpo:
         entropy = (0.5 + 0.5 * log(2 * pi) + std.log()).sum(-1)
         per_policy = (
             -gain.mean(1)
-            + self.settings.value_loss_coef * value_loss.mean(1)
-            - self.settings.entropy_coef * entropy.mean(1)
+            + self.numbers.value_weight[:, 0] * value_loss.mean(1)
+            - self.numbers.entropy[:, 0] * entropy.mean(1)
         )
         # A policy's loss depends on its own weights only, so the sum keeps gradients apart.
         networks = (self.actor.weights, self.critic.weights)
@@ -346,7 +394,7 @@ class StackedPpo:
 
     def _adapt_rates(self, change: torch.Tensor) -> None:
         """Slows down policies that changed too much, and speeds up those that hardly changed."""
-        change, wanted = change.mean(1, keepdim=True), self.settings.desired_kl
+        change, wanted = change.mean(1, keepdim=True), self.numbers.wanted_kl
         slowest, fastest = LEARNING_RATES
         slower = (self.rates / 1.5).clamp(min=slowest)
         faster = (self.rates * 1.5).clamp(max=fastest)
@@ -373,6 +421,24 @@ class StackedPpo:
         """Writes the trained networks into the rsl-rl models."""
         self.actor.copy_back()
         self.critic.copy_back()
+
+
+def shared_settings(algorithms: Sequence[PPO]) -> tuple[int, int]:
+    """Reads the settings that must be the same for all policies of a stack.
+
+    Args:
+        algorithms: One per policy.
+
+    Returns:
+        How often each step is learned from, and in how many parts.
+
+    Raises:
+        ValueError: If the policies differ in them.
+    """
+    found = {(ppo.num_learning_epochs, ppo.num_mini_batches) for ppo in algorithms}
+    if len(found) > 1:
+        raise ValueError(f"Policies that learn together need equal epochs and batches: {found}")
+    return found.pop()
 
 
 def log_prob(actions: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:

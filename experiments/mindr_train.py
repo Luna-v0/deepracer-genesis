@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 from json import dumps
@@ -88,6 +89,31 @@ CLEAN, OFF_TRACK = 0, 1  # how a first lap can end, as ``first_laps`` codes it
 
 
 @dataclass(frozen=True)
+class Learning:
+    """PPO settings that a run changes; None keeps the pilot's value.
+
+    Attributes:
+        learning_rate: Learning rate at the start.
+        clip_param: How far an update may change the chance of an action.
+        gamma: How much the next step's reward counts compared with this one's.
+        lam: How far advantages look ahead: 0 is one step, 1 is to the end.
+        desired_kl: Change per update that the learning rate aims at.
+        value_loss_coef: Weight of the critic's error in the loss.
+    """
+
+    learning_rate: float | None = None
+    clip_param: float | None = None
+    gamma: float | None = None
+    lam: float | None = None
+    desired_kl: float | None = None
+    value_loss_coef: float | None = None
+
+    def chosen(self) -> dict[str, float]:
+        """Lists the changed settings by the names that rsl-rl uses."""
+        return {name: value for name, value in asdict(self).items() if value is not None}
+
+
+@dataclass(frozen=True)
 class MindrRun:
     """One training on a car with chosen randomness, plus its driving tests.
 
@@ -110,6 +136,7 @@ class MindrRun:
         correction_size: With ``base``, how far a policy output of 1 moves a command.
         gru_size: Numbers that the policy can remember between decisions, or None for a
             policy without memory. The critic never gets a memory.
+        learning: Changed PPO settings.
     """
 
     arm: str
@@ -128,6 +155,7 @@ class MindrRun:
     base: PurePursuit | None = None
     correction_size: float = CORRECTION_SIZE
     gru_size: int | None = None
+    learning: Learning = Learning()
 
     def __post_init__(self) -> None:
         if self.plant not in PLANTS:
@@ -235,6 +263,7 @@ def ppo_settings(run: MindrRun, training: ExperimentSpec) -> dict:
     """
     cfg = spec_to_train_cfg(training)
     cfg.update(logger="tensorboard", save_interval=run.iterations + 1)
+    cfg["algorithm"].update(run.learning.chosen())
     if run.entropy is not None:
         cfg["algorithm"]["entropy_coef"] = run.entropy
     if run.init_std is not None:
