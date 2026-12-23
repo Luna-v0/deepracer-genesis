@@ -1,0 +1,51 @@
+"""The policy must see the commands it sent, because the car cannot know the delayed ones."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from experiments.sent_commands import LongSentLastingErrorFeatures
+from experiments.sent_commands import SentNoisyCameraFeatures
+from experiments.waypoint_policy_features import WaypointActionFeatures
+
+
+def after_three_steps(features: type[WaypointActionFeatures]) -> list[float]:
+    """Sends 0.1, 0.2, 0.3 with a delay of one step and returns the remembered commands."""
+
+    class Bare(features):
+        def __init__(self) -> None:
+            self.env = SimpleNamespace()
+            self.count = 0
+            self.mask = torch.zeros(1, 10)
+            self.history = torch.zeros(1, 2 * self.remembered)
+            self.previous_step = torch.zeros(1, dtype=torch.long)
+
+        def _geometry(self) -> tuple[torch.Tensor, ...]:
+            return (torch.zeros(1),) * 3 + (torch.zeros(1, 0),) * 2
+
+        def _road_state(self, *geometry: torch.Tensor) -> tuple[tuple, torch.Tensor]:
+            return (), torch.zeros(1, 0)
+
+    built = Bare()
+    for step in (1, 2, 3):
+        built.env.episode_length_buf = torch.tensor([step])
+        built.env.actions = torch.full((1, 2), step / 10)
+        built.env.applied_actions = torch.full((1, 2), (step - 1) / 10)
+        built.compute()
+        built.previous_step = torch.tensor([step])
+    return built.history[0].tolist()
+
+
+@pytest.mark.parametrize(
+    ("features", "expected"),
+    [
+        (SentNoisyCameraFeatures, [0.3, 0.3, 0.2, 0.2]),
+        (LongSentLastingErrorFeatures, [0.3, 0.3, 0.2, 0.2, 0.1, 0.1, 0.0, 0.0]),
+        (WaypointActionFeatures, [0.2, 0.2, 0.1, 0.1]),  # the old arms: delayed commands
+    ],
+)
+def test_remembered_commands(features: type[WaypointActionFeatures], expected: list) -> None:
+    assert after_three_steps(features) == pytest.approx(expected)

@@ -71,23 +71,33 @@ class WaypointFeatures(SightFeatures):
 
 
 class WaypointActionFeatures(WaypointFeatures):
-    """Expose waypoints and the two most recent applied commands."""
+    """Expose waypoints and the most recent commands.
+
+    Attributes:
+        sees_sent_commands: True for what the policy sent; False for what the car follows
+            now, after the delay, which a real car cannot know.
+        remembered: How many of them.
+    """
+
+    sees_sent_commands = False
+    remembered = 2
 
     road_layout = ""
     road_dim = 0
 
     def __init__(self, env: VectorDeepRacerEnv, params: dict) -> None:
         super().__init__(env, params)
-        self.history = torch.zeros((env.num_envs, 4), device=env.device)
+        self.history = torch.zeros((env.num_envs, 2 * self.remembered), device=env.device)
 
     @classmethod
     def dim_for(cls, *, lookahead_k: int, params: dict) -> int:
-        return cls.road_dim + 4 + 3 * POINTS
+        return cls.road_dim + 2 * cls.remembered + 3 * POINTS
 
     @classmethod
     def layout_for(cls, *, lookahead_k: int, params: dict) -> str:
+        commands = "actions" if cls.sees_sent_commands else "applied_actions"
         return (
-            f"{cls.road_layout}applied_actions[2], previous_applied_actions[2], "
+            f"{cls.road_layout}{commands}[{2 * cls.remembered}], "
             "body_x[10]/3, body_y[10]/3, validity[10]"
         )
 
@@ -108,7 +118,9 @@ class WaypointActionFeatures(WaypointFeatures):
     def compute(self) -> torch.Tensor:
         step = self.env.episode_length_buf
         new_step = self.previous_step != step
-        command = torch.cat((self.env.applied_actions, self.history[:, :2]), dim=1)
+        env = self.env
+        newest = env.actions if self.sees_sent_commands else env.applied_actions
+        command = torch.cat((newest, self.history[:, :-2]), dim=1)
         self.history.copy_(
             torch.where((new_step & (step > 0))[:, None], command, self.history)
         )
@@ -189,6 +201,14 @@ class NoisyCameraFeatures(CameraFeatures):
             self.bias[env_ids] = 0.0
         self.step_noise[env_ids] = 0.0
 
+    def _next_noise(self, rows: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+        """Draws this step's error in units of ``std``: here new and independent every step."""
+        return torch.randn(
+            (len(rows), self.step_noise.shape[1]),
+            device=self.env.device,
+            generator=generator,
+        )
+
     def _road_state(
         self,
         lateral: torch.Tensor,
@@ -200,11 +220,7 @@ class NoisyCameraFeatures(CameraFeatures):
         generator = self.env._obs_noise_gen
         if generator is not None:
             update = new_step.nonzero().flatten()
-            self.step_noise[update] = torch.randn(
-                (len(update), self.step_noise.shape[1]),
-                device=self.env.device,
-                generator=generator,
-            )
+            self.step_noise[update] = self._next_noise(update, generator)
         geometry = slice(self.count + 2)
         error = (
             self.step_noise[:, geometry] * self.std[geometry] + self.bias[:, geometry]

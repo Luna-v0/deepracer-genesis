@@ -95,10 +95,14 @@ def make_sim(
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
 
     class PilotEnv(VectorDeepRacerEnv):
+        def _init_buffers(self, env_cfg: dict) -> None:
+            self.sight_spawn_waypoint = torch.zeros(
+                self.num_envs, dtype=torch.long, device=self.device
+            )
+            super()._init_buffers(env_cfg)
+
         def _scenario_batch(self, env_ids: torch.Tensor):
             batch = super()._scenario_batch(env_ids)
-            if not hasattr(self, "sight_spawn_waypoint"):
-                self.sight_spawn_waypoint = torch.zeros_like(self.scenario_ordinal)
             if batch is not None:
                 self.sight_spawn_waypoint[env_ids] = torch.tensor(
                     [scenario.waypoint for scenario in batch], device=self.device

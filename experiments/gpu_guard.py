@@ -43,9 +43,11 @@ def gpu_guard() -> str:
 
 
 if __name__ == "__main__":
-    from subprocess import SubprocessError
+    from subprocess import CalledProcessError, SubprocessError
 
     try:
         print(gpu_guard())
+    except CalledProcessError as error:
+        raise SystemExit(error.stderr or str(error)) from error
     except (OSError, SubprocessError, ValueError) as error:
-        raise SystemExit(getattr(error, "stderr", None) or str(error)) from error
+        raise SystemExit(str(error)) from error
