@@ -1,15 +1,17 @@
 """Train several policies in one simulator, so that the GPU gets many cars from one process.
 
-Every policy has its own cars, network and PPO; only the simulator's step is shared.
+Every policy has its own cars, network and learning; see ``stacked_ppo``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 from multiprocessing import get_context
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,10 +19,11 @@ from rsl_rl.runners import OnPolicyRunner
 
 from deepracer_genesis.seeding import seed_everything
 from experiments.camera_motion_features import register
-from experiments.mindr_batch import run_batch
 from experiments.mindr_train import describe
 from experiments.mindr_train import ppo_settings
 from experiments.mindr_train import training_sim
+from experiments.shared_tests import test_together
+from experiments.stacked_ppo import StackedPpo
 from experiments.wrapped_env import WrappedEnv
 
 if TYPE_CHECKING:
@@ -28,6 +31,11 @@ if TYPE_CHECKING:
 
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from experiments.mindr_train import MindrRun
+
+STATE_FILE = "training_state.pt"
+SAVE_EVERY = 20  # iterations
+LEAST_FREE_GB = 0.4
+GIB = 2**30
 
 
 class OwnCars(WrappedEnv):
@@ -46,48 +54,6 @@ class OwnCars(WrappedEnv):
         return self.sim.get_observations()[self.cars]
 
 
-@dataclass
-class Learner:
-    """One policy while it trains.
-
-    Attributes:
-        run: The run's settings.
-        cars: Which cars of the shared simulator are its own.
-        runner: rsl-rl's networks and PPO for this policy.
-        seen: What its cars see now.
-    """
-
-    run: MindrRun
-    cars: slice
-    runner: OnPolicyRunner
-    seen: TensorDict
-
-    def act(self) -> torch.Tensor:
-        return self.runner.alg.act(self.seen)
-
-    def remember(
-        self, seen: TensorDict, reward: torch.Tensor, done: torch.Tensor, time_outs: torch.Tensor
-    ) -> None:
-        """Stores its own part of a step that all cars took.
-
-        Args:
-            seen: What every car sees after the step.
-            reward: Reward of every car.
-            done: Whether each car's episode ended.
-            time_outs: Whether it ended only because the time was up.
-        """
-        self.seen = seen[self.cars]
-        extras = {"time_outs": time_outs[self.cars]}
-        self.runner.alg.process_env_step(
-            self.seen, reward[self.cars], done[self.cars], extras
-        )
-
-    def save(self) -> None:
-        folder = self.run.out / self.run.name
-        folder.mkdir(parents=True, exist_ok=True)
-        self.runner.save(str(folder / "model.pt"))
-
-
 def train_together(runs: Sequence[MindrRun]) -> None:
     """Trains one policy per run and saves each as ``<out>/<name>/model.pt``.
 
@@ -95,45 +61,173 @@ def train_together(runs: Sequence[MindrRun]) -> None:
         runs: Runs that differ only in their training seed.
 
     Raises:
-        ValueError: If the runs differ in anything else.
+        ValueError: If the runs differ in anything else, or use a memory.
     """
     first = runs[0]
     if any(replace(run, seed_index=first.seed_index) != first for run in runs):
         raise ValueError("Runs that share a simulator may differ only in seed_index")
+    if first.gru_size is not None:
+        raise ValueError("Shared training has no memory (gru_size) yet")
     register()
     training, _ = describe(first, first.plant)
     every_car = replace(training.env, num_envs=training.env.num_envs * len(runs))
     seed_everything(training.seed)
     sim = training_sim(first, replace(training, env=every_car))
-    learners = [
-        new_learner(run, sim, slice(place, None, len(runs))) for place, run in enumerate(runs)
+    count = len(runs)
+    runners = [
+        own_runner(run, sim, slice(place, None, count)) for place, run in enumerate(runs)
     ]
-    steps = learners[0].runner.cfg["num_steps_per_env"]
-    for iteration in range(first.iterations):
-        drive_and_remember(sim, learners, steps)
-        for learner in learners:
-            learner.runner.alg.update()
-        print(f"iteration {iteration + 1}/{first.iterations}", flush=True)
-    for learner in learners:
-        learner.save()
+    ppo = StackedPpo([runner.alg for runner in runners])
+    seen = sim.get_observations()
+    for iteration in range(continue_saved(runs, ppo), first.iterations):
+        seen = drive_and_remember(sim, ppo, seen)
+        ppo.learn(seen)
+        if (iteration + 1) % SAVE_EVERY == 0:
+            save_states(runs, ppo, iteration + 1)
+            print(f"iteration {iteration + 1}/{first.iterations}", flush=True)
+            stop_before_memory_runs_out()
+    ppo.copy_back()
+    for run, runner in zip(runs, runners, strict=True):
+        runner.save(str(folder_of(run) / "model.pt"))
+        (folder_of(run) / STATE_FILE).unlink(missing_ok=True)
 
 
-def train_then_test(runs: Sequence[MindrRun], parallel: int) -> None:
-    """Trains all runs in one GPU process, then drives their tests side by side on the CPU.
+def folder_of(run: MindrRun) -> Path:
+    """Finds the run's own folder, and creates it if needed."""
+    folder = run.out / run.name
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def save_states(runs: Sequence[MindrRun], ppo: StackedPpo, iteration: int) -> None:
+    """Saves every policy by itself, so that it can continue in a group of any size.
+
+    Args:
+        runs: The runs, in the order of the policies.
+        ppo: The policies.
+        iteration: How many iterations are done.
+    """
+    for policy, run in enumerate(runs):
+        target = folder_of(run) / STATE_FILE
+        unfinished = target.with_suffix(".new")
+        torch.save({"iteration": iteration, "ppo": ppo.state(policy)}, unfinished)
+        unfinished.replace(target)  # a crash while saving must not harm the last good state
+
+
+def continue_saved(runs: Sequence[MindrRun], ppo: StackedPpo) -> int:
+    """Loads the saved states, if every run has one from the same iteration.
+
+    Args:
+        runs: The runs, in the order of the policies.
+        ppo: The policies, which receive the states.
+
+    Returns:
+        How many iterations are already done; 0 for a new training.
+    """
+    files = [folder_of(run) / STATE_FILE for run in runs]
+    if not all(file.exists() for file in files):
+        return 0
+    device = ppo.rates.device
+    saved = [torch.load(file, map_location=device, weights_only=True) for file in files]
+    done = {state["iteration"] for state in saved}
+    if len(done) > 1:
+        return 0
+    ppo.restore([state["ppo"] for state in saved])
+    return done.pop()
+
+
+def stop_before_memory_runs_out() -> None:
+    """Checks the GPU's free memory; another program may have taken it.
+
+    Raises:
+        MemoryError: If less than ``LEAST_FREE_GB`` is left.
+    """
+    if not torch.cuda.is_available():
+        return
+    free = torch.cuda.mem_get_info()[0] / GIB
+    if free < LEAST_FREE_GB:
+        raise MemoryError(f"Only {free:.2f} GB of GPU memory left")
+
+
+def train_or_report_memory(runs: Sequence[MindrRun]) -> bool:
+    """Trains the runs together.
 
     Args:
         runs: Runs that differ only in their training seed.
-        parallel: How many runs are tested at once.
+
+    Returns:
+        True when they are trained, False when the memory was not enough.
+    """
+    try:
+        train_together(runs)
+    except (MemoryError, RuntimeError) as error:
+        # The simulator, its compiler and PyTorch each have their own error for this.
+        if "memory" not in str(error).lower():
+            raise
+        print(f"MEMORY {error}", flush=True)
+        return False
+    return True
+
+
+def train_safely(
+    runs: Sequence[MindrRun], train: Callable[[Sequence[MindrRun]], bool] = train_or_report_memory
+) -> None:
+    """Trains all runs; if the memory runs out, two halves continue from the last saved state.
+
+    Args:
+        runs: Runs that differ only in their training seed.
+        train: Trains one group in a new process and says whether the memory was enough.
+
+    Raises:
+        MemoryError: If the memory is not enough for a single policy.
+    """
+    waiting = [list(runs)]
+    while waiting:
+        group = waiting.pop(0)
+        if enough_memory(group, train):
+            continue
+        if len(group) == 1:
+            raise MemoryError(f"Not enough memory for {group[0].name} alone")
+        half = len(group) // 2
+        print(f"{len(group)} policies did not fit; continuing as two groups", flush=True)
+        waiting = [group[:half], group[half:], *waiting]
+
+
+def enough_memory(
+    group: Sequence[MindrRun], train: Callable[[Sequence[MindrRun]], bool]
+) -> bool:
+    """Trains a group in a new process, because Genesis cannot be reset, nor its memory freed.
+
+    Args:
+        group: The runs of the group.
+        train: See ``train_safely``.
+
+    Returns:
+        False when the process reported too little memory, or when the system stopped it.
+    """
+    with ProcessPoolExecutor(1, get_context("spawn")) as pool:
+        try:
+            return pool.submit(train, group).result()
+        except BrokenProcessPool:  # Linux kills a program when the RAM is full
+            return False
+
+
+def train_then_test(runs: Sequence[MindrRun]) -> None:
+    """Trains all runs together on the GPU, then drives all their tests together.
+
+    Args:
+        runs: Runs that differ only in their training seed.
     """
     together = [replace(run, backend="gpu") for run in runs]
-    # An own process, so that its memory is free before the tests start.
+    train_safely(together)
     with ProcessPoolExecutor(1, get_context("spawn")) as pool:
-        pool.submit(train_together, together).result()
-    run_batch([replace(run, load=run.out / run.name / "model.pt") for run in runs], parallel)
+        pool.submit(test_together, together).result()
 
 
-def new_learner(run: MindrRun, sim: VectorDeepRacerEnv | WrappedEnv, cars: slice) -> Learner:
-    """Creates a policy with the starting weights of the run's own seed.
+def own_runner(
+    run: MindrRun, sim: VectorDeepRacerEnv | WrappedEnv, cars: slice
+) -> OnPolicyRunner:
+    """Creates rsl-rl's networks for one policy, with the starting weights of the run's seed.
 
     Args:
         run: The run's settings.
@@ -142,29 +236,26 @@ def new_learner(run: MindrRun, sim: VectorDeepRacerEnv | WrappedEnv, cars: slice
     """
     training, _ = describe(run, run.plant)
     seed_everything(training.seed)
-    own = OwnCars(sim, cars)
-    runner = OnPolicyRunner(own, ppo_settings(run, training), device=str(sim.device))
-    runner.alg.train_mode()
-    return Learner(run, cars, runner, own.get_observations())
+    return OnPolicyRunner(
+        OwnCars(sim, cars), ppo_settings(run, training), device=str(sim.device)
+    )
 
 
 @torch.inference_mode()
 def drive_and_remember(
-    sim: VectorDeepRacerEnv | WrappedEnv, learners: Sequence[Learner], steps: int
-) -> None:
+    sim: VectorDeepRacerEnv | WrappedEnv, ppo: StackedPpo, seen: TensorDict
+) -> TensorDict:
     """Drives all cars for one PPO iteration.
 
     Args:
         sim: The shared simulator.
-        learners: The policies, which together own every car.
-        steps: Decisions per car.
+        ppo: The policies, which together own every car.
+        seen: What every car sees now.
+
+    Returns:
+        What every car sees after the last step.
     """
-    actions = torch.empty(sim.num_envs, sim.num_actions, device=sim.device)
-    for _ in range(steps):
-        for learner in learners:
-            actions[learner.cars] = learner.act()
-        seen, reward, done, extras = sim.step(actions)
-        for learner in learners:
-            learner.remember(seen, reward, done, extras["time_outs"])
-    for learner in learners:
-        learner.runner.alg.compute_returns(learner.seen)
+    for _ in range(ppo.steps):
+        seen, reward, done, extras = sim.step(ppo.act(seen))
+        ppo.remember(seen, reward, done, extras["time_outs"])
+    return seen
