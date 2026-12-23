@@ -149,10 +149,23 @@ class PullEstimatingPursuit:
         """
         angles = CarSteering.with_pull(self.pull_deg).angles(self.sent)
         moved = self.rule.motion_between(angles, -DECISION_S, 0.0)
-        extra_turn = turn_error(self.points, points, moved).clamp(-LARGEST_TURN, LARGEST_TURN)
+        extra_turn = self.extra_turn(points, moved).clamp(-LARGEST_TURN, LARGEST_TURN)
         extra_angle = extra_turn * WHEELBASE_M / (self.rule.speed * DECISION_S)
         weight = max(self.least_weight, 1 / (self.decisions - self.wait + 4))
         self.pull_deg = self.pull_deg + weight * extra_angle.rad2deg()
+
+    def extra_turn(
+        self,
+        points: tuple[torch.Tensor, torch.Tensor],
+        moved: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Measures how much further left each car turned than expected, in radians.
+
+        Args:
+            points: The road's points at this decision.
+            moved: Expected movement since the previous one: forward, left, radians left.
+        """
+        return turn_error(self.points, points, moved)
 
 
 def turn_error(

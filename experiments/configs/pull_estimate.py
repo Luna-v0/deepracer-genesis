@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 from itertools import product
@@ -14,6 +15,9 @@ from typing import TYPE_CHECKING
 from experiments.camera_motion_features import register
 from experiments.car_steering import CarSteering
 from experiments.delay_aware_pursuit import DelayAwarePursuit
+from experiments.gyroscope import Gyroscope
+from experiments.gyroscope import GyroscopeErrors
+from experiments.gyroscope import GyroscopePursuit
 from experiments.pull_estimate import InformedPursuit
 from experiments.pull_estimate import OffsetIntegralPursuit
 from experiments.pull_estimate import PullEstimatingPursuit
@@ -50,6 +54,14 @@ def road_movement(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driv
     return [PullEstimatingPursuit(rule, weight, WAIT) for weight in (0.02, 0.06)]
 
 
+def gyroscope(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
+    sensor = Gyroscope(sim, GyroscopeErrors())
+    return [
+        GyroscopePursuit(rule=rule, least_weight=weight, wait=WAIT, turn_rate=sensor)
+        for weight in (0.02, 0.06)
+    ]
+
+
 def knows_pull(rule: DelayAwarePursuit, sim: VectorDeepRacerEnv) -> list[Driver]:
     return [InformedPursuit(rule, partial(true_pull, sim))]
 
@@ -62,6 +74,7 @@ ARMS = {
     "today": today,
     "offset_integral": offset_integral,
     "road_movement": road_movement,
+    "gyroscope": gyroscope,
     "knows_pull": knows_pull,
     "knows_steering": knows_steering,
 }
@@ -96,9 +109,18 @@ def tune_and_score(arm: str, speed: float) -> str:
     return f"{speed} {arm}: training {max(tuning):.3f} unseen {unseen:.3f} {setting}"
 
 
-if __name__ == "__main__":
+def compare(arms: Sequence[str]) -> None:
+    """Tunes and scores every arm at every speed, and prints each result as it comes.
+
+    Args:
+        arms: Names from ``ARMS``.
+    """
     OUT.mkdir(parents=True, exist_ok=True)
     with ProcessPoolExecutor(PARALLEL, get_context("spawn")) as pool:
-        for line in pool.map(tune_and_score, *zip(*product(ARMS, SPEEDS), strict=True)):
+        for line in pool.map(tune_and_score, *zip(*product(arms, SPEEDS), strict=True)):
             print(line, flush=True)
     print("ALL END", flush=True)
+
+
+if __name__ == "__main__":
+    compare(tuple(ARMS))
