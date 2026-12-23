@@ -108,6 +108,8 @@ class MindrRun:
             keeps every car. The tests always keep every car.
         base: Simple driver that the policy only corrects, or None to learn the whole command.
         correction_size: With ``base``, how far a policy output of 1 moves a command.
+        gru_size: Numbers that the policy can remember between decisions, or None for a
+            policy without memory. The critic never gets a memory.
     """
 
     arm: str
@@ -125,6 +127,7 @@ class MindrRun:
     max_radius_m: float | None = None
     base: PurePursuit | None = None
     correction_size: float = CORRECTION_SIZE
+    gru_size: int | None = None
 
     def __post_init__(self) -> None:
         if self.plant not in PLANTS:
@@ -236,6 +239,8 @@ def ppo_settings(run: MindrRun, training: ExperimentSpec) -> dict:
         cfg["algorithm"]["entropy_coef"] = run.entropy
     if run.init_std is not None:
         cfg["actor"]["distribution_cfg"]["init_std"] = run.init_std
+    if run.gru_size is not None:
+        cfg["actor"].update(class_name="RNNModel", rnn_type="gru", rnn_hidden_dim=run.gru_size)
     if run.true_critic:
         cfg["obs_groups"]["critic"] = [*cfg["obs_groups"]["critic"], CRITIC_GROUP]
     return cfg
@@ -306,6 +311,7 @@ def drive(run: MindrRun, test: DrivingTest, policy: Driver) -> dict:
     )
     sim = make_policy_env(spec, run.job, per_track_limit=True)
     direction = [scenario.direction for scenario in sim.scenarios.entries]
+    policy.reset()  # a memory must not carry over from the training or the test before
     laps = first_laps(sim, policy)
     kept = ("terminal", "lap_fraction", "track_index", "tracks")
     return {**{key: laps[key] for key in kept}, "direction": direction}

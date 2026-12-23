@@ -29,6 +29,11 @@ class SentBlindSpotFeatures(BlindSpotFeatures):
     sees_sent_commands = True
 
 
+class LongSentBlindSpotFeatures(SentBlindSpotFeatures):
+    """The blind spot and four sent commands."""
+
+    remembered = 4
+
 
 class LongSentLastingErrorFeatures(SentLastingErrorFeatures):
     """Lasting errors and four sent commands: more than fit in the longest delay (180 ms)."""
@@ -41,4 +46,5 @@ SENT_ARMS = {
     "F-cam-lasting-sent": SentLastingErrorFeatures,
     "F-cam-blind-sent": SentBlindSpotFeatures,
     "F-cam-lasting-sent4": LongSentLastingErrorFeatures,
+    "F-cam-blind-sent4": LongSentBlindSpotFeatures,
 }

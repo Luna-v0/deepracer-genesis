@@ -37,7 +37,11 @@ if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from deepracer_genesis.experiment.spec import ExperimentSpec
 
-STUDY = Path("/home/lunav0/.SecretProjects/deepracer-studies")
+STUDY_FOLDERS = (  # where the studies repository is, on this PC and on LCC
+    Path("/home/lunav0/.SecretProjects/deepracer-studies"),
+    Path(__file__).resolve().parents[2] / "studies",
+)
+STUDY = next(folder for folder in STUDY_FOLDERS if folder.is_dir())
 TRAIN_CARS = 256
 CAPS_MPS = (1.0, 2.0, 3.0, 4.0)
 ROOT = Path("runs/exploratory_sight_speed")

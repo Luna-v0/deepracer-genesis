@@ -13,6 +13,7 @@ from experiments.camera_lasting_errors import LASTING_ARMS
 from experiments.campaign import cell
 from experiments.campaign import jobs
 from experiments.sent_commands import SENT_ARMS
+from experiments.sent_commands import SentBlindSpotFeatures
 from experiments.waypoint_policy_features import FEATURE_ARMS
 from experiments.waypoint_policy_features import CameraFeatures
 from experiments.waypoint_policy_features import NoisyCameraFeatures
@@ -150,6 +151,18 @@ class NoisyCameraKnownCarFeatures(NoisyCameraFeatures):
         return torch.cat((super().compute(), car), dim=1)
 
 
+class ShortRoadHistoryFeatures(NoisyCameraStepsFeatures, SentBlindSpotFeatures):
+    """The blind spot, with the road readings of the last five decisions (0.35 s)."""
+
+    past_steps = 4
+
+
+class LongRoadHistoryFeatures(ShortRoadHistoryFeatures):
+    """Fifteen readings (1 s), the number that Sony's Ace robot uses."""
+
+    past_steps = 14
+
+
 MOTION_ARMS = {
     "F-cam+v": CameraTrueSpeedFeatures,
     "F-cam+yaw": CameraYawRateFeatures,
@@ -162,6 +175,8 @@ MOTION_ARMS = {
     **LASTING_ARMS,
     "F-cam-blind": BlindSpotFeatures,
     **SENT_ARMS,
+    "F-cam-blind-sent+5": ShortRoadHistoryFeatures,
+    "F-cam-blind-sent+15": LongRoadHistoryFeatures,
 }
 
 

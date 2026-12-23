@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from experiments.camera_motion_features import ShortRoadHistoryFeatures
 from experiments.sent_commands import LongSentLastingErrorFeatures
 from experiments.sent_commands import SentNoisyCameraFeatures
 from experiments.waypoint_policy_features import WaypointActionFeatures
@@ -49,3 +50,14 @@ def after_three_steps(features: type[WaypointActionFeatures]) -> list[float]:
 )
 def test_remembered_commands(features: type[WaypointActionFeatures], expected: list) -> None:
     assert after_three_steps(features) == pytest.approx(expected)
+
+
+def test_road_history_sees_past_readings_newest_last() -> None:
+    features = ShortRoadHistoryFeatures.__new__(ShortRoadHistoryFeatures)
+    readings = len(features.columns)
+    features.recent = torch.zeros(1, features.past_steps + 1, readings)
+    yes, no = torch.tensor([True]), torch.tensor([False])
+    features._remember(torch.full((1, readings), 1.0), first=yes, later=no)
+    for value in (2.0, 3.0):
+        features._remember(torch.full((1, readings), value), first=no, later=yes)
+    assert features.recent[0, :, 0].tolist() == [1.0, 1.0, 1.0, 2.0, 3.0]

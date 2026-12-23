@@ -53,6 +53,10 @@ class CorrectedDriver:
     def __call__(self, observations: TensorDict) -> torch.Tensor:
         return corrected(self.base(observations), self.policy(observations), self.size)
 
+    def reset(self) -> None:
+        """Empties the policy's memory, if it has one, before new cars start."""
+        self.policy.reset()
+
 
 class CorrectionEnv(WrappedEnv):
     """Adds the policy's output to a simple driver's commands before the car gets them.
