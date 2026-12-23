@@ -34,6 +34,9 @@ from experiments.learned_correction import CorrectedDriver
 from experiments.learned_correction import CorrectionEnv
 from experiments.policy_protocol import STALLED_CODE
 from experiments.sight_speed_pilot import first_laps
+from experiments.steering_motor import MOTOR_PER_CAR
+from experiments.steering_motor import give_steering_motors
+from experiments.steering_motor import motor_factors
 from experiments.true_critic import CRITIC_GROUP
 from experiments.true_critic import TrueCriticEnv
 from experiments.turnable_cars import keep_turnable_cars
@@ -137,6 +140,8 @@ class MindrRun:
         gru_size: Numbers that the policy can remember between decisions, or None for a
             policy without memory. The critic never gets a memory.
         learning: Changed PPO settings.
+        steering_motor: In training, slowest and fastest steering motor, as factors on today's
+            motor; None gives every car today's motor. The tests always use today's motor.
     """
 
     arm: str
@@ -156,6 +161,7 @@ class MindrRun:
     correction_size: float = CORRECTION_SIZE
     gru_size: int | None = None
     learning: Learning = Learning()
+    steering_motor: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         if self.plant not in PLANTS:
@@ -310,7 +316,13 @@ def training_sim(
         run: The run's settings.
         training: The training's description from ``describe``.
     """
+    if run.steering_motor is not None:
+        batched = replace(training.obs_dr, physics=MOTOR_PER_CAR)
+        training = replace(training, obs_dr=batched)
     sim = make_policy_env(training, run.job)
+    if run.steering_motor is not None:
+        factors = motor_factors(sim.num_envs, *run.steering_motor, seed=training.seed)
+        give_steering_motors(sim, factors)
     if run.max_radius_m is not None:
         keep_turnable_cars(sim, run.max_radius_m)
     if run.true_critic:
