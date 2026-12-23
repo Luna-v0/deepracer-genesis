@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from deepracer_genesis.experiment.spec import ExperimentSpec
     from experiments.learned_correction import Driver
-    from experiments.pure_pursuit import PurePursuit
+    from experiments.learned_correction import SimpleDriver
     from experiments.wrapped_env import WrappedEnv
 
 STEERING = {
@@ -157,7 +157,7 @@ class MindrRun:
     backend: str = "cpu"
     true_critic: bool = False
     max_radius_m: float | None = None
-    base: PurePursuit | None = None
+    base: SimpleDriver | None = None
     correction_size: float = CORRECTION_SIZE
     gru_size: int | None = None
     learning: Learning = Learning()

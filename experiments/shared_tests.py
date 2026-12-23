@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from deepracer_genesis.experiment.spec import ExperimentSpec
-    from experiments.learned_correction import Driver
+    from experiments.learned_correction import SimpleDriver
     from experiments.mindr_train import DrivingTest
     from experiments.mindr_train import MindrRun
 
@@ -45,11 +45,11 @@ class StackedDriver:
     """
 
     def __init__(
-        self, networks: StackedNetwork, cars: torch.Tensor, base: Driver | None, size: float
+        self, networks: StackedNetwork, cars: torch.Tensor, base: SimpleDriver | None, size: float
     ) -> None:
         self.networks = networks
         self.cars = cars
-        self.base = base
+        self.base = None if base is None else base.fresh()
         self.size = size
 
     def __call__(self, observations: TensorDict) -> torch.Tensor:

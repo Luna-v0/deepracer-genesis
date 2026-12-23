@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
+from math import inf
 from typing import TYPE_CHECKING
 
 import torch
@@ -89,17 +91,32 @@ class OffsetIntegralPursuit:
     Attributes:
         rule: The waypoint, gain, speed and delay to use.
         rate: Degrees of pull learned per half road width of offset and second.
-        pull_deg: ``(cars,)`` learned pull.
+        limit_deg: Largest pull to each side that it may learn.
+        pull_deg: Learned pull of every car; 0.0 before the first decision.
     """
 
     rule: DelayAwarePursuit
     rate: float
-    pull_deg: torch.Tensor = field(default_factory=lambda: torch.zeros(1))
+    limit_deg: float = inf
+    pull_deg: torch.Tensor | float = 0.0
 
     def __call__(self, observations: TensorDict) -> torch.Tensor:
         offset = observations["state"][:, 0]
-        self.pull_deg = self.pull_deg + self.rate * DECISION_S * offset
+        learned = self.pull_deg + self.rate * DECISION_S * offset
+        self.pull_deg = learned.clamp(-self.limit_deg, self.limit_deg)
         return pursue(self.rule, observations, CarSteering.with_pull(self.pull_deg))
+
+    def fresh(self) -> OffsetIntegralPursuit:
+        """Returns the same driver, which knows nothing about its cars yet."""
+        return replace(self, pull_deg=0.0)
+
+    def restart(self, cars: torch.Tensor) -> None:
+        """Forgets the pull of some cars, because new ones took their place.
+
+        Args:
+            cars: ``(cars,)`` nonzero for each new car.
+        """
+        self.pull_deg = torch.where(cars.bool(), 0.0, self.pull_deg)
 
 
 @dataclass

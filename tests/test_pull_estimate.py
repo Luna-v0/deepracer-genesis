@@ -9,6 +9,7 @@ from tensordict import TensorDict
 from experiments.car_steering import CarSteering
 from experiments.delay_aware_pursuit import DECISION_S
 from experiments.delay_aware_pursuit import DelayAwarePursuit
+from experiments.pull_estimate import OffsetIntegralPursuit
 from experiments.pull_estimate import PullEstimatingPursuit
 from experiments.pull_estimate import pursue
 from experiments.pull_estimate import turn_error
@@ -71,3 +72,28 @@ def test_no_measurement_from_points_that_fold_back() -> None:
     x = torch.tensor([[0.4, 0.6, 0.5, 0.2]])
     still = (torch.zeros(1), torch.zeros(1), torch.zeros(1))
     assert float(turn_error((x, x), (x, x), still)) == 0.0
+
+
+def test_the_offset_correction_learns_up_to_its_limit() -> None:
+    driver = OffsetIntegralPursuit(RULE, rate=1.0, limit_deg=6.0)
+    beside = torch.tensor([[0.0, 0.35, 0.0], [0.0, -0.35, 0.0]])  # half a road width
+    driver(seen(beside, torch.zeros(2, 4)))
+    torch.testing.assert_close(driver.pull_deg, torch.tensor([DECISION_S, -DECISION_S]))
+    for _ in range(200):
+        driver(seen(beside, torch.zeros(2, 4)))
+    torch.testing.assert_close(driver.pull_deg, torch.tensor([6.0, -6.0]))
+
+
+def test_without_strength_the_offset_correction_is_the_plain_rule() -> None:
+    observations = seen(torch.tensor([[0.0, 0.2, 0.1]]), torch.zeros(1, 4))
+    commands = OffsetIntegralPursuit(RULE, rate=0.0)(observations)
+    torch.testing.assert_close(commands, RULE(observations), rtol=0, atol=1e-5)
+
+
+def test_new_cars_start_without_the_pull_of_the_old_ones() -> None:
+    driver = OffsetIntegralPursuit(RULE, rate=1.0)
+    beside = torch.tensor([[0.0, 0.35, 0.0], [0.0, -0.35, 0.0]])
+    driver(seen(beside, torch.zeros(2, 4)))
+    driver.restart(torch.tensor([1, 0]))
+    torch.testing.assert_close(driver.pull_deg, torch.tensor([0.0, -DECISION_S]))
+    assert driver.fresh().pull_deg == 0.0

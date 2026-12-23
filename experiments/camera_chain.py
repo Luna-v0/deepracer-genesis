@@ -350,6 +350,31 @@ def build_sim(test: ChainTest, spec: ExperimentSpec) -> VectorDeepRacerEnv:
     return sim
 
 
+class Aside:
+    """Measures how far each car drives beside the middle of the road."""
+
+    def __init__(self, sim: VectorDeepRacerEnv) -> None:
+        self.metres = torch.zeros(sim.num_envs, device=sim.device)
+        self.steps = torch.zeros(sim.num_envs, device=sim.device)
+
+    def __call__(
+        self, station: torch.Tensor, active: torch.Tensor, info: dict[str, torch.Tensor]
+    ) -> None:
+        """Adds one step of the cars that still drive their first lap.
+
+        Args:
+            station: Position along the track in metres; not used.
+            active: Which cars still drive their first lap.
+            info: The simulator's values of this step.
+        """
+        self.metres += torch.where(active, info["lateral"].abs(), 0.0)
+        self.steps += active
+
+    def mean_m(self) -> list[float]:
+        """Mean distance from the middle in metres, one value per car."""
+        return (self.metres / self.steps).tolist()
+
+
 @torch.inference_mode()
 def drive(sim: VectorDeepRacerEnv, runner, condition: Condition, trace: bool = False) -> dict:
     """Drives one first lap per car, always from the same starts.
@@ -379,8 +404,10 @@ def drive(sim: VectorDeepRacerEnv, runner, condition: Condition, trace: bool = F
     everyone = torch.arange(sim.num_envs, device=sim.device)
     sim.reset_idx(everyone)
     sim._post_physics(everyone)
-    laps = first_laps(sim, policy)
+    aside = Aside(sim)
+    laps = first_laps(sim, policy, on_step=aside)
     row = {key: laps[key] for key in ("terminal", "lap_fraction")}
+    row["aside_m"] = aside.mean_m()
     if features.errors:
         means = torch.stack(features.errors).mean(0).tolist()
         row["network_error"] = dict(zip(features.error_names, means, strict=True))

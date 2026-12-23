@@ -62,6 +62,13 @@ class PurePursuit:
         y = state[:, first_x + POINTS + self.waypoint] * POINT_SCALE_M
         return pursuit_command(x, y, self.gain)
 
+    def fresh(self) -> PurePursuit:
+        """Returns a driver for new cars; this one keeps nothing about them, so itself."""
+        return self
+
+    def restart(self, cars: torch.Tensor) -> None:
+        """Does nothing: this driver keeps nothing about the cars."""
+
 
 def pursuit_command(x: torch.Tensor, y: torch.Tensor, gain: float) -> torch.Tensor:
     """Steers along the circle through one point, at full allowed speed.

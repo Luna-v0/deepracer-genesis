@@ -54,6 +54,13 @@ class DelayAwarePursuit:
         aside = torch.cos(turn) * y - torch.sin(turn) * x
         return pursuit_command(ahead, aside, self.gain)
 
+    def fresh(self) -> DelayAwarePursuit:
+        """Returns a driver for new cars; this one keeps nothing about them, so itself."""
+        return self
+
+    def restart(self, cars: torch.Tensor) -> None:
+        """Does nothing: this driver keeps nothing about the cars."""
+
     def motion(self, angles: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Works out how the car moves until a new command takes effect.
 

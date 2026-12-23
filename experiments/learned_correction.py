@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from typing import Protocol
 
 import torch
 
@@ -16,6 +17,20 @@ if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
 
     Driver = Callable[[TensorDict], torch.Tensor]
+
+
+class SimpleDriver(Protocol):
+    """A driver without learning that a policy can correct."""
+
+    def __call__(self, observations: TensorDict) -> torch.Tensor:
+        """Gives every car its steering and speed commands."""
+
+    def fresh(self) -> SimpleDriver:
+        """Returns the same driver for new cars, without memories of other cars."""
+
+    def restart(self, cars: torch.Tensor) -> None:
+        """Forgets the marked cars, because new ones took their place."""
+
 
 CORRECTION_SIZE = 0.5  # the usual size of a correction, see ``corrected``
 
@@ -36,7 +51,7 @@ def corrected(
     return (base + size * correction).clamp(-1.0, 1.0)
 
 
-@dataclass(frozen=True)
+@dataclass
 class CorrectedDriver:
     """A simple driver plus a trained correction, for tests.
 
@@ -46,7 +61,7 @@ class CorrectedDriver:
         size: The correction size that the policy was trained with.
     """
 
-    base: Driver
+    base: SimpleDriver
     policy: Driver
     size: float = CORRECTION_SIZE
 
@@ -54,7 +69,8 @@ class CorrectedDriver:
         return corrected(self.base(observations), self.policy(observations), self.size)
 
     def reset(self) -> None:
-        """Empties the policy's memory, if it has one, before new cars start."""
+        """Empties both memories, if there are any, before new cars start."""
+        self.base = self.base.fresh()
         self.policy.reset()
 
 
@@ -66,9 +82,14 @@ class CorrectionEnv(WrappedEnv):
         size: How far a policy output of 1 moves a command.
     """
 
-    def __init__(self, sim: VectorDeepRacerEnv | WrappedEnv, base: Driver, size: float = CORRECTION_SIZE) -> None:
+    def __init__(
+        self,
+        sim: VectorDeepRacerEnv | WrappedEnv,
+        base: SimpleDriver,
+        size: float = CORRECTION_SIZE,
+    ) -> None:
         super().__init__(sim)
-        self.base = base
+        self.base = base.fresh()
         self.size = size
         self._base_commands = torch.empty(0)
 
@@ -78,10 +99,11 @@ class CorrectionEnv(WrappedEnv):
     def step(
         self, actions: torch.Tensor
     ) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
-        observations, *rest = self.sim.step(
+        observations, reward, done, extras = self.sim.step(
             corrected(self._base_commands, actions, self.size)
         )
-        return self._remember(observations), *rest
+        self.base.restart(done)
+        return self._remember(observations), reward, done, extras
 
     def _remember(self, observations: TensorDict) -> TensorDict:
         self._base_commands = self.base(observations)
