@@ -9,6 +9,7 @@ from typing import Protocol
 
 import torch
 
+from experiments.true_critic import CRITIC_GROUP
 from experiments.wrapped_env import WrappedEnv
 
 if TYPE_CHECKING:
@@ -30,6 +31,13 @@ class SimpleDriver(Protocol):
 
     def restart(self, cars: torch.Tensor) -> None:
         """Forgets the marked cars, because new ones took their place."""
+
+
+class RememberingDriver(SimpleDriver, Protocol):
+    """A simple driver whose commands also depend on what it learned about each car."""
+
+    def memory(self) -> torch.Tensor:
+        """Returns what it remembers, ``(cars, numbers)``, each number about -1 to 1."""
 
 
 CORRECTION_SIZE = 0.5  # the usual size of a correction, see ``corrected``
@@ -107,4 +115,20 @@ class CorrectionEnv(WrappedEnv):
 
     def _remember(self, observations: TensorDict) -> TensorDict:
         self._base_commands = self.base(observations)
+        return observations
+
+
+class OpenCorrectionEnv(CorrectionEnv):
+    """The same, but PPO's critic also sees the simple driver's commands and memory.
+
+    Without them two moments can look the same to the critic although the driver will steer
+    differently. The car needs nothing new, because the critic only exists in training.
+    """
+
+    base: RememberingDriver
+
+    def _remember(self, observations: TensorDict) -> TensorDict:
+        super()._remember(observations)
+        seen = (observations[CRITIC_GROUP], self._base_commands, self.base.memory())
+        observations[CRITIC_GROUP] = torch.cat(seen, dim=1)
         return observations

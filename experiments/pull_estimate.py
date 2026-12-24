@@ -118,6 +118,10 @@ class OffsetIntegralPursuit:
         """
         self.pull_deg = torch.where(cars.bool(), 0.0, self.pull_deg)
 
+    def memory(self) -> torch.Tensor:
+        """Returns the learned pull of every car as a share of its limit, ``(cars, 1)``."""
+        return self.pull_deg[:, None] / self.limit_deg
+
 
 @dataclass
 class PullEstimatingPursuit:

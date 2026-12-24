@@ -32,6 +32,7 @@ from experiments.campaign.jobs import Job
 from experiments.learned_correction import CORRECTION_SIZE
 from experiments.learned_correction import CorrectedDriver
 from experiments.learned_correction import CorrectionEnv
+from experiments.learned_correction import OpenCorrectionEnv
 from experiments.policy_protocol import STALLED_CODE
 from experiments.sight_speed_pilot import first_laps
 from experiments.steering_motor import MOTOR_PER_CAR
@@ -137,6 +138,8 @@ class MindrRun:
             keeps every car. The tests always keep every car.
         base: Simple driver that the policy only corrects, or None to learn the whole command.
         correction_size: With ``base``, how far a policy output of 1 moves a command.
+        open_base: Whether the critic of ``true_critic`` also sees the commands and memory of
+            ``base``, which then must be a ``RememberingDriver``.
         gru_size: Numbers that the policy can remember between decisions, or None for a
             policy without memory. The critic never gets a memory.
         learning: Changed PPO settings.
@@ -159,6 +162,7 @@ class MindrRun:
     max_radius_m: float | None = None
     base: SimpleDriver | None = None
     correction_size: float = CORRECTION_SIZE
+    open_base: bool = False
     gru_size: int | None = None
     learning: Learning = Learning()
     steering_motor: tuple[float, float] | None = None
@@ -328,7 +332,8 @@ def training_sim(
     if run.true_critic:
         sim = TrueCriticEnv(sim, run.job.layout)
     if run.base is not None:
-        sim = CorrectionEnv(sim, run.base, run.correction_size)
+        correction = OpenCorrectionEnv if run.open_base else CorrectionEnv
+        sim = correction(sim, run.base, run.correction_size)
     return sim
 
 

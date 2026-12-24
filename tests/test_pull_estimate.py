@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from tensordict import TensorDict
@@ -9,10 +11,12 @@ from tensordict import TensorDict
 from experiments.car_steering import CarSteering
 from experiments.delay_aware_pursuit import DECISION_S
 from experiments.delay_aware_pursuit import DelayAwarePursuit
+from experiments.learned_correction import OpenCorrectionEnv
 from experiments.pull_estimate import OffsetIntegralPursuit
 from experiments.pull_estimate import PullEstimatingPursuit
 from experiments.pull_estimate import pursue
 from experiments.pull_estimate import turn_error
+from experiments.true_critic import CRITIC_GROUP
 from experiments.waypoint_policy_features import POINTS
 
 RULE = DelayAwarePursuit(waypoint=1, gain=1.5, speed=1.5, delay_s=0.18)
@@ -97,3 +101,24 @@ def test_new_cars_start_without_the_pull_of_the_old_ones() -> None:
     driver.restart(torch.tensor([1, 0]))
     torch.testing.assert_close(driver.pull_deg, torch.tensor([0.0, -DECISION_S]))
     assert driver.fresh().pull_deg == 0.0
+
+
+def test_the_critic_sees_the_commands_and_the_memory_of_the_rule() -> None:
+    beside = torch.tensor([[0.0, 0.35, 0.0], [0.0, -0.35, 0.0]])
+
+    def observe() -> TensorDict:
+        observations = seen(beside, torch.zeros(2, 4))
+        observations[CRITIC_GROUP] = torch.zeros(2, 3)
+        return observations
+
+    sim = SimpleNamespace(num_envs=2, num_actions=2, device="cpu", cfg={}, max_episode_length=9,
+                          get_observations=observe,
+                          step=lambda _: (observe(), torch.zeros(2), torch.tensor([1, 0]), {}))
+    env = OpenCorrectionEnv(sim, OffsetIntegralPursuit(RULE, rate=1.0, limit_deg=6.0))
+    env.get_observations()
+    shown = env.step(torch.zeros(2, 2))[0]
+    # The first car is new, so it has learned for one decision; the other one for two.
+    pull = torch.tensor([DECISION_S, -2 * DECISION_S])
+    torch.testing.assert_close(shown[CRITIC_GROUP][:, -1], pull / 6.0)
+    torch.testing.assert_close(shown[CRITIC_GROUP][:, 3:5], env._base_commands)
+    torch.testing.assert_close(shown["state"], observe()["state"])
