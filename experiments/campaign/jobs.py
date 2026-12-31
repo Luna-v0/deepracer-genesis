@@ -19,6 +19,8 @@ ARMS = ("F-full", "F-cam", "F-cam-noisy", "F-wp", "F-cam-speed")
 SPEEDS = (1.0, 1.5)
 # The S2c sweep adds caps that are not part of the S2 decision table.
 SWEEP_SPEEDS = (0.7, *SPEEDS, 2.0)
+# Faster than any policy for the car: only to find where the best possible driver fails.
+ORACLE_SPEEDS = (3.0, 4.0)
 LAYOUTS = ("A2", "A4", "A10")
 SEEDS = (*PILOT_SEEDS, 834107921, 1247393027)
 SCHEMA = 1
@@ -46,7 +48,7 @@ class Job:
     def __post_init__(self) -> None:
         if (
             self.arm not in ARMS
-            or self.speed_mps not in SWEEP_SPEEDS
+            or self.speed_mps not in (*SWEEP_SPEEDS, *ORACLE_SPEEDS)
             or self.layout not in LAYOUTS
             or self.seed_index not in range(len(SEEDS))
             or self.control not in CONTROLS

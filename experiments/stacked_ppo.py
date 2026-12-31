@@ -7,6 +7,7 @@ Tensors here start with ``(policies, cars, ...)``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import log
@@ -109,6 +110,9 @@ class StackedNetwork:
             model.obs_normalizer._var.copy_(self.variance[policy])
             model.obs_normalizer._std.copy_(self.variance[policy].sqrt())
             model.obs_normalizer.count.fill_(self.seen)
+
+
+ExtraLoss = Callable[[StackedNetwork, torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 class StackedAdam:
@@ -236,7 +240,11 @@ class StackedPpo:
         actor: The policies' networks.
         critic: The networks that estimate how good a situation is.
         rates: ``(policies, 1)`` learning rates; each adapts to its own policy.
+        extra_loss: Adds something to every policy's loss, or None. It gets the policies'
+            networks, their inputs and their outputs for these, and gives ``(policies,)``.
     """
+
+    extra_loss: ExtraLoss | None = None
 
     def __init__(self, algorithms: Sequence[PPO]) -> None:
         self.epochs, self.batches = shared_settings(algorithms)
@@ -385,6 +393,8 @@ class StackedPpo:
             + self.numbers.value_weight[:, 0] * value_loss.mean(1)
             - self.numbers.entropy[:, 0] * entropy.mean(1)
         )
+        if self.extra_loss is not None:
+            per_policy = per_policy + self.extra_loss(self.actor, actor_inputs, mean)
         # A policy's loss depends on its own weights only, so the sum keeps gradients apart.
         networks = (self.actor.weights, self.critic.weights)
         for optimizer, gradient in zip(

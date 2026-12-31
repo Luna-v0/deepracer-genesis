@@ -101,7 +101,7 @@ def specs(job: Job, mode: str) -> tuple[ExperimentSpec, ExperimentSpec]:
     assert spec.env is not None and evaluation.env is not None
     feature = {
         "feature_set": FEATURE_ARMS[job.arm],
-        "feature_params": {"arm": job.layout},
+        "feature_params": {"arm": job.layout, "inputs": job.arm},
     }
     if job.control == CAPPED:
         feature["max_speed"] = job.speed_mps

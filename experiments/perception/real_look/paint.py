@@ -74,6 +74,12 @@ def _smooth_noise(count: int, height: int, width: int, like: Tensor) -> Tensor:
     return interpolate(coarse, (height, width), mode="bicubic").clamp(0, 1)[:, 0]
 
 
+# The random choices of one look, one row per stack. Its names, if the look has the part:
+# border, line_cm, white (brightness of the line): the border; border_cm, endless, room: what
+# lies beyond it; dash; road, shift (which wrinkles lie under the car), relief, shine: the mat.
+Draws = dict[str, Tensor]
+
+
 class Painter:
     """Turns part codes into frames for one look.
 
@@ -85,14 +91,21 @@ class Painter:
         self.look = look
         flat = [*(FLAT_COLOURS[p] for p in (SKY, ROAD, DASH)), OUTSIDE_COLOUR]
         self._flat = torch.tensor(flat, device=device).float() / 255
-        floor = torch.from_numpy(floor_grid()).float().to(device)
+        self.see_through(torch.from_numpy(floor_grid()).float().to(device))
+        self._wrinkles = _wrinkle_tile().to(device)
+
+    def see_through(self, floor: Tensor) -> None:
+        """Sets the camera whose pictures are painted.
+
+        Args:
+            floor: ``(H, W, 2)`` metres that each pixel shows, not a number above the horizon.
+        """
         self._floor = floor.nan_to_num(0.0)
         # Far floor cells are smaller than a pixel, so their texture averages out.
         self._fade = (1.0 / floor[..., 0].nan_to_num(1e3).clamp(min=1.0))[None, None]
-        self._wrinkles = _wrinkle_tile().to(device)
 
     def __call__(self, code: Tensor, size: Tensor, pose: Tensor) -> Tensor:
-        """Paints a batch of frame stacks.
+        """Paints a batch of frame stacks with new random choices.
 
         Args:
             code: ``(B, K, H, W)`` uint8 part codes, oldest frame first.
@@ -102,52 +115,66 @@ class Painter:
         Returns:
             ``(B, K, H, W, 3)`` RGB in [0, 1]; one set of colours per stack.
         """
-        look, stacks = self.look, len(code)
+        return self.paint(code, size, pose, self.draw(len(code), pose))
+
+    def draw(self, stacks: int, like: Tensor) -> Draws:
+        """Makes the random choices for some stacks.
+
+        Args:
+            stacks: Number of stacks.
+            like: Any float tensor on the wanted device.
+        """
+        chosen: Draws = {}
+        if self.look.border:
+            chosen |= _draw_border(stacks, like)
+        if self.look.dash:
+            chosen["dash"] = _hsv(
+                _between(0.06, 0.16, (stacks,), like),
+                _between(0.6, 1.0, (stacks,), like),
+                _between(0.7, 1.0, (stacks,), like),
+            ).view(stacks, 1, 1, 1, 3)
+        if self.look.mat:
+            chosen |= _draw_mat(stacks, like)
+        if self.look.room:
+            one = (stacks, 1, 1, 1)
+            chosen["border_cm"] = _between(40, 180, one, like)  # stays below parts.MAX_CM
+            chosen["endless"] = torch.rand(one, device=like.device) < 0.3
+            chosen["room"] = _room(stacks, like)
+        return chosen
+
+    def paint(self, code: Tensor, size: Tensor, pose: Tensor, draws: Draws) -> Tensor:
+        """Paints a batch of frame stacks with given choices.
+
+        Args:
+            code: See ``__call__``.
+            size: See ``__call__``.
+            pose: See ``__call__``.
+            draws: The choices of these stacks, from ``draw``.
+
+        Returns:
+            See ``__call__``.
+        """
         image = self._flat[code.clamp(max=OUTSIDE).long()]
-        one = (stacks, 1, 1, 1)
         outside = code >= OUTSIDE
         start = code.float() - OUTSIDE
-
-        if look.border:
-            any_colour = torch.rand(stacks, device=code.device) < 0.3
-            hue = _between(0.25, 0.50, (stacks,), pose)
-            hue = torch.where(any_colour, _between(0, 1, (stacks,), pose), hue)
-            shade = _hsv(
-                hue,
-                _between(0.25, 0.75, (stacks,), pose),
-                _between(0.35, 0.90, (stacks,), pose),
-            ).view(stacks, 1, 1, 1, 3)
-            line_cm = _between(3, 9, one, pose)
+        if self.look.border:
             # Share of the pixel that the line covers, so far lines fade, not vanish.
-            covered = ((line_cm - start) / size.clamp(min=1)).clamp(0, 1)[..., None]
-            white = _between(0.75, 1.0, (*one, 1), pose)
-            border = covered * white + (1 - covered) * shade
+            covered = ((draws["line_cm"] - start) / size.clamp(min=1)).clamp(0, 1)[..., None]
+            border = covered * draws["white"] + (1 - covered) * draws["border"]
             image = torch.where(outside[..., None], border, image)
-        if look.dash:
-            orange = _hsv(
-                _between(0.06, 0.16, (stacks,), pose),
-                _between(0.6, 1.0, (stacks,), pose),
-                _between(0.7, 1.0, (stacks,), pose),
-            ).view(stacks, 1, 1, 1, 3)
-            image = torch.where((code == DASH)[..., None], orange, image)
-        if look.mat:
-            image = self._paint_mat(image, code, pose)
-        if look.room:
-            border_cm = _between(40, 180, one, pose)  # stays below parts.MAX_CM
-            endless = torch.rand(one, device=code.device) < 0.3
-            beyond = outside & (start > border_cm) & ~endless
-            room = _room(stacks, pose)
-            view = _pan(room, pose[..., 2])
+        if self.look.dash:
+            image = torch.where((code == DASH)[..., None], draws["dash"], image)
+        if self.look.mat:
+            image = self._paint_mat(image, code, pose, draws)
+        if self.look.room:
+            beyond = outside & (start > draws["border_cm"]) & ~draws["endless"]
+            view = _pan(draws["room"], pose[..., 2])
             image = torch.where((beyond | (code == SKY))[..., None], view, image)
         return image.clamp(0, 1)
 
-    def _paint_mat(self, image: Tensor, code: Tensor, pose: Tensor) -> Tensor:
+    def _paint_mat(self, image: Tensor, code: Tensor, pose: Tensor, draws: Draws) -> Tensor:
         """Shades the road, then lays wrinkles and shine over the printed mat."""
-        stacks, _, height, width = code.shape
-        one = (stacks, 1, 1, 1, 1)
-        tint = _between(0.9, 1.1, (stacks, 1, 1, 1, 3), pose)
-        road = _between(0.08, 0.45, one, pose) * tint
-        image = torch.where((code == ROAD)[..., None], road, image)
+        image = torch.where((code == ROAD)[..., None], draws["road"], image)
 
         # Wrinkles stay put on the floor while the car moves over them.
         cos, sin = pose[..., 2].cos(), pose[..., 2].sin()
@@ -155,18 +182,42 @@ class Painter:
         cos, sin = cos[..., None, None], sin[..., None, None]
         x = pose[..., 0, None, None] + cos * ahead - sin * left
         y = pose[..., 1, None, None] + sin * ahead + cos * left
-        shift = torch.randint(TILE, (2, stacks, 1, 1, 1), device=code.device)
-        column = ((x / TILE_CELL_M).floor().long() + shift[0]) % TILE
-        row = ((y / TILE_CELL_M).floor().long() + shift[1]) % TILE
+        column = ((x / TILE_CELL_M).floor().long() + draws["shift"][:, 0]) % TILE
+        row = ((y / TILE_CELL_M).floor().long() + draws["shift"][:, 1]) % TILE
         wrinkle = self._wrinkles[row, column] * self._fade
-        relief = 1 + _between(0, 0.25, one, pose) * wrinkle[..., None]
+        relief = 1 + draws["relief"] * wrinkle[..., None]
         mat = code != SKY
         image = torch.where(mat[..., None], image * relief, image)
 
         # Lamp reflections stay put in the picture, on the dark road only.
-        shine = _smooth_noise(stacks, height, width, pose) ** 3
-        shine = shine[:, None, :, :, None] * _between(0, 0.7, one, pose)
-        return torch.where((code == ROAD)[..., None], image + shine, image)
+        return torch.where((code == ROAD)[..., None], image + draws["shine"], image)
+
+
+def _draw_border(stacks: int, like: Tensor) -> Draws:
+    """Chooses the colour of the border and the white line."""
+    any_colour = torch.rand(stacks, device=like.device) < 0.3
+    hue = _between(0.25, 0.50, (stacks,), like)
+    hue = torch.where(any_colour, _between(0, 1, (stacks,), like), hue)
+    shade = _hsv(
+        hue,
+        _between(0.25, 0.75, (stacks,), like),
+        _between(0.35, 0.90, (stacks,), like),
+    ).view(stacks, 1, 1, 1, 3)
+    line_cm = _between(3, 9, (stacks, 1, 1, 1), like)
+    white = _between(0.75, 1.0, (stacks, 1, 1, 1, 1), like)
+    return {"border": shade, "line_cm": line_cm, "white": white}
+
+
+def _draw_mat(stacks: int, like: Tensor) -> Draws:
+    """Chooses the shade, the wrinkles and the reflections of the road."""
+    one = (stacks, 1, 1, 1, 1)
+    tint = _between(0.9, 1.1, (stacks, 1, 1, 1, 3), like)
+    road = _between(0.08, 0.45, one, like) * tint
+    shift = torch.randint(TILE, (2, stacks, 1, 1, 1), device=like.device)
+    relief = _between(0, 0.25, one, like)
+    shine = _smooth_noise(stacks, SIM_CAMERA.height, SIM_CAMERA.width, like) ** 3
+    shine = shine[:, None, :, :, None] * _between(0, 0.7, one, like)
+    return {"road": road, "shift": shift.transpose(0, 1), "relief": relief, "shine": shine}
 
 
 def _wrinkle_tile() -> Tensor:

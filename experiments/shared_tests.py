@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import replace
 from json import dumps
@@ -21,17 +22,20 @@ from experiments.mindr_train import summary
 from experiments.mindr_train import training_sim
 from experiments.sight_speed_pilot import first_laps
 from experiments.stacked_ppo import StackedNetwork
+from experiments.turnable_cars import turning_radii
 
 if TYPE_CHECKING:
     from tensordict import TensorDict
 
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from deepracer_genesis.experiment.spec import ExperimentSpec
+    from experiments.learned_correction import Driver
     from experiments.learned_correction import SimpleDriver
     from experiments.mindr_train import DrivingTest
     from experiments.mindr_train import MindrRun
 
-LAP_FACTS = ("terminal", "lap_fraction", "track_index")  # first_laps gives one value per car
+# What first_laps gives as one value per car. The lap time is active_steps x control_dt_s.
+LAP_FACTS = ("terminal", "lap_fraction", "track_index", "active_steps", "forward_speed_sum")
 
 
 class StackedDriver:
@@ -109,15 +113,39 @@ def drive_all(run: MindrRun, test: DrivingTest, networks: StackedNetwork) -> lis
     Returns:
         For each policy the same facts as ``mindr_train.drive``.
     """
-    policies = len(networks.models)
-    sim = make_policy_env(test_spec(run, test, policies), run.job, per_track_limit=True)
-    cars = give_same_cars(sim, test.cars, policies)
-    laps = first_laps(sim, StackedDriver(networks, cars, run.base, run.correction_size))
+
+    def driver(cars: torch.Tensor) -> StackedDriver:
+        return StackedDriver(networks, cars, run.base, run.correction_size)
+
+    return drive_copies(run, test, len(networks.models), driver)
+
+
+def drive_copies(
+    run: MindrRun, test: DrivingTest, copies: int, driver: Callable[[torch.Tensor], Driver]
+) -> list[dict]:
+    """Drives one first lap per car, with several copies of the same cars side by side.
+
+    Args:
+        run: Settings of the simulator.
+        test: Which cars drive where.
+        copies: How often every car exists.
+        driver: Builds what drives all copies, from their ``(copies, cars)`` numbers.
+
+    Returns:
+        For each copy the same facts as ``mindr_train.drive``.
+    """
+    sim = make_policy_env(test_spec(run, test, copies), run.job, per_track_limit=True)
+    cars = give_same_cars(sim, test.cars, copies)
+    first = cars[0].tolist()
+    same = {  # read before the drive, because a car that starts again is another one
+        "direction": [sim.scenarios.entries[car].direction for car in first],
+        "turning_radius_m": turning_radii(sim, first),
+    }
+    laps = first_laps(sim, driver(cars))
     facts = {name: torch.tensor(laps[name]) for name in LAP_FACTS}
-    direction = [sim.scenarios.entries[car].direction for car in cars[0].tolist()]
+    same |= {"tracks": laps["tracks"], "control_dt_s": laps["control_dt_s"]}
     return [
-        {name: values[own].tolist() for name, values in facts.items()}
-        | {"tracks": laps["tracks"], "direction": direction}
+        {name: values[own].tolist() for name, values in facts.items()} | same
         for own in cars.cpu()
     ]
 

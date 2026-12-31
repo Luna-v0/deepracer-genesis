@@ -13,6 +13,8 @@ from experiments.camera_blind_spot import BlindSpotFeatures
 from experiments.camera_lasting_errors import LASTING_ARMS
 from experiments.campaign import cell
 from experiments.campaign import jobs
+from experiments.feature_match.policy_inputs import INPUTS
+from experiments.feature_match.policy_inputs import RoadSetFeatures
 from experiments.sent_commands import SENT_ARMS
 from experiments.sent_commands import SentBlindSpotFeatures
 from experiments.waypoint_policy_features import FEATURE_ARMS
@@ -21,6 +23,8 @@ from experiments.waypoint_policy_features import NoisyCameraFeatures
 
 if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
+
+CAR_VALUES = ("steer_offset_deg/5", "left_gain-1", "right_gain-1", "throttle_mps-2.2")
 
 
 class CameraMotionFeatures(CameraFeatures):
@@ -127,7 +131,7 @@ class NoisyCameraKnownCarFeatures(NoisyCameraFeatures):
     An upper limit, not for the real car: what could a memory of past steps win at most?
     """
 
-    extra = ("steer_offset_deg/5", "left_gain-1", "right_gain-1", "throttle_mps-2.2")
+    extra = CAR_VALUES
 
     @classmethod
     def dim_for(cls, *, lookahead_k: int, params: dict) -> int:
@@ -139,17 +143,52 @@ class NoisyCameraKnownCarFeatures(NoisyCameraFeatures):
         return ", ".join((layout, *cls.extra))
 
     def compute(self) -> torch.Tensor:
-        env = self.env
-        car = torch.stack(
-            (
-                env._steer_curve_off_deg / 5,
-                env._steer_curve_g_l - 1,
-                env._steer_curve_g_r - 1,
-                env._throttle_mps.flatten() - 2.2,
-            ),
-            dim=1,
-        )
-        return torch.cat((super().compute(), car), dim=1)
+        return torch.cat((super().compute(), car_values(self.env)), dim=1)
+
+
+class OracleFeatures(CameraAllMotionFeatures):
+    """Everything about the car and a long look at the road, all exact.
+
+    Not for the real car: the best driver with these inputs is the yardstick for the others.
+
+    Attributes:
+        ahead_m: Distances of the road points along the middle of the road, in metres. The far
+            ones leave room to brake from 4 m/s.
+    """
+
+    sees_sent_commands = True
+    remembered = 4
+    ahead_m = (0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.5, 7.0, 9.0)
+    extra = (*CAR_VALUES, "half_width/0.5")
+
+    def _preview_offsets(self) -> torch.Tensor:
+        return torch.tensor(self.ahead_m, device=self.env.device)
+
+    @classmethod
+    def dim_for(cls, *, lookahead_k: int, params: dict) -> int:
+        return super().dim_for(lookahead_k=lookahead_k, params=params) + len(cls.extra)
+
+    @classmethod
+    def layout_for(cls, *, lookahead_k: int, params: dict) -> str:
+        layout = super().layout_for(lookahead_k=lookahead_k, params=params)
+        return ", ".join((layout, *cls.extra))
+
+    def compute(self) -> torch.Tensor:
+        half_width = self.env.half_width.reshape(-1, 1) / 0.5
+        return torch.cat((super().compute(), car_values(self.env), half_width), dim=1)
+
+
+def car_values(env: VectorDeepRacerEnv) -> torch.Tensor:
+    """Reads the true steering and throttle values of every car, ``(cars, 4)``."""
+    return torch.stack(
+        (
+            env._steer_curve_off_deg / 5,
+            env._steer_curve_g_l - 1,
+            env._steer_curve_g_r - 1,
+            env._throttle_mps.flatten() - 2.2,
+        ),
+        dim=1,
+    )
 
 
 class ShortRoadHistoryFeatures(NoisyCameraStepsFeatures, SentBlindSpotFeatures):
@@ -178,6 +217,8 @@ MOTION_ARMS = {
     **SENT_ARMS,
     "F-cam-blind-sent+5": ShortRoadHistoryFeatures,
     "F-cam-blind-sent+15": LongRoadHistoryFeatures,
+    "oracle": OracleFeatures,
+    **dict.fromkeys(INPUTS, RoadSetFeatures),
 }
 
 

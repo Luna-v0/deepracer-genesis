@@ -39,11 +39,15 @@ SIM_CAMERA = GroundCamera(
 )
 
 
-def floor_grid() -> np.ndarray:
-    """Returns ``(H, W, 2)`` car-frame metres seen by each pixel, NaN above horizon."""
+def floor_grid(camera: GroundCamera = SIM_CAMERA) -> np.ndarray:
+    """Returns ``(H, W, 2)`` car-frame metres seen by each pixel, NaN above horizon.
+
+    Args:
+        camera: A camera with ``WIDTH`` x ``HEIGHT`` pixels.
+    """
     rows, cols = np.mgrid[0:HEIGHT, 0:WIDTH] + 0.5
     pixels = np.column_stack([cols.ravel(), rows.ravel()])
-    return SIM_CAMERA.to_floor(pixels).reshape(HEIGHT, WIDTH, 2)
+    return camera.to_floor(pixels).reshape(HEIGHT, WIDTH, 2)
 
 
 def classify(rgb: np.ndarray) -> np.ndarray:
