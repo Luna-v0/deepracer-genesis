@@ -108,4 +108,5 @@ def train_and_drive(group: int, seeds: Sequence[int] = SEEDS) -> None:
         train_safely(runs, train_group)
     models = {f"{kind}_s{run.seed_index}": run.out / run.name / "model.pt" for run in runs}
     models |= {f"{CONTROL}_s{seed}": CONTROLS / f"{CONTROL}_s{seed}.pt" for seed in seeds}
-    in_new_process(partial(climb, runs[0], models, "training", LAPS / kind, RUNGS))
+    for rung in RUNGS:  # one at a time: two would be 15,792 cars, too many for a small card
+        in_new_process(partial(climb, runs[0], models, "training", LAPS / kind / rung.name, (rung,)))
