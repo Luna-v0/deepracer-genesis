@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import genesis as gs
+import torch
 
 from .entities import Car
 from .look import get_look, srgb_to_linear
@@ -15,6 +16,9 @@ from .renderers import NyxRenderer, make_renderer
 
 if TYPE_CHECKING:
     from .base_env import DeepRacerEnv
+
+USUAL_GROUND_M = 1000.0  # side of Genesis's plane, centred on the world's origin
+ROOM_AROUND_TRACK_M = 100.0
 
 
 def _realtime_factor(env_cfg: dict) -> float | None:
@@ -28,6 +32,20 @@ def _realtime_factor(env_cfg: dict) -> float | None:
     """
     rf = env_cfg["sim"].get("realtime_factor", 1.0)
     return None if rf is None or rf <= 0 else float(rf)
+
+
+def ground_size(track_offsets: torch.Tensor) -> tuple[float, float]:
+    """Sizes the ground so that no track lies beyond its edge, where cars would fall.
+
+    Args:
+        track_offsets: ``(tracks, 2)`` place of every track in the world, in metres.
+
+    Returns:
+        Side lengths of the plane in metres; Genesis's own size when that is enough.
+    """
+    farthest = float(track_offsets.abs().max()) + ROOM_AROUND_TRACK_M
+    side = max(USUAL_GROUND_M, 2 * farthest)
+    return side, side
 
 
 def build_scene(env: DeepRacerEnv, env_cfg: dict, show_viewer: bool) -> None:
@@ -95,7 +113,7 @@ def build_scene(env: DeepRacerEnv, env_cfg: dict, show_viewer: bool) -> None:
         # sRGB, like the track textures, so the ground renders at its authored value
         fc = srgb_to_linear(fc)
     env.plane = env.scene.add_entity(
-        gs.morphs.Plane(pos=(0, 0, -0.001)),
+        gs.morphs.Plane(pos=(0, 0, -0.001), plane_size=ground_size(env.track.variant_offset)),
         surface=gs.surfaces.Rough(color=(*fc, 1.0)),
     )
 

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from experiments.camera_motion_features import OracleFeatures
 from experiments.camera_motion_features import ShortRoadHistoryFeatures
 from experiments.sent_commands import LongSentLastingErrorFeatures
 from experiments.sent_commands import SentNoisyCameraFeatures
@@ -61,3 +62,15 @@ def test_road_history_sees_past_readings_newest_last() -> None:
     for value in (2.0, 3.0):
         features._remember(torch.full((1, readings), value), first=no, later=yes)
     assert features.recent[0, :, 0].tolist() == [1.0, 1.0, 1.0, 2.0, 3.0]
+
+
+class OracleRoad(OracleFeatures):
+    """The oracle's inputs without the true car values, which need a simulator."""
+
+    compute = WaypointActionFeatures.compute
+
+
+def test_oracle_sees_four_sent_commands_and_the_road_far_ahead() -> None:
+    commands = after_three_steps(OracleRoad)
+    assert commands == pytest.approx([0.3, 0.3, 0.2, 0.2, 0.1, 0.1, 0.0, 0.0])
+    assert max(OracleFeatures.ahead_m) >= 9.0

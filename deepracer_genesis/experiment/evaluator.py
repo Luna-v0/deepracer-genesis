@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -417,6 +418,12 @@ def build_single_track_sim(spec: ExperimentSpec, track: str, num_envs: int,
     # hashed into the spec id and re-stamped into eval_record.json, so the
     # holdout can never silently differ from what the run declares.
     spec = strip_dr(spec, keep=spec.eval.keep_dr)
+    if spec.eval.holdout_laps is not None:
+        # same time for every setting: neither the training's episode length nor
+        # its pace floor may decide who runs out of time (PROBLEMS.md, P39)
+        spec = replace(spec, env=replace(
+            spec.env, laps_target=spec.eval.holdout_laps,
+            episode_length_s=None, max_laps=None, v_floor=None))
     cfg = Builder(spec).sim_cfg()
     cfg["sim"]["track"] = track
     cfg["sim"]["view"] = view

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import sys  # not ``from sys import path``: OpenCV replaces that list when it is imported
 from argparse import ArgumentParser
 from dataclasses import replace
 from hashlib import sha256
 from json import dumps
 from pathlib import Path
-from sys import path
 from time import perf_counter
 from typing import TYPE_CHECKING
 
@@ -55,14 +55,14 @@ def reward(env: VectorDeepRacerEnv) -> torch.Tensor:
 def build_spec(
     sight: float, cap: float, seed_index: int, iterations: int
 ) -> ExperimentSpec:
-    path.insert(0, str(STUDY / "experiments/corner_kappa_policy"))
+    sys.path.insert(0, str(STUDY / "experiments/corner_kappa_policy"))
     try:
         from constants import SEEDS
         from runner import build_spec as band_spec
 
         spec = band_spec("A_classic", SEEDS[seed_index], "band", num_envs=TRAIN_CARS)
     finally:
-        path.pop(0)
+        sys.path.pop(0)
     env = replace(
         spec.env,
         max_speed=cap,

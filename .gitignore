@@ -35,3 +35,6 @@ logs/**/*.pt
 
 # jupyter collaboration store (rewritten constantly, ~50 MB)
 .jupyter_ystore.db
+
+# address and password of the campaign database
+experiments/campaign_ways/database.py

@@ -23,6 +23,7 @@ DEFAULT_INPUT_HW = (120, 160)
 #: the stock trunk/head — the arch every bare (pre-arch-payload) checkpoint has
 DEFAULT_ARCH = {"channels": (32, 64, 64, 64), "kernels": (5, 3, 3, 3),
                 "strides": (2, 2, 2, 2), "head": 128}
+ACTIVATIONS = {"relu": nn.ReLU, "elu": nn.ELU}
 
 
 def _conv_output_hw(input_hw: tuple[int, int],
@@ -72,7 +73,8 @@ class PerceptionCNN(nn.Module):
                  channels: tuple[int, ...] = DEFAULT_ARCH["channels"],
                  kernels: tuple[int, ...] = DEFAULT_ARCH["kernels"],
                  strides: tuple[int, ...] = DEFAULT_ARCH["strides"],
-                 head: int | tuple[int, ...] = DEFAULT_ARCH["head"]) -> None:
+                 head: int | tuple[int, ...] = DEFAULT_ARCH["head"],
+                 activation: str = "relu") -> None:
         """Build the network for one frame-stack shape and architecture.
 
         Args:
@@ -85,6 +87,8 @@ class PerceptionCNN(nn.Module):
             head: Hidden width of the dense head (int = one hidden layer, the
                 stock two-layer head) or a sequence of hidden widths for a
                 deeper dense head.
+            activation: What follows every conv layer, a key of ``ACTIVATIONS``;
+                the dense head always has ReLU.
 
         Raises:
             ValueError: If the per-layer tuples disagree in length, or
@@ -99,11 +103,14 @@ class PerceptionCNN(nn.Module):
                      "input_hw": tuple(input_hw), "channels": tuple(channels),
                      "kernels": tuple(kernels), "strides": tuple(strides),
                      "head": head}
+        if activation != "relu":  # older code can still load all other networks
+            self.arch["activation"] = activation
         self.frame_interval_s: float | None = None
         layers: list[nn.Module] = []
         c_in = in_channels
         for c, k, s in zip(channels, kernels, strides):
-            layers += [nn.Conv2d(c_in, c, kernel_size=k, stride=s), nn.ReLU()]
+            layers += [nn.Conv2d(c_in, c, kernel_size=k, stride=s),
+                       ACTIVATIONS[activation]()]
             c_in = c
         self.features = nn.Sequential(*layers)
         h, w = _conv_output_hw(input_hw, tuple(kernels), tuple(strides))

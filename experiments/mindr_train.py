@@ -41,6 +41,7 @@ from experiments.steering_motor import motor_factors
 from experiments.true_critic import CRITIC_GROUP
 from experiments.true_critic import TrueCriticEnv
 from experiments.turnable_cars import keep_turnable_cars
+from experiments.turnable_cars import turning_radii
 
 if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
@@ -346,7 +347,7 @@ def drive(run: MindrRun, test: DrivingTest, policy: Driver) -> dict:
         policy: What drives, from ``trained_policy``.
 
     Returns:
-        How each lap ended, how far it got, its track and its direction.
+        How each lap ended, how far and how long it was, and its track, direction and car.
     """
     training, unseen = describe(run, test.plant or run.plant)
     tracks = (training if test.tracks == "training" else unseen).env.tracks
@@ -357,10 +358,15 @@ def drive(run: MindrRun, test: DrivingTest, policy: Driver) -> dict:
     )
     sim = make_policy_env(spec, run.job, per_track_limit=True)
     direction = [scenario.direction for scenario in sim.scenarios.entries]
+    radii = turning_radii(sim, range(sim.num_envs))
     policy.reset()  # a memory must not carry over from the training or the test before
     laps = first_laps(sim, policy)
-    kept = ("terminal", "lap_fraction", "track_index", "tracks")
-    return {**{key: laps[key] for key in kept}, "direction": direction}
+    kept = (
+        "terminal", "lap_fraction", "track_index", "tracks", "active_steps",
+        "forward_speed_sum", "control_dt_s",
+    )
+    facts = {key: laps[key] for key in kept}
+    return {**facts, "direction": direction, "turning_radius_m": radii}
 
 
 def summary(laps: dict) -> str:

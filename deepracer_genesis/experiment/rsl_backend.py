@@ -867,6 +867,13 @@ def run_rsl(spec: ExperimentSpec, root: str = "runs",
     # own guard can catch), which would otherwise lose a finished run's record.
     record.save(run_dir)
 
+    if spec.eval.holdout_best and keeper.best_value is not None:
+        # record.metrics above stay those of the last weights
+        with torch.inference_mode():      # the normalizer's buffers are such tensors
+            runner.load(record.train["best_checkpoint"],
+                        load_cfg={"actor": True, "critic": False, "optimizer": False,
+                                  "iteration": False, "rnd": False})
+        policy = runner.get_inference_policy(device=device)
     record.holdout = _holdout_eval(spec, policy, runner, run_dir, frames)
     record.episode_guard = episode_guard_block(spec, record.holdout)
     record.save(run_dir)

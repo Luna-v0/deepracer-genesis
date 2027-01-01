@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -42,6 +43,18 @@ def turning_radius_m(left_gain: float, right_gain: float, offset_deg: float) -> 
     ).tolist()
     weaker = min(left, -right)
     return WHEELBASE_M / torch.tensor(weaker).tan().item() if weaker > 0 else float("inf")
+
+
+def turning_radii(sim: VectorDeepRacerEnv, cars: Sequence[int]) -> list[float]:
+    """Finds the tightest turn of some cars as they are now, in metres.
+
+    Args:
+        sim: The simulator, with the cars at their starts.
+        cars: Numbers of the cars.
+    """
+    steering = (sim._steer_curve_g_l, sim._steer_curve_g_r, sim._steer_curve_off_deg)
+    left, right, pull = (values.tolist() for values in steering)
+    return [turning_radius_m(left[car], right[car], pull[car]) for car in cars]
 
 
 @dataclass(frozen=True, kw_only=True)

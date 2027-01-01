@@ -1089,7 +1089,8 @@ class Evaluation(Stage):
             while every other knob stays nominal (empty = today's nominal
             holdout; ``("*",)`` = the whole training condition). A study whose
             condition is a randomised knob must name it here, or the holdout
-            scores the policy where the treatment is absent.
+            scores the policy where the treatment is absent. None is "not said":
+            nominal, but a campaign then keeps the whole training condition.
         eval_seed: optional evaluation seed shared across training seeds (None
             falls back to ``spec.seed``).
         KIND: Stage category tag (eval).
@@ -1103,7 +1104,7 @@ class Evaluation(Stage):
     telemetry_envs: int | None = 64
     keep_checkpoints: str = "best_last"
     best_metric: str = "mean_progress_m"
-    keep_dr: tuple[str, ...] = ()
+    keep_dr: tuple[str, ...] | None = None    # None -> nothing is kept
     eval_seed: int | None = None
 
     KIND = "eval"
@@ -1118,7 +1119,7 @@ class Evaluation(Stage):
             telemetry_envs=self.telemetry_envs,
             keep_checkpoints=self.keep_checkpoints,
             best_metric=self.best_metric,
-            keep_dr=tuple(self.keep_dr),
+            keep_dr=tuple(self.keep_dr or ()),
             eval_seed=self.eval_seed))
 
 

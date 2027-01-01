@@ -141,6 +141,8 @@ def strip_dr(spec: ExperimentSpec,
             that has no spec route (so it could never be re-applied).
     """
     keep = tuple(spec.eval.keep_dr if keep is None else keep)
+    if keep == ("*",):
+        return spec          # the whole training condition, also knobs without a route
     env = (replace(spec.env, obs_noise=None, random_direction=False)
            if spec.env is not None else None)
     # the steering response and the car's nominal lens are the car itself,
@@ -153,8 +155,6 @@ def strip_dr(spec: ExperimentSpec,
         return nominal
     from ..randomization.catalog import BY_NAME
 
-    if keep == ("*",):
-        keep = tuple(knob.name for knob, _ in active_knobs(spec))
     unknown = [name for name in keep if name not in BY_NAME]
     if unknown:
         raise SpecError(
@@ -915,6 +915,11 @@ class EvalConfig:
         eval_seed: Optional evaluation seed decoupled from training ``spec.seed``
             so multiple training seeds share one CRN bank and holdout RNG stream
             (None falls back to ``spec.seed`` and is hash-exempt).
+        holdout_laps: Laps that end a holdout episode, or None to end it like a
+            training episode. The time allowed then depends only on the track's
+            length (``configs/lap_guard.py``), whatever the env's own limits are.
+        holdout_best: Drive the holdout with ``model_best.pt`` (the best check by
+            ``best_metric``) instead of the last weights.
     """
 
     real_tracks: tuple[str, ...] = ()
@@ -930,6 +935,8 @@ class EvalConfig:
     # so pre-existing content hashes and run dirs stay valid.
     keep_dr: tuple[str, ...] = ()
     eval_seed: int | None = None
+    holdout_laps: int | None = None    # excluded from id() when None
+    holdout_best: bool = False         # excluded from id() when False
 
     def __post_init__(self) -> None:
         if self.eval_seed is not None and (
@@ -1073,6 +1080,10 @@ class ExperimentSpec:
                 payload["eval"].pop("keep_dr", None)
             if payload["eval"].get("eval_seed") is None:
                 payload["eval"].pop("eval_seed", None)
+            if payload["eval"].get("holdout_laps") is None:
+                payload["eval"].pop("holdout_laps", None)
+            if not payload["eval"].get("holdout_best"):
+                payload["eval"].pop("holdout_best", None)
         if payload.get("eval") is not None:
             # charts shape run output only, never training. Canonicalise the
             # switch to its historical default (True) instead of popping it:

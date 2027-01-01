@@ -4,6 +4,7 @@ is transparent to the rulebook and to car-relative features)."""
 
 import torch
 
+from deepracer_genesis.envs.scene import ground_size
 from deepracer_genesis.envs.track import MultiTrack, grid_offsets
 
 
@@ -44,3 +45,14 @@ def test_localize_is_offset_invariant():
     lt = tiled.localize(p_tiled[None], envs_idx=torch.tensor([1]))
     for key in ("lateral", "half_width", "progress_m", "track_yaw"):
         assert torch.allclose(lp[key], lt[key], atol=1e-4), key
+
+
+def test_ground_reaches_beyond_every_track():
+    # with 47 tracks the last ones stand 600 m from the origin; Genesis's plane ends at 500 m
+    offsets = grid_offsets(47, 100.0, "cpu")
+    assert min(ground_size(offsets)) / 2 >= float(offsets.max()) + 50.0
+
+
+def test_ground_keeps_its_usual_size_for_few_tracks():
+    assert ground_size(grid_offsets(25, 100.0, "cpu")) == (1000.0, 1000.0)
+    assert ground_size(torch.zeros(1, 2)) == (1000.0, 1000.0)

@@ -20,6 +20,7 @@ from json import dumps
 from multiprocessing import get_context
 from os import environ
 from pathlib import Path
+from statistics import mean
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -38,17 +39,27 @@ from deepracer_genesis.randomization.car_lens import DEFAULT_K1_RANGE
 from deepracer_genesis.randomization.car_lens import NOMINAL_F_PX
 from deepracer_genesis.randomization.car_lens import NOMINAL_K1
 from experiments.camera_motion_features import register
+from experiments.camera_mount import REAL
+from experiments.camera_mount import Mount
 from experiments.campaign.cell import evaluation_limit_s
 from experiments.campaign.cell import specs
 from experiments.campaign.jobs import S2D
 from experiments.campaign.jobs import Job
 from experiments.campaign.stall import with_stall_termination
+from experiments.end_angle_cars import add_new_cars
+from experiments.end_angle_cars import give_new_cars
+from experiments.feature_match.picture_inputs import NETWORK  # what the network reads
+from experiments.feature_match.picture_inputs import PictureFeatures
+from experiments.feature_match.policy_inputs import INPUTS
 from experiments.learned_correction import CORRECTION_SIZE
 from experiments.learned_correction import CorrectedDriver
 from experiments.mindr_train import PLANTS
+from experiments.named_sets.looks import LapLook
 from experiments.pure_pursuit import PurePursuit
 from experiments.sight_speed_pilot import first_laps
 from experiments.sight_speed_pilot import make_sim
+from experiments.shared_tests import LAP_FACTS
+from experiments.turnable_cars import turning_radii
 from experiments.waypoint_policy_features import CameraFeatures
 from experiments.waypoint_policy_features import NoisyCameraFeatures
 from experiments.waypoint_policy_features import NoisyCameraSpeedFeatures
@@ -56,10 +67,10 @@ from experiments.waypoint_policy_features import NoisyCameraSpeedFeatures
 if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from deepracer_genesis.experiment.spec import ExperimentSpec
+    from experiments.named_sets.settings import CameraRanges
 
 TRUE = "true"  # exact road values from the simulator
 NOISY = "noisy"  # exact values plus the errors used in training
-NETWORK = "network"  # what the camera network reads from the picture
 WAYPOINT_SCALE_M = 2.0  # the network's outputs are waypoint metres / 2
 SPEED_SCALE_MPS = 2.0  # and speed / 2 m/s, for the networks that read speed
 SPEED_OUTPUT = 10  # column of the speed; the ten road values come first
@@ -108,6 +119,8 @@ class ChainTest:
         vary_camera: Whether every car gets its own lens, camera height and tilt.
         arm: The policies' input set, a key of ``CHAIN_FEATURES``.
         trace: Also save the network's error at every step, one ``.npz`` per condition.
+        camera: The cameras of a named set, at the car's true height and tilt. None is the
+            camera of the older studies, which sits 2.7 cm too low (P38).
     """
 
     track: str
@@ -121,6 +134,11 @@ class ChainTest:
     vary_camera: bool = False
     arm: str = "F-cam-noisy"
     trace: bool = False
+    camera: CameraRanges | None = None
+
+    def __post_init__(self) -> None:
+        if self.camera is not None and self.vary_camera:
+            raise ValueError("The set decides whether the camera varies, not vary_camera")
 
 
 class ChainFeatures(NoisyCameraFeatures):
@@ -158,6 +176,14 @@ class ChainFeatures(NoisyCameraFeatures):
         if self.trace is not None:
             self.trace.append(self._trace_row(seen, truth))
         return seen
+
+    def load_network(self, file: Path) -> None:
+        """Takes the camera network in ``file`` into use."""
+        self.network = load_checkpoint(file, str(self.env.device)).to(self.env.device)
+
+    def save_trace(self, path: Path) -> None:
+        """Writes the kept steps, see ``save_trace``."""
+        save_trace(path, self.trace)
 
     def _trace_row(
         self, seen: tuple[torch.Tensor, ...], truth: tuple[torch.Tensor, ...]
@@ -234,6 +260,7 @@ CHAIN_FEATURES = {
     "F-cam-speed": ChainSpeedFeatures,
     "F-cam-lasting-sent": SentChainFeatures,
     "F-cam-lasting-sent4": LongSentChainFeatures,
+    **dict.fromkeys(INPUTS, PictureFeatures),
 }
 
 
@@ -280,6 +307,36 @@ def camera_model(vary: bool) -> DomainRandomizationCamera:
     )
 
 
+def named_camera(camera: CameraRanges) -> DomainRandomizationCamera:
+    """Describes lens and mount of a named set; ``LapLook`` changes the colours.
+
+    Args:
+        camera: The cameras of the set.
+    """
+    heights = tuple(Mount(height, REAL.tilt_deg).height_change_m for height in camera.height_m)
+    lowest, highest = camera.tilt_deg
+    spread = (highest - lowest) / 2
+    varies = camera.focal_px[0] < camera.focal_px[1]
+    return DomainRandomizationCamera(
+        car_lens={"f": mean(camera.focal_px), "k1": mean(camera.lens_bend)},
+        car_lens_f_range=camera.focal_px if varies else None,
+        car_lens_k1_range=camera.lens_bend if varies else None,
+        camera_jitter={"pitch_deg": spread} if spread > 0 else False,
+        camera_mount_height_m=heights,
+    )
+
+
+def tilt_setting_deg(camera: CameraRanges | None) -> float:
+    """Gives the simulator's camera tilt; the older studies used 12.3 for it.
+
+    Args:
+        camera: See ``ChainTest``.
+    """
+    if camera is None:
+        return 12.3
+    return Mount(REAL.height_m, mean(camera.tilt_deg)).tilt_setting_deg
+
+
 def camera_spec(test: ChainTest) -> ExperimentSpec:
     """Joins the policy test's car and rules with the camera of the picture corpus.
 
@@ -291,18 +348,20 @@ def camera_spec(test: ChainTest) -> ExperimentSpec:
     """
     job = Job(test.arm, test.speed, "A4", 0, test.out, protocol=S2D)
     _, evaluation = specs(job, "full")
+    own = test.camera
+    camera = camera_model(test.vary_camera) if own is None else named_camera(own)
     camera = (
         CameraEnvironment(
             render="madrona",
             backend=test.backend,
             resolution=(320, 240),
             fov=82.0,
-            camera_tilt_deg=12.3,
+            camera_tilt_deg=tilt_setting_deg(test.camera),
             frame_stack=4,
             tracks=(test.track,),
             num_envs=test.cars,
         )
-        >> camera_model(test.vary_camera)
+        >> camera
         >> VectorPolicy()
     ).build()
     env = replace(
@@ -347,6 +406,7 @@ def build_sim(test: ChainTest, spec: ExperimentSpec) -> VectorDeepRacerEnv:
     sim = make_sim(spec, spec.seed, cap_wheel_speed=True, adapt_env=with_camera)
     sim.episode_time_guard_s = evaluation_limit_s(sim.track.total_len_env, test.speed)
     sim.max_episode_length = lap_guard_steps(sim.episode_time_guard_s, sim.dt)
+    give_new_cars(sim, spec)
     return sim
 
 
@@ -392,7 +452,7 @@ def drive(sim: VectorDeepRacerEnv, runner, condition: Condition, trace: bool = F
     features.source, features.errors = condition.source, []
     features.trace = [] if trace and condition.source == NETWORK else None
     if condition.network is not None:
-        features.network = load_checkpoint(condition.network, str(sim.device)).to(sim.device)
+        features.load_network(condition.network)
     policy = condition.policy
     if isinstance(policy, Path):
         # Only the driving network: the critic's inputs differ between trainings.
@@ -405,8 +465,14 @@ def drive(sim: VectorDeepRacerEnv, runner, condition: Condition, trace: bool = F
     sim.reset_idx(everyone)
     sim._post_physics(everyone)
     aside = Aside(sim)
+    cars = range(sim.num_envs)
+    same = {
+        "direction": [sim.scenarios.entries[car].direction for car in cars],
+        "turning_radius_m": turning_radii(sim, cars),
+    }
     laps = first_laps(sim, policy, on_step=aside)
-    row = {key: laps[key] for key in ("terminal", "lap_fraction")}
+    row = {key: laps[key] for key in LAP_FACTS} | same
+    row["tracks"], row["control_dt_s"] = laps["tracks"], laps["control_dt_s"]
     row["aside_m"] = aside.mean_m()
     if features.errors:
         means = torch.stack(features.errors).mean(0).tolist()
@@ -442,19 +508,25 @@ def run_chain_test(test: ChainTest) -> str:
     from deepracer_genesis.seeding import seed_everything
 
     register()
+    add_new_cars()
     test.out.mkdir(parents=True, exist_ok=True)
     seed_everything(test.scenario_seed)
     spec = camera_spec(test)
     sim = build_sim(test, spec)
+    dressed = test.camera is not None and test.camera.changes_pictures
+    if dressed:
+        sim.feature_set.look = LapLook(sim.num_envs, test.camera, sim.device)
     cfg = spec_to_train_cfg(spec)
     cfg["logger"] = "tensorboard"
     runner = OnPolicyRunner(sim, cfg, None, device=str(sim.device))
     result = {"track": test.track, "plant": test.plant, "cars": test.cars,
               "scenario_seed": test.scenario_seed, "conditions": {}}
     for condition in test.conditions:
+        if dressed:
+            seed_everything(test.scenario_seed)  # every condition meets the same colours
         row = drive(sim, runner, condition, test.trace)
         if sim.feature_set.trace:
-            save_trace(test.out / f"{test.track}_{condition.name}.npz", sim.feature_set.trace)
+            sim.feature_set.save_trace(test.out / f"{test.track}_{condition.name}.npz")
         result["conditions"][condition.name] = row
         ends = dict(Counter(row["terminal"]))
         clean = np.mean(np.array(row["terminal"]) == 0)
