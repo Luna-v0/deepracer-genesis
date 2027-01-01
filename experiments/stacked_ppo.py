@@ -8,6 +8,7 @@ Tensors here start with ``(policies, cars, ...)``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import log
@@ -63,15 +64,11 @@ class StackedNetwork:
         return torch.cat([seen[group] for group in self.groups], dim=-1)
 
     def __call__(self, inputs: torch.Tensor) -> torch.Tensor:
-        value = (inputs - self.mean) / (self.variance.sqrt() + self.eps)
-        named = self.named_weights()
-        layers = [name.removesuffix(".weight") for name in named if name.endswith(".weight")]
-        for layer in layers:
-            bias = named[f"{layer}.bias"][:, None]
-            value = torch.baddbmm(bias, value, named[f"{layer}.weight"].mT)
-            if layer != layers[-1]:
-                value = value.relu()
-        return value
+        return linear_layers(self.scaled(inputs), self.named_weights())
+
+    def scaled(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Scales inputs with each policy's running mean and variance."""
+        return (inputs - self.mean) / (self.variance.sqrt() + self.eps)
 
     def update_statistics(self, inputs: torch.Tensor) -> None:
         """Adds new inputs to each policy's running mean and variance."""
@@ -110,6 +107,25 @@ class StackedNetwork:
             model.obs_normalizer._var.copy_(self.variance[policy])
             model.obs_normalizer._std.copy_(self.variance[policy].sqrt())
             model.obs_normalizer.count.fill_(self.seen)
+
+
+def linear_layers(value: torch.Tensor, named: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Sends inputs through the linear layers of every policy, with ReLU between them.
+
+    Args:
+        value: ``(policies, cars, inputs)``.
+        named: From ``StackedNetwork.named_weights``; only the layers of "mlp" are used.
+    """
+    layers = [
+        name.removesuffix(".weight")
+        for name in named
+        if name.startswith("mlp.") and name.endswith(".weight")
+    ]
+    for layer in layers:
+        value = torch.baddbmm(named[f"{layer}.bias"][:, None], value, named[f"{layer}.weight"].mT)
+        if layer != layers[-1]:
+            value = value.relu()
+    return value
 
 
 ExtraLoss = Callable[[StackedNetwork, torch.Tensor, torch.Tensor], torch.Tensor]
@@ -240,6 +256,7 @@ class StackedPpo:
         actor: The policies' networks.
         critic: The networks that estimate how good a situation is.
         rates: ``(policies, 1)`` learning rates; each adapts to its own policy.
+        picks: The part from ``minibatches`` that the policies learn from now.
         extra_loss: Adds something to every policy's loss, or None. It gets the policies'
             networks, their inputs and their outputs for these, and gives ``(policies,)``.
     """
@@ -249,8 +266,8 @@ class StackedPpo:
     def __init__(self, algorithms: Sequence[PPO]) -> None:
         self.epochs, self.batches = shared_settings(algorithms)
         self.policies = len(algorithms)
-        self.actor = StackedNetwork([algorithm.actor for algorithm in algorithms])
-        self.critic = StackedNetwork([algorithm.critic for algorithm in algorithms])
+        self.actor = self.stack_actors([algorithm.actor for algorithm in algorithms])
+        self.critic = self.stack_critics([algorithm.critic for algorithm in algorithms])
         self.numbers = PpoNumbers.of(algorithms, self.actor.weights)
         limit = self.numbers.max_grad_norm
         self.optimizers = [StackedAdam(net.weights, limit) for net in (self.actor, self.critic)]
@@ -259,6 +276,27 @@ class StackedPpo:
         self.steps, self.cars = storage.num_transitions_per_env, storage.num_envs
         self.rollout = self._empty_rollout(storage.actions.shape[-1])
         self.step = 0
+
+    def stack_actors(self, models: Sequence[MLPModel]) -> StackedNetwork:
+        """Joins the policies' networks; for networks that are more than linear layers."""
+        return StackedNetwork(models)
+
+    def stack_critics(self, models: Sequence[MLPModel]) -> StackedNetwork:
+        """Joins the critics' networks."""
+        return StackedNetwork(models)
+
+    def minibatches(self) -> Iterator[torch.Tensor]:
+        """Shuffles the stored steps and cuts them into parts, once for all policies.
+
+        Their data have nothing in common, so one shuffle links nothing. A step of a car has the
+        number step * cars + car.
+        """
+        everything = self.steps * self.cars
+        yield from torch.randperm(everything, device=self.rates.device).chunk(self.batches)
+
+    def means(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Gives the policies' outputs for one part from ``minibatches``."""
+        return self.actor(inputs)
 
     def _empty_rollout(self, action_size: int) -> Rollout:
         def empty(*last: int) -> torch.Tensor:
@@ -359,11 +397,10 @@ class StackedPpo:
                            memory.log_probs, memory.values, returns, advantages)
         ]
         old_std = self.std().detach()
-        # One shuffle for all policies: their data have nothing in common, so it links nothing.
-        order = torch.randperm(self.steps * self.cars, device=returns.device)
+        parts = list(self.minibatches())  # the same parts in every epoch
         for _ in range(self.epochs):
-            for picks in order.chunk(self.batches):
-                self._improve(old_std, *(values[:, picks] for values in data))
+            for self.picks in parts:
+                self._improve(old_std, *(values[:, self.picks] for values in data))
         self.step = 0
 
     def _improve(
@@ -379,7 +416,7 @@ class StackedPpo:
         advantages: torch.Tensor,
     ) -> None:
         clip = self.numbers.clip
-        mean, std = self.actor(actor_inputs), self.std()
+        mean, std = self.means(actor_inputs), self.std()
         values = self.critic(critic_inputs).squeeze(-1)
         self._adapt_rates(gaussian_kl(old_means, old_std, mean.detach(), std.detach()))
 
