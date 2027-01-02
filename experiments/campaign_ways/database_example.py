@@ -2,5 +2,6 @@
 
 from __future__ import annotations
 
-# For one computer: a file. For several: "postgresql+psycopg://user:password@host/name?sslmode=..."
+# For one computer: a file. For several, with the database and the tunnel of services.py:
+# "postgresql+psycopg://campaign:<a long password>@127.0.0.1:5433/campaign" on each of them.
 DATABASE = "sqlite:///runs/question_1.sqlite"

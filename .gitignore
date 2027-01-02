@@ -36,5 +36,13 @@ logs/**/*.pt
 # jupyter collaboration store (rewritten constantly, ~50 MB)
 .jupyter_ystore.db
 
+# results of the campaign; the nightly copy keeps them
+runs/campaigns/
+runs/full_length/
+runs/*.sqlite*
+
+# where pictures and older results are on this computer
+experiments/places.py
+
 # address and password of the campaign database
 experiments/campaign_ways/database.py

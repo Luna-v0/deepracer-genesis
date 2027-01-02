@@ -29,8 +29,34 @@ if TYPE_CHECKING:
     from experiments.camera_drivers import CameraPolicy
 
 DRIVER_FILE = "driver.pt"  # the network with the best check; it is scored
+LAST_FILE = "driver_last.pt"  # the network at the end of the training
 CHECKS_FILE = "checks.json"  # share of clean laps of every check on the training tracks
 TRAINING_FOLDER = "training"  # what the pilot's training writes
+
+
+class SmallTraining(Training):
+    """The pilot's training, but with two networks per policy on the disk instead of all."""
+
+    def save(self) -> None:
+        """Save for a restart, then delete the networks that the stop rule no longer needs."""
+        super().save()
+        for policy in self.run.policies:
+            own = reported(self.progress.shares(policy.name), self.run.stop)
+            delete_networks(
+                self.folder(policy.name), keep=(part_file(own.best), part_file(own.last))
+            )
+
+
+def delete_networks(folder: Path, keep: Sequence[str] = ()) -> None:
+    """Delete saved networks of a training; its small text files stay.
+
+    Args:
+        folder: Where they are, also in folders inside it.
+        keep: Names of the files that stay.
+    """
+    for file in folder.rglob("*.pt"):
+        if file.name not in keep:
+            file.unlink()
 
 
 def shared_run(
@@ -96,14 +122,14 @@ def stop_rule(cell: Cell) -> StopRule:
 
 
 def train(cells: Sequence[Cell], run: CameraDriverRun) -> None:
-    """Train the cells and give each one its best network and its checks.
+    """Train the cells and give each one its best network, its last one and its checks.
 
     Args:
         cells: What trains together, in the order of the run's policies.
         run: From ``shared_run``.
     """
     prepare()
-    training = Training(run)
+    training = SmallTraining(run)
     training.finish()
     for cell, policy in zip(cells, run.policies, strict=True):
         folder = run.out / policy.name
@@ -112,10 +138,11 @@ def train(cells: Sequence[Cell], run: CameraDriverRun) -> None:
             for check in loads((run.out / TRAINING_CHECKS).read_text())
         ]
         keep_best(cell, shares, run.check_every, folder)
+    delete_networks(run.out)  # every cell has its own two now
 
 
 def keep_best(cell: Cell, shares: Sequence[float], check_every: int, folder: Path) -> None:
-    """Copy the network of the best check before the stop, and write down all checks.
+    """Copy the networks of the best and of the last check before the stop; list all checks.
 
     Policies that train together do not end together. What one did after its own end does not
     count.
@@ -124,11 +151,11 @@ def keep_best(cell: Cell, shares: Sequence[float], check_every: int, folder: Pat
         cell: Whose training it was.
         shares: Clean laps of every check, from 0 to 1.
         check_every: Driving steps from one check to the next.
-        folder: Holds the network of every check.
+        folder: Holds at least these two networks.
     """
     own = reported(shares, stop_rule(cell))
     cell.root.mkdir(parents=True, exist_ok=True)
-    copyfile(folder / part_file(own.best), cell.root / DRIVER_FILE)
+    copyfile(folder / part_file(own.last), cell.root / LAST_FILE)
     report = {
         "clean": list(shares),
         "best": own.best,
@@ -137,3 +164,5 @@ def keep_best(cell: Cell, shares: Sequence[float], check_every: int, folder: Pat
         "steps": own.last * check_every,
     }
     (cell.root / CHECKS_FILE).write_text(dumps(report))
+    # At the end, because finals.py takes this file as the sign of a finished training.
+    copyfile(folder / part_file(own.best), cell.root / DRIVER_FILE)

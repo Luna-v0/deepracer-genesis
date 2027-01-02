@@ -95,7 +95,8 @@ SETTINGS = {
     **WIDE_DELAY,
     "steer_curve_left_gain": GAINS,
     "steer_curve_right_gain": GAINS,
-    "steer_curve_offset_deg": tuple(end - OUR_MIDDLE_DEG for end in MIDDLE_DEG),
+    # -3 to 4; rounded, because simulators are recognised by exactly these numbers.
+    "steer_curve_offset_deg": tuple(round(end - OUR_MIDDLE_DEG, 2) for end in MIDDLE_DEG),
 }
 PULSE_CURVE = our_pulse_curve()
 # ``make_env`` knows the scaled cars by these ranges: the full one, and the one half as wide of

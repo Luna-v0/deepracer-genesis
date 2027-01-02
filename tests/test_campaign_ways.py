@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from json import loads
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,6 +28,7 @@ from experiments.camera_drivers import training_spec
 from experiments.campaign_ways import copying
 from experiments.campaign_ways import driver_with_reader
 from experiments.campaign_ways import end_to_end
+from experiments.campaign_ways import pictures
 from experiments.campaign_ways import prepared
 from experiments.campaign_ways import question_1
 from experiments.campaign_ways import road_policies
@@ -41,6 +43,7 @@ from experiments.campaign_ways.chain import with_values
 from experiments.campaign_ways.driver_with_reader import StrongerErrors
 from experiments.campaign_ways.pictures import CHECKS_FILE
 from experiments.campaign_ways.pictures import DRIVER_FILE
+from experiments.campaign_ways.pictures import LAST_FILE
 from experiments.campaign_ways.pictures import keep_best
 from experiments.campaign_ways.recording import named_cars
 from experiments.campaign_ways.road_policies import SlowAdam
@@ -55,11 +58,14 @@ from experiments.mindr_train import PLANTS
 from experiments.mindr_train import ppo_settings
 from experiments.named_sets.runs import training_spec as named_spec
 from experiments.named_sets.settings import BASIC
+from experiments.named_sets.runs import car_name
+from experiments.named_sets.settings import DYNAMICS
 from experiments.named_sets.settings import DYNAMICS_SMALL
 from experiments.speed_step.settings import TRAINING_TRACKS
 from experiments.stacked_ppo import StackedAdam
 from experiments.three_ways import runs
 from experiments.three_ways.inputs import prepare
+from experiments.three_ways.stopping import StopRule
 
 # Fields of a description that only Genesis's own training and test read, not the pilot's.
 NOT_USED = ("eval", "group", "objective", "total_env_steps", "variant")
@@ -152,12 +158,16 @@ def test_decoupled_policy_is_the_pilots_policy():
 
 
 def test_named_sets_are_the_visible_cars():
-    for visible, named in ((question_1.BASIC, BASIC), (question_1.DYNAMICS_SMALL, DYNAMICS_SMALL)):
-        values = {name: value for name, value in vars(visible).items() if name in PLANTS[named.name]}
-        assert values == PLANTS[named.name]
+    for visible, named in (
+        (question_1.BASIC, BASIC),
+        (question_1.DYNAMICS_SMALL, DYNAMICS_SMALL),
+        (question_1.DYNAMICS, DYNAMICS),
+    ):
+        cars = PLANTS[car_name(named, question_1.PULL)]
+        assert {name: value for name, value in vars(visible).items() if name in cars} == cars
     question_1.CAR = question_1.DYNAMICS_SMALL
     driver = question_1.exact_driver(question_1.RoadSetFeatures, "shape-noisy")
-    assert named_cars(driver) == DYNAMICS_SMALL
+    assert named_cars(driver) == (DYNAMICS_SMALL, question_1.PULL)
 
 
 @pytest.mark.parametrize("change", [
@@ -287,10 +297,35 @@ def test_best_check_before_the_stop_is_kept(tmp_path):
     own = replace(own, stop=EarlyStop(3, 2, 0.03))
     keep_best(own, [0.5, 0.9, 0.91, 0.92, 0.9, 1.0], 100, folder)
     assert (own.root / DRIVER_FILE).read_text() == "4"
+    assert (own.root / LAST_FILE).read_text() == "4"
     checks = loads((own.root / CHECKS_FILE).read_text())
     assert (checks["last"], checks["steps"]) == (4, 400)
     keep_best(replace(own, stop=None), [0.5, 0.9, 0.91, 0.92, 0.9, 1.0], 100, folder)
     assert (own.root / DRIVER_FILE).read_text() == "6"
+
+
+@pytest.mark.parametrize(
+    ("shares", "left"),
+    [
+        ([0.5, 0.9, 0.7], {"part_02.pt", "part_03.pt"}),
+        ([0.5, 0.9, 0.7, 0.8], {"part_02.pt", "part_04.pt"}),  # the rule ends it here
+        ([0.5, 0.9, 0.7, 0.8, 1.0], {"part_02.pt", "part_04.pt"}),  # others still train
+    ],
+)
+def test_a_training_keeps_two_networks_on_the_disk(tmp_path, monkeypatch, shares, left):
+    monkeypatch.setattr(pictures.Training, "save", lambda self: None)
+    training = object.__new__(pictures.SmallTraining)
+    training.run = SimpleNamespace(
+        out=tmp_path, policies=[SimpleNamespace(name="driver")], stop=StopRule(3, 2, 0.03)
+    )
+    training.progress = SimpleNamespace(shares=lambda name: shares)
+    for part in range(1, len(shares) + 1):
+        (training.folder("driver") / f"part_{part:02d}.pt").touch()
+    (tmp_path / "driver/best_check.pt").touch()
+    (tmp_path / "training_state.pt").touch()
+    training.save()
+    assert {file.name for file in (tmp_path / "driver").iterdir()} == left
+    assert (tmp_path / "training_state.pt").exists()
 
 
 def test_reader_is_scored_by_its_error_in_cm(tmp_path):

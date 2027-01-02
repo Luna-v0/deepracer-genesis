@@ -9,9 +9,9 @@ from pathlib import Path
 
 from experiments.named_sets.settings import BASIC
 from experiments.named_sets.settings import LONG_UPDATES
+from experiments.places import WORKTREES
 from experiments.three_ways.stopping import StopRule
 
-HERE = Path(__file__).resolve().parents[2]
 OUT = Path("logs/three_ways")  # below the folder where the program starts
 RANDOM_SET = BASIC  # our car; only start and direction are random
 LIMIT = 2.0  # m/s
@@ -25,7 +25,7 @@ CHECK_SEEDS = (20261225, 20261229)
 STOP = StopRule(least=5, patience=3, new_best=0.02)
 TEACHERS = OUT / "teachers"
 POLICIES = OUT / "two_part"
-READERS = HERE.parent / "feature-match-network/logs/three_ways/readers"
+READERS = WORKTREES / "feature-match-network/logs/three_ways/readers"
 BY_REWARD, COPY, TWO_PART = "by_reward", "copy", "two_part"
 WAYS = (BY_REWARD, COPY, TWO_PART)
 

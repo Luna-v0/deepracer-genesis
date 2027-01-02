@@ -15,21 +15,23 @@ from experiments.configs.camera_chain_random_car import HELD_OUT
 from experiments.named_sets.settings import BASIC
 from experiments.named_sets.settings import DYNAMICS_SMALL
 from experiments.named_sets.settings import OUR_CAMERA
+from experiments.places import PICTURES
+from experiments.places import WORKTREES
 
 HERE = Path(__file__).resolve().parents[2]
 OUT = HERE / "logs/speed_step"
-CORPUS = HERE.parent / "camera-mount-train/runs/s3/corpus"  # pictures; read only
+CORPUS = PICTURES  # pictures; read only
 PARTS = ("wide_base", "wide_lens", "wide_mount")  # all with 12.0-15.5 cm and 8.5-14.5 degrees
 LABELS = OUT / "labels"
 VALUES_FILE = LABELS / "values.json"  # these three are for the network's program
 SETS_FILE = LABELS / "sets.json"
 FOLDS_FILE = LABELS / "folds.json"
-NETWORKS = HERE.parent / "feature-match-network/logs/speed_step/networks"
+NETWORKS = WORKTREES / "feature-match-network/logs/speed_step/networks"
 RECORDINGS = OUT / "recordings"
 ERRORS = OUT / "recorded_errors"  # <set of values>.npz, what the new policies replay
 POLICIES = OUT / "policies"
 DRIVES = OUT / "drives"
-TEST_C = HERE.parent / "named-sets/logs/feature_test_c"  # finished policies; read only
+TEST_C = WORKTREES / "named-sets/logs/feature_test_c"  # finished policies; read only
 
 SMALLER, LARGER = "shape", "shape+speed"  # the two sets of values
 VALUES = (SMALLER, LARGER)

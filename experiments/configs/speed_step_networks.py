@@ -36,11 +36,12 @@ from experiments.perception.real_look.lens_heads import LONG_STEPS
 from experiments.perception.real_look.lens_heads import Frames
 from experiments.perception.real_look.lens_heads import PerceptionCNN
 from experiments.perception.real_look.lens_heads import train
+from experiments.places import PICTURES
+from experiments.places import PICTURE_VALUES
 
 HERE = Path(__file__).resolve().parents[2]
-CORPUS = HERE.parent / "camera-mount-train/runs/s3/corpus"
-# Written by ``experiments.configs.speed_step_labels`` in the worktree speed-from-pictures.
-LABELS = HERE.parent / "speed-from-pictures/logs/speed_step/labels"
+CORPUS = PICTURES
+LABELS = PICTURE_VALUES  # written by ``experiments.configs.speed_step_labels``
 OUT = HERE / "logs/speed_step/networks"
 PARTS = ("wide_base", "wide_lens", "wide_mount")
 SCORED_PART = "wide_base"  # the lens of our car, as in the drives

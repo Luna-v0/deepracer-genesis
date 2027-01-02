@@ -38,6 +38,7 @@ from experiments.driver_inputs import MOTION
 from experiments.driver_inputs import SENT_COMMANDS
 from experiments.driver_inputs import driver_sees
 from experiments.driver_inputs import with_driver_inputs
+from experiments.end_angle_cars import give_new_cars
 from experiments.mindr_train import MindrRun
 from experiments.mindr_train import describe
 from experiments.mindr_train import ppo_settings
@@ -287,7 +288,9 @@ def camera_sim(
         motion_sensor: Errors of a gyroscope and accelerometer, or None without them.
     """
     adapt = partial(with_driver_inputs, motion_sensor=motion_sensor)
-    return make_sim(spec, spec.seed, cap_wheel_speed=True, adapt_env=adapt)
+    sim = make_sim(spec, spec.seed, cap_wheel_speed=True, adapt_env=adapt)
+    give_new_cars(sim, spec)
+    return sim
 
 
 def reward_settings(run: CameraDriverRun, spec: ExperimentSpec, policy: CameraPolicy) -> dict:

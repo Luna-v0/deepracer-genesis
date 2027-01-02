@@ -39,6 +39,9 @@ from experiments.campaign_ways.stages import RoadReader
 from experiments.campaign_ways.stages import SentCommands
 from experiments.campaign_ways.stages import SlowerActor
 from experiments.feature_match.policy_inputs import RoadSetFeatures
+from experiments.named_sets.settings import SCALED_ENDS
+from experiments.named_sets.settings import WHOLE_CURVE
+from experiments.places import PICTURE_COMPUTERS
 from experiments.road_reward import standard_reward
 from experiments.speed_step.settings import TRAINING_TRACKS
 from experiments.teacher_copying import BlindOracleFeatures
@@ -49,9 +52,25 @@ SPEED_LIMIT = 2.0  # m/s
 DECISION_S = 0.07  # time between two decisions
 OUR_MOUNT = Mount(height_m=0.135, tilt_deg=12.3)  # our car's lens, by ruler
 
+# True: all programs run with very short trainings on 12 tracks, about 3 hours, to see that
+# everything works on all computers. The drivers learn nothing; files and studies have own names.
+REHEARSAL = False
+SHORTER = 50 if REHEARSAL else 1  # every training is so many times shorter
+NAME = "question_1_rehearsal" if REHEARSAL else "question_1"
+
+# How a car pulls to one side; every simulator of the campaign follows this line.
+# SCALED_ENDS: only the middle of the steering moves, full left and full right stay possible.
+# WHOLE_CURVE: all angles move, the cars until 1 January. The wheel photos of 4 January decide.
+PULL = SCALED_ENDS
+# Degrees of the pull in DYNAMICS-SMALL and in DYNAMICS.
+SMALL_PULL, WIDE_PULL = {
+    SCALED_ENDS: ((-1.25, 2.25), (-3.0, 4.0)),
+    WHOLE_CURVE: ((-2.0, 3.0), (-3.0, 6.0)),
+}[PULL]
+
 # Teachers, readers and reading errors from ``prepare.py``; copy the folder to every computer.
 # Raise the number by hand when CAR, TEACHER, RECORDING_DRIVER or BEST_READER changes.
-PREPARED = Path("logs/campaign_ways/prepared_1")
+PREPARED = Path("logs/campaign_ways", f"{'rehearsal' if REHEARSAL else 'prepared'}_1_{PULL}")
 
 START = DomainRandomizationStart(place=True, sideways_m=0.15, heading_rad=0.3, direction=0.5)
 REWARD = RewardShaping(fn=standard_reward, crash_penalty=-10.0)  # reward S
@@ -74,7 +93,7 @@ DYNAMICS_SMALL = DomainRandomizationActions(
     steer_curve=real_steer_curve(),
     steer_curve_left_gain=(0.9, 1.1),
     steer_curve_right_gain=(0.9, 1.1),
-    steer_curve_offset_deg=(-2.0, 3.0),  # degrees that the car pulls to one side
+    steer_curve_offset_deg=SMALL_PULL,
     throttle_scale=1.0,
     throttle_mps_per_unit=(1.95, 2.45),
     throttle_deadband_range=(0.31, 0.37),
@@ -82,6 +101,20 @@ DYNAMICS_SMALL = DomainRandomizationActions(
     throttle_decel_limit=(0.95, 1.25),
     throttle_start_delay_s=(0.55, 0.65),
     latency_ms=(90.0, 150.0),
+)
+# DYNAMICS: twice as wide. Nobody learns on it; the final drivers are tested on it.
+DYNAMICS = DomainRandomizationActions(
+    steer_curve=real_steer_curve(),
+    steer_curve_left_gain=(0.8, 1.2),
+    steer_curve_right_gain=(0.8, 1.2),
+    steer_curve_offset_deg=WIDE_PULL,
+    throttle_scale=1.0,
+    throttle_mps_per_unit=(1.7, 2.7),
+    throttle_deadband_range=(0.28, 0.40),
+    throttle_accel_limit=(0.3, 0.5),
+    throttle_decel_limit=(0.8, 1.4),
+    throttle_start_delay_s=(0.5, 0.7),
+    latency_ms=(60.0, 180.0),
 )
 
 # ---- Open questions of the owner; each line holds the recommendation -------------------------
@@ -91,7 +124,8 @@ DENSE = (512,)  # size: the original DeepRacer network; or (256, 256), or (128,)
 # 4: every setting is trained on all 4 groups (owner, 1 January). 2 is shorter: after 2 groups a
 # try ends if its better score is below the median of the finished tries (PLAN.md, section 7).
 LEAST_TRAININGS = 4
-TRIES = 24  # middle version; the full one has 40. Way 3 has 12 for each of its halves.
+TRIES = 2 if REHEARSAL else 24  # middle version; the full one has 40
+HALF_TRIES = 3 if REHEARSAL else 12  # for each half of way 3
 
 # ---- The parts of the chains -----------------------------------------------------------------
 
@@ -246,7 +280,7 @@ def copying(pick: Pick) -> Pipeline:
             steps_per_learning_step=pick.one_of("steps_per_learning_step", 6, 12, 24),
             passes=pick.whole_number("passes", 1, 4),
             spread=pick.between("spread_while_driving", 0.05, 0.5, log=True),
-            least_clean=0.9,
+            least_clean=0.0 if REHEARSAL else 0.9,
         )
     )
 
@@ -275,7 +309,7 @@ def road_reader(pick: Pick) -> Pipeline:
         >> RoadReader(values="shape", cnn=CNN, hidden=DENSE)
         >> LearnFromPictures(
             lr=pick.between("learning_rate", 0.0001, 0.001, log=True),
-            steps=pick.whole_number("steps", 5_000, 45_000, log=True),
+            steps=pick.whole_number("steps", 5_000, 45_000, log=True) // SHORTER,
             batch=128,
         )
     )
@@ -341,8 +375,8 @@ METHODS = {
         reader_way.train,
         READER_FIRST,
         score=reader_way.score,
-        computers=("Fantasy2",),  # the owner's PC: only there are the 38 GB of pictures
-        tries=12,
+        computers=PICTURE_COMPUTERS,
+        tries=HALF_TRIES,
     ),
 }
 if BEST_READER is not None:
@@ -351,23 +385,26 @@ if BEST_READER is not None:
         driver_way.train,
         DRIVER_FIRST,
         together=DRIVERS_TOGETHER,
-        tries=12,
+        tries=HALF_TRIES,
     )
 
 CAMPAIGN = Campaign(
-    name="question_1",
+    name=NAME,
     version="1",  # raise it when the code or a chain changes
     database=DATABASE,  # from database.py, which git ignores
     methods=METHODS,
-    tracks=TRAINING_TRACKS,  # 47; the 12 test tracks and di_track are not in it
+    # All 47; the 12 test tracks and di_track are not in it.
+    tracks=TRAINING_TRACKS[::4] if REHEARSAL else TRAINING_TRACKS,
     n_folds=GROUPS,
     rounds=(None,),  # one search with all groups; the 12 test tracks give the final answer
     inner_folds=GROUPS,  # trains on 3 groups, is scored on the other one; 4 times
     trials_per_study=TRIES,  # except where a method has its own number
     pruner_startup_trials=8,  # the first 8 always get all their trainings
     pruner_startup_cells=LEAST_TRAININGS,
-    search_steps=6_635_520,  # driving steps of one training, if nothing stops it earlier
-    checks=10,  # each drives two laps on every training track; the best network is scored
+    # Driving steps of one training, if nothing stops it earlier.
+    search_steps=6_635_520 // SHORTER,
+    # Each check drives two laps on every training track; the best network is scored.
+    checks=3 if REHEARSAL else 10,
     # The measure is the share of clean laps (the package's own ``train_alone``: laps driven).
     # Ends a training from check 3 on, if the last 2 checks were not 3 points better.
     stop=EarlyStop(least_checks=3, patience=2, least_gain=0.03),
@@ -389,7 +426,8 @@ RECORDING_CARS = 12  # cars of each of them on each track
 #   3. choose_reader.py    names BEST_READER, set it here    7. finals.py          the 12 seeds
 #   4. prepare.py          readers and their errors          8. final_drives.py, final_table.py
 # The original DeepRacer network is the reference; with DENSE = (512,) way 1 is this reference.
-FINAL_SEEDS = tuple(range(3, 15))  # 12 trainings of each winner on all 47 tracks
+# 12 trainings of each winner on all 47 tracks.
+FINAL_SEEDS = (3, 4) if REHEARSAL else tuple(range(3, 15))
 FINAL_STOP = EarlyStop(least_checks=5, patience=3, least_gain=0.02)
 # The 12 test tracks are driven once and decide. True, by hand, when all finals are trained.
 UNSEEN_TRACKS_OPENED = False

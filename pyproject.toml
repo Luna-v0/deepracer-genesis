@@ -44,7 +44,10 @@ Documentation = "https://luna-v0.github.io/deepracer-genesis/"
 vision = ["gs-madrona>=0.0.10"]
 nyx = ["gs-nyx>=0.1.4", "gs-nyx-plugin>=0.1.5"]
 tracking = ["mlflow"]
-hpo = ["optuna"]
+hpo = [
+    "optuna>=4.9",
+    "psycopg[binary]>=3.2",
+]
 # telemetry DataFrames + trajectory plots (analysis/ package; not needed on
 # the car or for training itself); gradio+plotly serve the dash/ dashboard,
 # kaleido rasterises tbdash's plotly track charts/aggregates to PNG for TB
@@ -98,6 +101,7 @@ dev = [
     "pandas>=2.0",
     "optuna>=4.9.0",
     "papermill>=2.7.0",
+    "psycopg[binary]>=3.2",
     "ruff>=0.17.0",
 ]
 # GPU renderers, synced by default for local `uv run` (camera/Nyx experiments)

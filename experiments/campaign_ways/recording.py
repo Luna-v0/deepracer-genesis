@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from experiments.campaign_ways.stages import RoadReader
 from experiments.configs.speed_step_record_errors import join
 from experiments.mindr_train import PLANTS
 from experiments.named_sets.runs import car_name
+from experiments.named_sets.settings import PULL_MODELS
 from experiments.named_sets.settings import RANDOM_SETS
 from experiments.speed_step.drives import TrackDrives
 from experiments.speed_step.drives import drive_track
@@ -80,30 +82,32 @@ def track_drives(recording: Recording, place: int) -> TrackDrives:
     """
     track, reader = list(recording.readers.items())[place]
     values = stage(recording.reader, RoadReader).values
+    random_set, pull = named_cars(recording.driver)
     drivers = tuple(
         Driver(f"policy_{number}", values, policy, reader, starts=number)
         for number, policy in enumerate(recording.policies)
     )
     return TrackDrives(
         track,
-        named_cars(recording.driver),
+        random_set,
         drivers,
         recording.cars,
         SEED + place,
         recording.folder / f"{track}.json",
         errors={values: recording.folder / f"{track}.npz"},
         backend=recording.backend,
+        pull=pull,
     )
 
 
-def named_cars(driver: Pipeline) -> RandomSet:
+def named_cars(driver: Pipeline) -> tuple[RandomSet, str]:
     """Find the named set with the cars of a chain, because the pilot's program wants a name.
 
     Args:
         driver: The experiment of the policies that drive.
 
     Returns:
-        For example BASIC.
+        For example DYNAMICS-SMALL, and how its cars pull, for example "scaled".
 
     Raises:
         ValueError: If no named set has these cars, or the speed limit is not the pilot's.
@@ -111,9 +115,9 @@ def named_cars(driver: Pipeline) -> RandomSet:
     spec = description(driver, ())
     if spec.env.max_speed != LIMIT:
         raise ValueError(f"The recordings drive at most {LIMIT} m/s, not {spec.env.max_speed}")
-    for random_set in RANDOM_SETS:
-        if replace(spec.action_dr, **PLANTS[car_name(random_set)]) == spec.action_dr:
-            return random_set
+    for random_set, pull in product(RANDOM_SETS, PULL_MODELS):
+        if replace(spec.action_dr, **PLANTS[car_name(random_set, pull)]) == spec.action_dr:
+            return random_set, pull
     raise ValueError("The recordings only know the cars of the named sets")
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from json import loads
 from statistics import fmean
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.stats import binomtest
@@ -18,6 +19,7 @@ from experiments.campaign_ways.final_drives import FinalTest
 from experiments.campaign_ways.finalists import DRIVING_WAYS
 from experiments.campaign_ways.finalists import END
 from experiments.campaign_ways.finalists import winners_settings
+from experiments.campaign_ways.finals import HOURS_FILE
 from experiments.campaign_ways.finals import final_cells
 from experiments.campaign_ways.pictures import CHECKS_FILE
 from experiments.campaign_ways.question_1 import CAR
@@ -28,6 +30,9 @@ from experiments.three_ways.rule import CONFIDENCE
 from experiments.three_ways.rule import answer
 from experiments.three_ways.rule import gap
 from experiments.three_ways.rule import time_gap
+
+if TYPE_CHECKING:
+    from deepracer_genesis.campaign.plan import Cell
 
 TABLE_FILE = END / "table.txt"
 PAIRS = (
@@ -153,16 +158,29 @@ def share_lines(works: dict[str, np.ndarray]) -> list[str]:
     """
     lines = []
     for way, own in works.items():
+        cells = final_cells(way)
         interval = binomtest(int(own.sum()), len(own)).proportion_ci(0.95)
-        steps = fmean(
-            loads((cell.root / CHECKS_FILE).read_text())["steps"] for cell in final_cells(way)
-        )
+        steps = fmean(loads((cell.root / CHECKS_FILE).read_text())["steps"] for cell in cells)
         lines.append(
             f"  {way:18} {own.sum()} of {len(own)} work, 95 % interval {interval.low:.0%} to "
-            f"{interval.high:.0%}; mean length {steps / 1e6:.2f} M steps; "
+            f"{interval.high:.0%}; mean length {steps / 1e6:.2f} M steps, "
+            f"{fmean(map(own_hours, cells)):.2f} h; "
             f"{winners_settings(way)}"
         )
     return lines
+
+
+def own_hours(cell: Cell) -> float:
+    """Read how long a final training took.
+
+    Args:
+        cell: The training.
+
+    Returns:
+        Its hours; trainings that ran together share their time.
+    """
+    facts = loads((cell.root / HOURS_FILE).read_text())
+    return facts["hours"] / facts["trained_together"]
 
 
 def is_driven(test: FinalTest) -> bool:

@@ -244,8 +244,8 @@ def require_budget(budget: dict, home_free: int, raw_free: int) -> None:
     ):
         raise StorageError(
             f"Projected remaining output after S1 is "
-            f"{budget['npy_bytes'] / GB:.2f} GB on /home and "
-            f"{budget['parquet_bytes'] / GB:.2f} GB on /mnt/hd. "
+            f"{budget['npy_bytes'] / GB:.2f} GB here and "
+            f"{budget['parquet_bytes'] / GB:.2f} GB in {RAW_ROOT}. "
             f"The free space above the reserves is "
             f"{(home_free - HOME_RESERVE) / GB:.2f} GB and "
             f"{(raw_free - RAW_RESERVE) / GB:.2f} GB respectively."

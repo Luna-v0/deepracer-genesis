@@ -41,7 +41,7 @@ class Method:
             be able to train cells with different settings side by side.
         score: Function that turns a record into one number; higher is better.
         computers: Names of the computers that can run it, as `hostname` prints them,
-            for example ("Fantasy2",) for a method whose pictures are only there. None:
+            for example ("my-computer",) for a method whose pictures are only there. None:
             every computer.
         tries: Finished tries for each round, for example 12. None: the campaign's
             `trials_per_study`.

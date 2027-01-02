@@ -27,6 +27,7 @@ from experiments.campaign_ways.chain import description
 from experiments.campaign_ways.chain import stage
 from experiments.campaign_ways.chain import without_camera
 from experiments.campaign_ways.new_process import in_new_process
+from experiments.campaign_ways.pictures import delete_networks
 from experiments.campaign_ways.pictures import keep_best
 from experiments.campaign_ways.pictures import steps_between_checks
 from experiments.campaign_ways.pictures import stop_rule
@@ -278,4 +279,5 @@ def check_from_pictures(cells: Sequence[Cell]) -> None:
                 break
         for cell, own in zip(some, shares, strict=True):
             keep_best(cell, own, check_every, cell.root / TRAINING_FOLDER)
+            delete_networks(cell.root / TRAINING_FOLDER)
 

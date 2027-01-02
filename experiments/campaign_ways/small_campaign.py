@@ -1,6 +1,7 @@
 """The campaign of question 1 in small: does everything work together on the graphics card?
 
-About two hours. A tenth of the driving steps and one try per method, so the scores mean nothing.
+About two hours, after ``prepare.py``. A tenth of the driving steps and one try per method, so the
+scores mean nothing.
 """
 
 from __future__ import annotations
@@ -14,8 +15,8 @@ from experiments.campaign_ways.question_1 import METHODS
 
 SMALL_CAMPAIGN = replace(
     CAMPAIGN,
-    name="question_1_small",
-    database="sqlite:///runs/question_1_small.sqlite",
+    name="question_1_small_4_groups",
+    database="sqlite:///runs/question_1_small_4_groups.sqlite",
     # As many tries as train together: 1 end-to-end, 3 copies, 1 reader.
     methods={name: replace(method, tries=method.together) for name, method in METHODS.items()},
     search_steps=CAMPAIGN.search_steps // 10,

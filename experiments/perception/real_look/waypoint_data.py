@@ -15,6 +15,7 @@ from PIL import Image
 from scipy.ndimage import label
 from scipy.ndimage import uniform_filter
 
+from deepracer_genesis import ASSETS_DIR
 from deepracer_genesis.envs.track import load_route
 from experiments.perception.real_look.corpus import FRAMES
 from experiments.perception.real_look.parts import DASH
@@ -28,10 +29,10 @@ from experiments.perception.real_look.waypoint_geometry import WAYPOINT_SCALE_M
 from experiments.perception.real_look.waypoint_geometry import WAYPOINTS
 from experiments.perception.real_look.waypoint_geometry import Route
 from experiments.perception.real_look.waypoint_geometry import wrap
+from experiments.places import STUDIES
 
-PROJECT = Path("/home/lunav0/.SecretProjects")
-ASSETS = PROJECT / "deepracer-genesis/deepracer_genesis/assets"
-CORPUS = PROJECT / "deepracer-studies/runs/perception_corpus/v1"
+ASSETS = Path(ASSETS_DIR)
+CORPUS = STUDIES / "runs/perception_corpus/v1"
 COUNTS = {"train": 768, "held-out": 500}
 CHANNELS = ("code", "size", "pose", "ST", "W4", "W8", "W6", "points", "heading")
 

@@ -11,14 +11,16 @@ from experiments.camera_chain import ChainTest
 from experiments.camera_chain import Condition
 from experiments.camera_chain import gpu_turn
 from experiments.camera_chain import run_chain_tests
+from experiments.places import CARD_LOCK
+from experiments.places import WORKTREES
 
 HELD_OUT = ("Canada_Training", "New_York_Track", "hamption_open", "Aragon", "FS_June2020",
             "2022_august_open", "2022_july_open", "2022_may_open", "2022_may_pro",
             "Singapore", "arctic_open", "caecer_loop")
 CAR = "allDRwidedelay"  # every car random, 60-180 ms command delay
 OUT = Path("logs/chain/random_car")
-GPU_LOCK = Path("/home/lunav0/.SecretProjects/wt/campaign/logs/campaign/gpu.lock")
-CAMERA_RUNS = Path("/home/lunav0/.SecretProjects/wt/s3-cnn/runs/s3")
+GPU_LOCK = CARD_LOCK
+CAMERA_RUNS = WORKTREES / "s3-cnn/runs/s3"
 PARALLEL = 2
 
 # Label of a network -> its training folder. "mixed" saw plain and real-look pictures.

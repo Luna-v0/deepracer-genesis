@@ -18,7 +18,6 @@ import torch
 from deepracer_genesis.experiment.rsl_backend import spec_to_train_cfg
 from deepracer_genesis.seeding import seed_everything
 from experiments.camera_driver_tests import lap_facts
-from experiments.campaign.cell import make_policy_env
 from experiments.campaign_ways.chain import description
 from experiments.campaign_ways.new_process import in_new_process
 from experiments.campaign_ways.prepared import find_folder
@@ -31,6 +30,7 @@ from experiments.campaign_ways.road_policies import pilot_run
 from experiments.campaign_ways.scoring import CARS_PER_TRACK
 from experiments.campaign_ways.scoring import by_track
 from experiments.campaign_ways.scoring import one_lap
+from experiments.end_angle_cars import make_env
 from experiments.mindr_train import CLEAN
 from experiments.shared_tests import give_same_cars
 from experiments.sight_speed_pilot import first_laps
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from tensordict import TensorDict
     from torch.nn import Module
 
+    from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from deepracer_genesis.experiment import ExperimentSpec
 
 BACKEND = "cpu"  # or "gpu"
@@ -64,6 +65,20 @@ def teachers_world(tracks: tuple[str, ...], teachers: int, backend: str) -> Expe
     return replace(spec, env=replace(spec.env, backend=backend))
 
 
+def teachers_sim(spec: ExperimentSpec, folder: Path) -> VectorDeepRacerEnv:
+    """Build the simulator of the teachers' drives, with the cars of the campaign.
+
+    Args:
+        spec: From ``teachers_world``.
+        folder: Any folder; the pilot's run needs one, nothing is written there.
+
+    Returns:
+        The simulator.
+    """
+    seed_everything(spec.seed)
+    return make_env(spec, pilot_run(spec, folder).job)
+
+
 @torch.inference_mode()
 def drive(files: Sequence[Path], tracks: tuple[str, ...], backend: str, result: Path) -> None:
     """Drive one lap per car in this program; all teachers get the same cars and starts.
@@ -76,8 +91,7 @@ def drive(files: Sequence[Path], tracks: tuple[str, ...], backend: str, result: 
     """
     prepare()
     spec = teachers_world(tracks, len(files), backend)
-    seed_everything(spec.seed)
-    sim = make_policy_env(spec, pilot_run(spec, result.parent).job)
+    sim = teachers_sim(spec, result.parent)
     cars = give_same_cars(sim, CARS_PER_TRACK, len(files))
     layers = spec_to_train_cfg(spec)["actor"]
     layers = {name: value for name, value in layers.items() if name != "class_name"}

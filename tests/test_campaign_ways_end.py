@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from json import dumps
+from json import loads
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,8 @@ from experiments.campaign_ways import final_drives
 from experiments.campaign_ways import final_table
 from experiments.campaign_ways import finalists
 from experiments.campaign_ways import finals
+from experiments.campaign_ways import full_length
+from experiments.campaign_ways import question_1
 from experiments.campaign_ways.chain import description
 from experiments.campaign_ways.choose_reader import DRIVES
 from experiments.campaign_ways.finalists import Result
@@ -36,6 +39,7 @@ from experiments.campaign_ways.question_1 import BY_REWARD_FIRST
 from experiments.campaign_ways.question_1 import CAMPAIGN
 from experiments.campaign_ways.question_1 import COPYING_FIRST
 from experiments.campaign_ways.question_1 import DYNAMICS_SMALL
+from experiments.campaign_ways.question_1 import PULL
 from experiments.campaign_ways.question_1 import FINAL_SEEDS
 from experiments.campaign_ways.question_1 import METHODS
 from experiments.campaign_ways.question_1 import SEEDS
@@ -114,6 +118,14 @@ def test_tries_are_read_from_a_finished_search_only(tmp_path, monkeypatch):
     assert found[0].settings == {"entropy": 0.001}
 
 
+def test_the_rehearsal_is_switched_off():
+    assert not question_1.REHEARSAL
+    assert (CAMPAIGN.name, CAMPAIGN.search_steps, len(CAMPAIGN.tracks)) == (
+        "question_1", 6_635_520, 47
+    )
+    assert [CAMPAIGN.tries_of(way) for way in CAMPAIGN.methods] == [24, 24, 12]
+
+
 def test_every_setting_is_trained_once_without_each_group():
     search = SearchStudy(CAMPAIGN.name, "copying", CAMPAIGN.rounds[0])
     cells = CAMPAIGN.cells(search, METHODS["copying"].pipeline(Fixed(COPYING_FIRST)), Path("try"))
@@ -154,6 +166,33 @@ def test_finals_use_all_tracks_and_seeds_that_the_search_never_had(end):
     assert cells[0].stop.least_checks == 5
 
 
+def test_a_final_training_writes_down_its_time_card_and_code(end, monkeypatch):
+    def learn(cells):
+        for cell in cells:
+            cell.root.mkdir(parents=True)
+            (cell.root / finals.DRIVER_FILE).touch()
+
+    monkeypatch.setitem(finals.LEARN, "end_to_end", learn)
+    monkeypatch.setattr(finals, "SEEDS_HERE", FINAL_SEEDS[:1])
+    monkeypatch.setattr(finals, "in_new_process", lambda work, *values: work(*values))
+    finals.train("end_to_end")
+    facts = loads((finals.final_cells("end_to_end")[0].root / finals.HOURS_FILE).read_text())
+    assert 0 <= facts["hours"] < 0.1 and not facts["continued"]
+    assert {"gpu", "code", "host"} <= set(facts["provenance"])
+
+
+def test_the_long_trainings_tell_whether_the_rule_ends_too_early(monkeypatch):
+    monkeypatch.setattr(question_1, "BEST_READER", question_1.READER_FIRST)
+    cells = [full_length.first_cell(way) for way in full_length.FIRST]
+    assert {cell.train_tracks for cell in cells} == {tracks_of(training_groups()[0])}
+    assert {cell.stop for cell in cells} == {None}
+    short = CAMPAIGN.stop
+    slow = [0.5, 0.52, 0.52, 0.6, 0.8, 0.9, 0.9, 0.9, 0.9, 0.9]
+    assert full_length.lost(slow, short, cells[0]) == (3, pytest.approx(0.38))
+    quick = [0.9, 0.95, 0.95, 0.94, 0.96, 0.95, 0.95, 0.95, 0.95, 0.95]
+    assert full_length.lost(quick, short, cells[0]) == (4, pytest.approx(0.01))
+
+
 def test_a_test_only_changes_the_cars(end):
     cell = finals.final_cells("end_to_end")[0]
     trained = description(cell.pipeline, ("Monaco",))
@@ -189,13 +228,15 @@ def write_drives(test, lost):
         for cell in finals.final_cells(way):
             cell.root.mkdir(parents=True, exist_ok=True)
             (cell.root / "checks.json").write_text(dumps({"steps": 3_000_000}))
+            hours = {"hours": 1.5, "trained_together": 3}
+            (cell.root / finals.HOURS_FILE).write_text(dumps(hours))
             gone = lost(way, cell.seed)
             laps = {"end": [1] * gone + [0] * (20 - gone), "seconds": [28.0 + cell.seed / 100] * 20}
             (cell.root / test.file).write_text(dumps({track: laps for track in test.tracks}))
 
 
 def test_table_with_a_failed_training(end, capsys):
-    trained, _, unseen, _ = final_drives.TESTS
+    trained, _, _, unseen, _, _ = final_drives.TESTS
 
     def lost(way, seed):
         failed = way == "end_to_end" and seed == FINAL_SEEDS[4]
@@ -206,9 +247,10 @@ def test_table_with_a_failed_training(end, capsys):
     final_table.main()
     text = capsys.readouterr().out
     assert "end_to_end         11 of 12 work, 95 % interval 62% to 100%" in text
+    assert "mean length 3.00 M steps, 0.50 h" in text
     assert "clean laps  87.1 % (working trainings only 95.0)" in text
     assert "BASIC, 47 training tracks: not driven yet" in text
-    assert "DYNAMICS-SMALL, 12 unseen tracks: THIS DECIDES" in text
+    assert f"DYNAMICS-SMALL+{PULL}, 12 unseen tracks: THIS DECIDES" in text
     assert "end_to_end against copying: not decided" in text  # by the means, one failure
     assert "0.0000, decided" in text  # by the order of the trainings
     assert "only the 7 tracks without a relative" in text

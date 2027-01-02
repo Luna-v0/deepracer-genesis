@@ -16,8 +16,9 @@ import numpy as np
 
 from deepracer_genesis.deploy.perception_onnx import export_perception_cnn
 from deepracer_genesis.experiment.provenance import capture_provenance
+from experiments.places import REPORTS
 
-REPORT = Path("/home/lunav0/.SecretProjects/reports/2026-12-21_cnn_real_input")
+REPORT = REPORTS / "2026-12-21_cnn_real_input"
 sys.path.insert(0, str(REPORT))
 import common  # noqa: E402
 import variants  # noqa: E402

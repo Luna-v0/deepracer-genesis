@@ -39,11 +39,12 @@ from experiments.perception.real_look.waypoint_geometry import (
     WAYPOINT_SCALE_M,
     Route,
 )
+from experiments.places import RAW_PICTURES
 from experiments.sight_speed_pilot import STUDY
 from experiments.waypoint_policy_pilot import specs
 
 ROOT = Path("runs/s3")
-RAW_ROOT = Path("/mnt/hd/deepracer-s3-raw")
+RAW_ROOT = RAW_PICTURES
 NATIVE = (320, 240)
 LOW = (160, 120)
 DT = 0.07

@@ -15,7 +15,6 @@ import numpy as np
 import torch
 
 from deepracer_genesis.perception.model import load_checkpoint
-from experiments.perception.real_look.waypoint_data import PROJECT
 from experiments.perception.real_look.waypoint_geometry import DISTANCES
 from experiments.perception.real_look.waypoint_geometry import WAYPOINT_SCALE_M
 from experiments.perception.real_look.waypoint_geometry import bend
@@ -23,8 +22,8 @@ from experiments.perception.real_look.waypoint_geometry import bend_class
 from experiments.perception.real_look.waypoint_geometry import decode
 from experiments.perception.real_look.waypoint_geometry import impossible
 from experiments.perception.real_look.waypoint_geometry import wrap
+from experiments.places import REPORTS
 
-REPORTS = PROJECT / "reports"
 BEND_REPORT = REPORTS / "2026-12-21_cnn_real_input"
 PHOTOS = REPORTS / "2026-12-21_lab_data/photos"
 LAB_WIDTH_M = 0.35

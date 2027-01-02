@@ -18,6 +18,7 @@ from experiments.camera_chain import ChainTest
 from experiments.camera_chain import build_sim
 from experiments.camera_chain import camera_spec
 from experiments.named_sets.runs import car_name
+from experiments.named_sets.settings import PULL
 from experiments.named_sets.training import prepare
 from experiments.shared_tests import LAP_FACTS
 from experiments.sight_speed_pilot import first_laps
@@ -50,6 +51,7 @@ class TrackDrives:
         file: The ``.json`` file to write; it exists only when everything is done.
         errors: Set of values -> file for the reading errors of its drivers, or None.
         backend: "gpu", or "cpu" for a small check (another, slower renderer).
+        pull: How a random pull changes the steering, one of ``PULL_MODELS``.
     """
 
     track: str
@@ -60,6 +62,7 @@ class TrackDrives:
     file: Path
     errors: dict[str, Path] | None = None
     backend: str = "gpu"
+    pull: str = PULL
 
 
 def start_places(drives: TrackDrives) -> list[int]:
@@ -106,6 +109,26 @@ def policy_layers(spec: ExperimentSpec) -> dict:
     return {name: value for name, value in layers.items() if name != "class_name"}
 
 
+def chain_test(drives: TrackDrives) -> ChainTest:
+    """Describes the simulator of the drives for ``camera_spec`` and ``build_sim``.
+
+    Args:
+        drives: What to drive.
+    """
+    return ChainTest(
+        drives.track,
+        car_name(drives.random_set, drives.pull),
+        (),
+        drives.file.parent,
+        cars=len(drives.drivers) * drives.cars,
+        speed=LIMIT,
+        scenario_seed=drives.seed,
+        backend=drives.backend,
+        arm=EVERYTHING,
+        camera=CAMERA,
+    )
+
+
 @torch.inference_mode()
 def drive_track(drives: TrackDrives) -> str:
     """Drives one first lap per car and writes the results. Needs a new process.
@@ -119,18 +142,7 @@ def drive_track(drives: TrackDrives) -> str:
     started = perf_counter()
     prepare()
     seed_everything(drives.seed)
-    test = ChainTest(
-        drives.track,
-        car_name(drives.random_set),
-        (),
-        drives.file.parent,
-        cars=len(drives.drivers) * drives.cars,
-        speed=LIMIT,
-        scenario_seed=drives.seed,
-        backend=drives.backend,
-        arm=EVERYTHING,
-        camera=CAMERA,
-    )
+    test = chain_test(drives)
     spec = camera_spec(test)
     sim = build_sim(test, spec)
     places = start_places(drives)

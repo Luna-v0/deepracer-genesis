@@ -15,7 +15,9 @@ from experiments.campaign_ways.driver_with_reader import own_reader
 from experiments.campaign_ways.finalists import DRIVING_WAYS
 from experiments.campaign_ways.finals import final_cells
 from experiments.campaign_ways.question_1 import BASIC
+from experiments.campaign_ways.question_1 import DYNAMICS
 from experiments.campaign_ways.question_1 import DYNAMICS_SMALL
+from experiments.campaign_ways.question_1 import PULL
 from experiments.campaign_ways.question_1 import UNSEEN_TRACKS_OPENED
 from experiments.campaign_ways.scoring import Driver
 from experiments.campaign_ways.scoring import score
@@ -52,10 +54,15 @@ class FinalTest:
         return f"{self.cars}_{len(self.tracks)}.json"
 
 
+CARS = {
+    f"DYNAMICS-SMALL+{PULL}": DYNAMICS_SMALL,
+    f"DYNAMICS+{PULL}": DYNAMICS,
+    "BASIC": BASIC,
+}
 TESTS = tuple(
     FinalTest(cars, actions, tracks, unseen)
     for tracks, unseen in ((TRAINING_TRACKS, False), (UNSEEN_TRACKS, True))
-    for cars, actions in (("DYNAMICS-SMALL", DYNAMICS_SMALL), ("BASIC", BASIC))
+    for cars, actions in CARS.items()
 )
 
 

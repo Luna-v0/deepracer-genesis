@@ -1,0 +1,9 @@
+.git
+.venv
+runs
+logs
+notebooks
+# what belongs to one computer, and the password of the database
+experiments/places.py
+experiments/campaign_ways/database.py
+**/__pycache__

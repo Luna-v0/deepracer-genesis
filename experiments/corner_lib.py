@@ -9,11 +9,12 @@ from typing import TYPE_CHECKING, Any
 
 from experiments.campaign.cell import make_policy_env, specs
 from experiments.campaign.jobs import Job
+from experiments.places import WORKTREES
 
 if TYPE_CHECKING:
     from deepracer_genesis.experiment.spec import ExperimentSpec
 
-S2D = Path("/home/lunav0/.SecretProjects/wt/campaign/logs/campaign/s2d")
+S2D = WORKTREES / "campaign/logs/campaign/s2d"
 
 # One change per name; the scenario bank keeps every other draw identical.
 DR_OFF: dict[str, dict[str, Any]] = {

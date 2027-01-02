@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys  # not ``from sys import path``: OpenCV replaces that list when it is imported
 from argparse import ArgumentParser
 from dataclasses import replace
 from hashlib import sha256
@@ -12,14 +11,25 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 import torch
+from numpy.random import default_rng
 
+from deepracer_genesis.datasets import ORIGINAL_TRACKS
+from deepracer_genesis.datasets import PRINTED_TRACKS
 from deepracer_genesis.datasets.splits import is_reserved_circuit
 from deepracer_genesis.envs.rewards import reads
+from deepracer_genesis.experiment import OBJECTIVE_VERSION
+from deepracer_genesis.experiment import PPO
 from deepracer_genesis.experiment import ActionDRSpec
+from deepracer_genesis.experiment import Evaluation
+from deepracer_genesis.experiment import FeatureEnvironment
+from deepracer_genesis.experiment import VectorPolicy
+from deepracer_genesis.experiment import build_folds
 from deepracer_genesis.experiment.builder import Builder
 from deepracer_genesis.experiment.rsl_backend import spec_to_train_cfg
 from deepracer_genesis.measurements import real_steer_curve
+from deepracer_genesis.randomization.catalog import BY_NAME
 from deepracer_genesis.seeding import seed_everything
+from experiments.places import STUDIES
 from experiments.policy_protocol import CARS_PER_TRACK
 
 # isort: split
@@ -37,11 +47,17 @@ if TYPE_CHECKING:
     from deepracer_genesis.envs.deepracer_env import VectorDeepRacerEnv
     from deepracer_genesis.experiment.spec import ExperimentSpec
 
-STUDY_FOLDERS = (  # where the studies repository is, on this PC and on LCC
-    Path("/home/lunav0/.SecretProjects/deepracer-studies"),
-    Path(__file__).resolve().parents[2] / "studies",
-)
-STUDY = next(folder for folder in STUDY_FOLDERS if folder.is_dir())
+STUDY = STUDIES  # not needed here; ``campaign/cell.py`` and ``lens_corpus.py`` use it
+STUDY_SEEDS = default_rng(1802).integers(0, 2**31 - 1, size=5).tolist()
+STUDY_PPO = {
+    "lr": 2.489930946898371e-4,
+    "entropy_coef": 4.6109949355929575e-3,
+    "epochs": 6,
+    "minibatches": 8,
+    "clip": 0.21731100810039858,
+    "horizon_s": 5.6136076611515335,
+    "lam_horizon_s": 0.30997976331699006,
+}
 TRAIN_CARS = 256
 CAPS_MPS = (1.0, 2.0, 3.0, 4.0)
 ROOT = Path("runs/exploratory_sight_speed")
@@ -52,17 +68,38 @@ def reward(env: VectorDeepRacerEnv) -> torch.Tensor:
     return env.v_forward.clamp_min(0.0) * env.dt
 
 
+def study_spec(seed: int) -> ExperimentSpec:
+    """Describe the drivers of the study ``corner_kappa_policy``, arm "A_classic".
+
+    Args:
+        seed: Training seed.
+
+    Returns:
+        The description; ``build_spec`` replaces its reward, length and inputs.
+    """
+    originals = [track for track in ORIGINAL_TRACKS if track not in PRINTED_TRACKS]
+    held_out = tuple(build_folds(originals, 5, 0)[0])
+    chain = (
+        FeatureEnvironment(
+            num_envs=TRAIN_CARS,
+            tracks=tuple(track for track in originals if track not in held_out),
+            lookahead_k=10,
+            random_start=True,
+            random_direction=BY_NAME["direction"].wide,
+            max_speed=None,
+            control_dt_s=0.07,
+        )
+        >> VectorPolicy(keys=("state",), mlp={"hidden": (256, 256), "activation": "relu"})
+        >> PPO(**STUDY_PPO)
+        >> Evaluation(real_tracks=held_out, charts=False, keep_dr=("direction",))
+    )
+    return chain.build(seed=seed, objective=OBJECTIVE_VERSION)
+
+
 def build_spec(
     sight: float, cap: float, seed_index: int, iterations: int
 ) -> ExperimentSpec:
-    sys.path.insert(0, str(STUDY / "experiments/corner_kappa_policy"))
-    try:
-        from constants import SEEDS
-        from runner import build_spec as band_spec
-
-        spec = band_spec("A_classic", SEEDS[seed_index], "band", num_envs=TRAIN_CARS)
-    finally:
-        sys.path.pop(0)
+    spec = study_spec(STUDY_SEEDS[seed_index])
     env = replace(
         spec.env,
         max_speed=cap,
